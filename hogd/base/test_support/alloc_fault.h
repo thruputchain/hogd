@@ -28,6 +28,9 @@ public:
   explicit ScopedAllocationFailure(int allocations_before_failure);
   ~ScopedAllocationFailure();
 
+  // Whether the failure has yet to happen.
+  bool is_armed() const noexcept;
+
   ScopedAllocationFailure(const ScopedAllocationFailure &) = delete;
   ScopedAllocationFailure &operator=(const ScopedAllocationFailure &) = delete;
 };

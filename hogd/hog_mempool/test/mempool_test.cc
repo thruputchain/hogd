@@ -974,6 +974,7 @@ TEST(MempoolAuthRpc, UnregisterDrainsAdmittedCallbacks)
   unregister_thread.join();
 }
 
+#ifdef __cpp_exceptions
 TEST(MempoolAuthRpc, UnregisterDrainsThrowingCallback)
 {
   MempoolAuthRpc auth_rpc;
@@ -999,6 +1000,7 @@ TEST(MempoolAuthRpc, UnregisterDrainsThrowingCallback)
             std::future_status::ready);
   unregister_thread.join();
 }
+#endif // __cpp_exceptions
 
 // The auth server forwards consecutive heights concurrently, so a height can
 // reach the coordinator before the previous one has been applied. It waits
@@ -1643,6 +1645,7 @@ TEST(Mempool, NominateBatch)
   }
 }
 
+#ifdef __cpp_exceptions
 TEST(Mempool, ProposalExceptionRollsBackPendingNomination)
 {
   fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
@@ -1671,6 +1674,7 @@ TEST(Mempool, ProposalExceptionRollsBackPendingNomination)
                                   kNoBatchSizeLimit)());
   EXPECT_EQ(proposed_txs, txs);
 }
+#endif // __cpp_exceptions
 
 TEST(Mempool, ProposalRecoversAfterInitializeBlockFailure)
 {
@@ -5258,6 +5262,7 @@ TEST(Mempool, RestartRejectsDatabaseFromAnotherNetwork)
               MempoolTestInfra::kNetworkHash);
   }
 
+#ifdef __cpp_exceptions
   // Restart over the same database as another network. The mempool rejects
   // the coordinator intro that recovers the tip, which fails startup.
   const MempoolTestInfra::Options other_network_options{
@@ -5267,6 +5272,7 @@ TEST(Mempool, RestartRejectsDatabaseFromAnotherNetwork)
   EXPECT_THROW(
       { MempoolTestInfra rejected(other_network_options); },
       x23::XdrCallFailed);
+#endif // __cpp_exceptions
 
   // Restarting as the network that produced the database recovers its tip.
   MempoolTestInfra restarted(
@@ -5300,7 +5306,7 @@ public:
       co_await released_.wait(false);
     }
     if (fail_next_.exchange(false)) {
-      throw std::runtime_error("injected tip recovery failure");
+      X23_THROW_OR_ABORT(std::runtime_error("injected tip recovery failure"));
     }
     co_return HogDbSchedRpc::dbsched_get_tip();
   }
@@ -5493,6 +5499,7 @@ TEST(Mempool, DuplicateIntroReportsNoGenesisBlockForEmptyDatabase)
             SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
 }
 
+#ifdef __cpp_exceptions
 TEST(Mempool, DuplicateIntroTakesOverAfterFailedRecovery)
 {
   MempoolTestInfra server(/*skip_genesis_block=*/true);
@@ -5503,6 +5510,7 @@ TEST(Mempool, DuplicateIntroTakesOverAfterFailedRecovery)
   EXPECT_EQ(retry.get(),
             CoordinatorRegistrationOutcome::CoordinatorRegistrationOK);
 }
+#endif // __cpp_exceptions
 
 TEST(Mempool, GetTipDuringIntroWaitsForRecoveredTip)
 {
@@ -5525,6 +5533,7 @@ TEST(Mempool, GetTipDuringIntroWaitsForRecoveredTip)
   EXPECT_EQ(tip.db_tip().value.proposal_header.block_height, 0);
 }
 
+#ifdef __cpp_exceptions
 TEST(Mempool, GetTipDuringIntroIsAnsweredWhenRecoveryFails)
 {
   MempoolTestInfra server(/*skip_genesis_block=*/true);
@@ -5535,6 +5544,7 @@ TEST(Mempool, GetTipDuringIntroIsAnsweredWhenRecoveryFails)
   EXPECT_EQ(tip.get().outcome(),
             SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
 }
+#endif // __cpp_exceptions
 
 TEST(Mempool, GenesisLoadGatewayGetTipDataRace)
 {

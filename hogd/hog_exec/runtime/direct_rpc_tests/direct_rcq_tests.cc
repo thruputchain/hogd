@@ -5020,9 +5020,11 @@ TEST_F(DirectRCQTests, RCQBlockEntryCapFitsRamdbItemLimit)
   // kRetrocausalQueueBlockEntriesMaxLen, so building an over-cap delta throws.
   // This is the same type-level enforcement that makes a Byzantine executor's
   // over-cap push fail to deserialize at HogDb rather than reach commit.
+#ifdef __cpp_exceptions
   EXPECT_THROW(make_rcq_insert_delta(
                    make_entries(kRetrocausalQueueBlockEntriesMaxLen + 1, 256)),
                std::exception);
+#endif // __cpp_exceptions
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)

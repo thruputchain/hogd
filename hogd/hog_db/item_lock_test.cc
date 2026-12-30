@@ -1837,7 +1837,7 @@ TEST(ItemLockTest, ExclusiveDeployContractReportsRefundAgainstSnapshotCost)
   EXPECT_EQ(committed.value(), -5000);
 }
 
-#if !HOGD_SANITIZER_OWNS_OPERATOR_NEW
+#if !HOGD_SANITIZER_OWNS_OPERATOR_NEW && defined(__cpp_exceptions)
 
 namespace {
 
@@ -1894,7 +1894,7 @@ sweep_first_admission_allocation_faults(MakeChange make_change,
 // Regression test for issue #3000.
 TEST(ItemLockTest, FirstAdmissionAllocationFailureLeavesLockReusable)
 {
-#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
+#if HOGD_SANITIZER_OWNS_OPERATOR_NEW || !defined(__cpp_exceptions)
   GTEST_SKIP() << "faulting an allocation means replacing the global operator "
                   "new, which the sanitizer runtime already defines";
 #else
@@ -1913,7 +1913,7 @@ TEST(ItemLockTest, FirstAdmissionAllocationFailureLeavesLockReusable)
 // Regression test for issue #4444.
 TEST(ItemLockTest, RCQConsumeAllocationFailureWithSiblingLeavesConsumerFree)
 {
-#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
+#if HOGD_SANITIZER_OWNS_OPERATOR_NEW || !defined(__cpp_exceptions)
   GTEST_SKIP() << "faulting an allocation means replacing the global operator "
                   "new, which the sanitizer runtime already defines";
 #else
@@ -2077,7 +2077,7 @@ TEST(ItemLockTest, ExclusiveCommitIsFirstOnTheTypedLock)
 // entry, so a commit that publishes first fails here in every run.
 TEST(ItemLockTest, ExclusiveCommitAllocationFailureLeavesLockUnpublished)
 {
-#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
+#if HOGD_SANITIZER_OWNS_OPERATOR_NEW || !defined(__cpp_exceptions)
   GTEST_SKIP() << "faulting an allocation means replacing the global operator "
                   "new, which the sanitizer runtime already defines";
 #else
