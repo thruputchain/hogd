@@ -255,7 +255,7 @@ InvocationFrame::collect_storage_deltas(
     if (delta) {
       out.push_back(FlaggedStorageDelta{
           .addrkey = key.to_address_and_key(),
-          .delta = *delta,
+          .delta = std::move(*delta),
           .flags = flags,
       });
     }
@@ -264,10 +264,9 @@ InvocationFrame::collect_storage_deltas(
   for (auto const &[addr, deployment] : new_contract_deployments_) {
     AddressAndKey addrkey = {.address = addr,
                              .key = StorageKey(StorageKeyType::Metadata)};
-    StorageDelta delta = make_deployed_contract_delta(deployment);
     out.push_back(FlaggedStorageDelta{
         .addrkey = addrkey,
-        .delta = delta,
+        .delta = make_deployed_contract_delta(deployment),
         .flags = std::to_underlying(StorageDeltaFlags::None),
     });
   }
