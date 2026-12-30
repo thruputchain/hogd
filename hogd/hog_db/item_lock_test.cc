@@ -184,7 +184,7 @@ make_rcq_context()
   return LockContext(test_dao(), 0, dummy_key, &kTestCostModel, nullptr);
 }
 
-inline LockContext
+[[maybe_unused]] inline LockContext
 make_replay_cache_context()
 {
   static ItemKey replay_key = make_replay_cache_item_key(make_address(0));
