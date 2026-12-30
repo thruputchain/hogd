@@ -6,7 +6,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -63,19 +62,11 @@ namespace hogd {
 namespace {
 using Clock = std::chrono::steady_clock;
 
-// Ends the run without unwinding: callers and signers may be on other threads.
-[[noreturn]] void
-fail(std::string_view message)
-{
-  std::println(stderr, "{}", message);
-  std::_Exit(2);
-}
-
 void
 require(bool condition, std::string_view message)
 {
   if (!condition)
-    fail(message);
+    panic("{}", message);
 }
 
 const json::Value &
@@ -91,7 +82,7 @@ str(const json::Value &v)
 {
   auto s = v.as_string();
   if (!s)
-    fail("expected manifest string");
+    panic("expected manifest string");
   return std::string(*s);
 }
 
@@ -107,7 +98,7 @@ read_manifest(const char *path)
   std::string bytes{std::istreambuf_iterator<char>(in), {}};
   auto parsed = json::parse(bytes);
   if (!parsed)
-    fail("invalid manifest JSON");
+    panic("invalid manifest JSON");
   return std::move(*parsed);
 }
 
@@ -130,7 +121,7 @@ identifier_value(const json::Value &v)
 {
   auto result = decode_base58_fixed<T{}.size()>(str(v));
   if (!result)
-    fail("invalid manifest base58 identifier");
+    panic("invalid manifest base58 identifier");
   return *result;
 }
 
@@ -273,7 +264,7 @@ make_transfer(const std::vector<Account> &accounts, size_t nonce,
   auto bytes =
       ed25519_sign(sender.secret, transaction_signature_preimage(network, tx));
   if (!bytes)
-    fail("transaction signing failed");
+    panic("transaction signing failed");
   Signature signature(CryptographicScheme::Ed25519);
   signature.ed25519() = *bytes;
   return {.tx = std::move(tx),
@@ -604,7 +595,7 @@ run_benchmark(int argc, char **argv)
           "client/backend protocol mismatch");
   auto network = parse_network_hash(str(field(manifest, "networkHash")));
   if (!network)
-    fail("invalid network hash");
+    panic("invalid network hash");
   auto accounts = accounts_from_manifest(manifest);
   x23::ThreadPool pool{static_cast<size_t>(config.client_workers)};
   x23::CoroPoll cp{pool};
@@ -658,7 +649,7 @@ run_benchmark(int argc, char **argv)
   submit(clients[0], corpus[0]);
   auto produced = BlockDriver(scheduler).produce_block();
   if (!produced)
-    fail(produced.error());
+    panic("{}", produced.error());
   require(*produced == 1, "preflight block must contain one tx");
   auto indexer = connect<IndexerBlockExplorer1>(manifest, "indexer", cp);
   require(indexer.indexer_block_explorer_intro(protocol)() ==
