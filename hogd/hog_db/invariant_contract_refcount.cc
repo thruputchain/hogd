@@ -83,7 +83,10 @@ ContractRefcountInvariant::deployed_hash(HogDbStatus<DBItem> const &item)
     return item.error();
   }
   DeployedContractHash deployed{};
-  x23::deserialize(&deployed, x23::BufViewEnd(item->value));
+  if (!x23::try_deserialize(&deployed, x23::BufViewEnd(item->value)))
+      [[unlikely]] {
+    return HogDbError(HogDbCode::kInternal);
+  }
   return deployed.hash;
 }
 

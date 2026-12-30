@@ -12,7 +12,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -616,14 +615,9 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
                 data_dir_lock.error());
     return EXIT_FAILURE;
   }
-  try {
-    return hogd::hog_devnode_init(
-        std::move(options.listen_host), options.scheduler_port,
-        options.readiness_sink, options.runtime_network_hash,
-        options.bootstrap_config, options.data_dir, options.ramdb_bytes,
-        hogd::RustRamdb::resolve_backend(options.storage_engine));
-  } catch (const std::exception &error) {
-    hogd::error("hog-devnode failed before readiness: {}", error.what());
-    return EXIT_FAILURE;
-  }
+  return hogd::hog_devnode_init(
+      std::move(options.listen_host), options.scheduler_port,
+      options.readiness_sink, options.runtime_network_hash,
+      options.bootstrap_config, options.data_dir, options.ramdb_bytes,
+      hogd::RustRamdb::resolve_backend(options.storage_engine));
 }
