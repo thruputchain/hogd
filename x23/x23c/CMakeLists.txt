@@ -50,6 +50,8 @@ add_executable(x23c
   x23c.cc
 )
 
+target_compile_options(x23c PRIVATE -fno-exceptions)
+
 add_dependencies(x23c generate_parser_and_lexer)
 
 target_include_directories(x23c PRIVATE
