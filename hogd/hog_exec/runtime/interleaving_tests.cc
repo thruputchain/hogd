@@ -35,7 +35,7 @@ namespace hogd {
 class InterleavingTest : public ::testing::Test,
                          public NativeContractTestFramework {
 public:
-  InterleavingTest() : NativeContractTestFramework(false) {}
+  InterleavingTest() : NativeContractTestFramework(/*log=*/false) {}
 
 protected:
   void SetUp() override {}
