@@ -348,7 +348,7 @@ format_arg(T &&t)
 // Unrecoverable -- the throw must never cross the noexcept boundary and call
 // std::terminate(). Re-allocating to log the failure would be unsafe on the
 // (cold) allocation-failure path, so this writes fixed strings straight to
-// stderr. Mirrors report_dropped_syscall_trace() in syscall_entry_outer.h.
+// stderr.
 inline void
 report_dropped_log(const char *what) noexcept
 {

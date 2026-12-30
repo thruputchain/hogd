@@ -3,13 +3,11 @@
 #include <cassert>
 #include <limits>
 #include <memory>
-#include <tuple>
 #include <utility>
 
 #include "exec_result.hh"
 #include "exec_sched.hh"
 #include "hogd/base/log.h"
-#include "hogd/base/perthread_arc.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
 #include "hogd/hog_exec/components/execution_mode.h"
@@ -28,14 +26,14 @@ ExecutorMempoolRpc::try_get_context(BlockID block_id, ExecutionMode mode)
     return ContextStatus{nullptr};
   }
 
-  ContextRef ctx(executor_states_->get_executor_context(block_id));
+  ContextRef ctx = executor_states_->get_executor_context(block_id);
   if (!ctx) {
     return ContextStatus{nullptr};
   }
-  if (ctx->get().mode() != mode) [[unlikely]] {
+  if (ctx->mode() != mode) [[unlikely]] {
     warn("Expected executor context for block {} to be in {} mode, but found "
          "in {} mode",
-         block_id, mode, ctx->get().mode());
+         block_id, mode, ctx->mode());
     return release_mismatched_context(block_id, std::move(ctx));
   }
   return ContextStatus{std::move(ctx)};
@@ -48,7 +46,7 @@ ExecutorMempoolRpc::release_mismatched_context(BlockID block_id, ContextRef ctx)
       !rel.has_value()) [[unlikely]] {
     co_return rel.error();
   }
-  co_return nullptr;
+  co_return ContextRef{};
 }
 
 x23::Async<ExecProposeResult>
@@ -65,8 +63,8 @@ ExecutorMempoolRpc::executorsched_propose_transaction(
     co_return ExecProposeResult(ExecResult::ExecResultSystemError);
   }
 
-  auto r = co_await ctx->get().propose_transaction(std::move(signed_tx),
-                                                   allocate_tx_ids(1));
+  auto r = co_await ctx->propose_transaction(std::move(signed_tx),
+                                             allocate_tx_ids(1));
   if (auto rel = co_await release_context(block_id, std::move(ctx));
       !rel.has_value()) [[unlikely]] {
     co_return ExecProposeResult(ExecResult::ExecResultUnrecoverable);
@@ -88,8 +86,8 @@ ExecutorMempoolRpc::executorsched_validate_transaction(
     co_return ExecResult::ExecResultSystemError;
   }
 
-  auto r = co_await ctx->get().validate_transaction(std::move(proposed_tx),
-                                                    allocate_tx_ids(1));
+  auto r = co_await ctx->validate_transaction(std::move(proposed_tx),
+                                              allocate_tx_ids(1));
   if (auto rel = co_await release_context(block_id, std::move(ctx));
       !rel.has_value()) [[unlikely]] {
     co_return ExecResult::ExecResultUnrecoverable;
@@ -119,8 +117,8 @@ ExecutorMempoolRpc::executorsched_propose_batch(
   // Preserve the error shape after transferring ownership into execution.
   const auto batch_size = signed_txs.size();
   auto first_tx_id = allocate_tx_ids(batch_size);
-  auto r = co_await ctx->get().propose_transaction_batch(std::move(signed_txs),
-                                                         first_tx_id);
+  auto r = co_await ctx->propose_transaction_batch(std::move(signed_txs),
+                                                   first_tx_id);
   if (auto rel = co_await release_context(block_id, std::move(ctx));
       !rel.has_value()) [[unlikely]] {
     co_return ExecProposeBatchResult(batch_size,
@@ -149,9 +147,8 @@ ExecutorMempoolRpc::executorsched_validate_batch(
   CHECK(proposed_txs.size() <= std::numeric_limits<uint32_t>::max());
   const auto batch_size = proposed_txs.size();
   const auto first_tx_id = allocate_tx_ids(batch_size);
-  auto r =
-      co_await ctx->get().validate_transaction_batch(std::move(proposed_txs),
-                                                     first_tx_id);
+  auto r = co_await ctx->validate_transaction_batch(std::move(proposed_txs),
+                                                    first_tx_id);
   if (auto rel = co_await release_context(block_id, std::move(ctx));
       !rel.has_value()) [[unlikely]] {
     co_return ExecValidateBatchResult(batch_size,
@@ -206,16 +203,13 @@ ExecutorMempoolRpc::executorsched_shutdown()
 x23::MaybeAsync<SystemStatus<void>>
 ExecutorMempoolRpc::release_context(BlockID block_id, ContextRef ctx)
 {
-  if (!ctx->release_reference()) {
-    std::ignore = ctx.release();
+  if (!ctx.release_reference()) {
     return SystemStatus<void>{};
   }
   // We dropped the last reference, so the deferred gc runs here. Its drain
   // can surface a late event-server error from a straggler callback; return
   // it so the caller can fold it into the in-flight transaction's result.
-  auto gc = executor_states_->gc_executor_context(block_id);
-  std::ignore = ctx.release();
-  return gc;
+  return executor_states_->gc_executor_context(block_id);
 }
 
 } // namespace hogd

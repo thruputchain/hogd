@@ -14,6 +14,7 @@
 #include "auth_rpc.hh"
 #include "hogd/auth_claim/status.h"
 #include "hogd/auth_claim/verify.h"
+#include "hogd/base/async_join.h"
 #include "hogd/base/chunk_items.h"
 #include "hogd/base/chunk_position.h"
 #include "hogd/base/chunk_run_sender.h"
@@ -505,9 +506,7 @@ AuthServer::verify_transactions(BlockHeight height,
                              result_span.subspan(chunk.start, count), auth_data,
                              network_hash_));
   }
-  for (x23::Async<void> &handle : handles) {
-    co_await handle;
-  }
+  co_await AsyncJoin::all(handles);
   co_return results;
 }
 

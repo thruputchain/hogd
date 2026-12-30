@@ -106,11 +106,11 @@ StorageLongHash
 HogDbDAO::compute_full_db_hash()
 {
   PerThread<LtHash16> per_thread_hash;
-  for_each_state_item([&per_thread_hash](std::span<const std::byte> key,
-                                         uint8_t type,
-                                         std::span<const std::byte> value) {
-    lthash_add_item(*per_thread_hash, key, type, value);
-  });
+  for_each_state_item(
+      [&per_thread_hash](std::span<const std::byte> key, uint8_t type,
+                         std::span<const std::byte> value) noexcept {
+        lthash_add_item(*per_thread_hash, key, type, value);
+      });
 
   LtHash16 db_hash;
   auto ul = per_thread_hash.lock_threads();
@@ -124,7 +124,7 @@ void
 HogDbDAO::for_each_state_item(GetEachCallback fn)
 {
   db_.get_each_parallel([&fn](std::span<const std::byte> key, uint8_t type,
-                              std::span<const std::byte> value) {
+                              std::span<const std::byte> value) noexcept {
     if (is_state_item(key))
       fn(key, type, value);
   });
@@ -693,7 +693,7 @@ HogDbDAO::get_charged_storage_cost_and_cache_data(
         }
       }
       return std::make_pair(cost_model->get_auth_data_cost(active_keys),
-                            ItemLockCacheData::from_none());
+                            ItemLockCacheData::from_auth_row(std::move(*r)));
     }
   case ItemKeyType::kItemKeyTypeReplayCache:
     assert(key.is_replay_cache());

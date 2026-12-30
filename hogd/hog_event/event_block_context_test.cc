@@ -27,6 +27,7 @@
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/init.h"
 #include "hogd/xdr/event_pair_codec.h"
+#include "hogd/xdr/indexer_payload_validation.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
@@ -90,7 +91,7 @@ void
 finish_file(EventBlockContext &context)
 {
   context.finish_file_write()();
-  context.finish_file(context.get_root_hash())();
+  context.finish_file(context.get_events_hash())();
 }
 
 TxEventLog
@@ -120,7 +121,7 @@ TEST_F(EventBlockContextTest, BasicTest)
   context.executor_close_block();
 
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
   EXPECT_TRUE(std::filesystem::exists(
       EventBlockContext::final_events_filename(temp_dir_, hash)));
 
@@ -142,7 +143,7 @@ TEST_F(EventBlockContextTest, TestEmptyBlockWithExecutor)
   context.executor_open_block();
   context.executor_close_block();
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
   EXPECT_TRUE(std::filesystem::exists(
       EventBlockContext::final_events_filename(temp_dir_, hash)));
   auto event_logs = parse_event_logs(
@@ -155,7 +156,7 @@ TEST_F(EventBlockContextTest, TestEmptyBlockNoExecutor)
                             EventBlockContext::create_events_file(temp_dir_,
                                                                   1));
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
   EXPECT_TRUE(std::filesystem::exists(
       EventBlockContext::final_events_filename(temp_dir_, hash)));
   auto event_logs = parse_event_logs(
@@ -198,7 +199,8 @@ TEST_F(EventBlockContextTest, OutboundHashHoldsEachMessageOfTheBlockOnce)
   EXPECT_EQ(context.get_outbound_hash(), expected.root_hash(1));
 }
 
-TEST_F(EventBlockContextTest, RecycledContextStartsWithNoOutboundMessages)
+TEST_F(EventBlockContextTest,
+       RecycledContextStartsWithNoEventsOrOutboundMessages)
 {
   EventBlockContext first(temp_dir_, 1,
                           EventBlockContext::create_events_file(temp_dir_, 1));
@@ -216,6 +218,8 @@ TEST_F(EventBlockContextTest, RecycledContextStartsWithNoOutboundMessages)
   finish_file(second);
 
   EXPECT_EQ(second.get_outbound_hash(), OutboundTree().root_hash(1));
+  EXPECT_EQ(second.get_events_hash(),
+            compute_indexer_outbox_event_root({}, {}));
 }
 
 // What happens if there's a conflict on a filename
@@ -236,7 +240,7 @@ TEST_F(EventBlockContextTest, TestDuplicateEventBlocks)
       {})());
   context.executor_close_block();
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
   EXPECT_TRUE(std::filesystem::exists(
       EventBlockContext::final_events_filename(temp_dir_, hash)));
   auto event_logs = parse_event_logs(
@@ -260,7 +264,7 @@ TEST_F(EventBlockContextTest, TestDuplicateEventBlocks)
       {})());
   context2.executor_close_block();
   finish_file(context2);
-  auto hash2 = context2.get_root_hash();
+  auto hash2 = context2.get_events_hash();
   EXPECT_EQ(hash, hash2);
   auto event_logs2 = parse_event_logs(
       EventBlockContext::final_events_filename(temp_dir_, hash2));
@@ -292,7 +296,7 @@ TEST_F(EventBlockContextTest, DifferentBlocksHaveDifferentHashes)
       {})());
   context.executor_close_block();
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
   EXPECT_TRUE(std::filesystem::exists(
       EventBlockContext::final_events_filename(temp_dir_, hash)));
   auto event_logs = parse_event_logs(
@@ -316,7 +320,7 @@ TEST_F(EventBlockContextTest, DifferentBlocksHaveDifferentHashes)
       {})());
   context2.executor_close_block();
   finish_file(context2);
-  auto hash2 = context2.get_root_hash();
+  auto hash2 = context2.get_events_hash();
   EXPECT_NE(hash, hash2);
   auto event_logs2 = parse_event_logs(
       EventBlockContext::final_events_filename(temp_dir_, hash2));
@@ -354,7 +358,7 @@ TEST_F(EventBlockContextTest, AbandonThenAddEvent)
 
   // Try to add an event after abandoning - this shouldn't crash
   // The event won't be written to the file (since state is kAbandoned),
-  // but it should still update the trie and not panic.
+  // but it should still update the events hash and not panic.
   // open_executor_handles_ is still > 0 (abandon doesn't decrement it).
   EXPECT_TRUE(context.add_event(
       EventPairCodec::encode(
@@ -417,7 +421,7 @@ TEST_F(EventBlockContextTest, MultipleExecutors)
   context.await_all_executors_closed()();
 
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
   auto event_logs = parse_event_logs(
       EventBlockContext::final_events_filename(temp_dir_, hash));
   EXPECT_EQ(event_logs.size(), 2);
@@ -625,7 +629,13 @@ TEST_F(EventBlockContextTest, StressWriteEventDuringFinish)
   }
 
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
+
+  // The hash sums what each thread added.
+  auto pairs = read_final_events_file(temp_dir_, hash);
+  ASSERT_TRUE(pairs.has_value()) << pairs.error();
+  EXPECT_EQ(hash, compute_indexer_outbox_event_root(pairs->event_logs,
+                                                    pairs->tx_bodies));
 
   // Parse the output and verify that every accepted event is present.
   auto event_logs = parse_event_logs(
@@ -696,7 +706,7 @@ TEST_F(EventBlockContextTest, TwoFlushEpochsDoNotDeadlock)
 
     context.executor_close_block();
     co_await context.finish_file_write();
-    co_await context.finish_file(context.get_root_hash());
+    co_await context.finish_file(context.get_events_hash());
   }(pool, context)();
 }
 
@@ -713,7 +723,6 @@ main(int argc, char *argv[])
 }
 
 // Test the stream-writeback path with an actual payload above the threshold.
-// Large transaction bodies keep the event-trie memory small even in Debug.
 #ifdef __linux__
 namespace hogd {
 namespace {
@@ -747,7 +756,7 @@ TEST_F(EventBlockContextTest, StreamWritebackUnsupportedStillDurablyCloses)
   add_writeback_test_payload(context);
   context.executor_close_block();
   finish_file(context);
-  const auto hash = context.get_root_hash();
+  const auto hash = context.get_events_hash();
   EXPECT_EQ(context.log_stats.writeback_count, 1);
   EXPECT_TRUE(context.log_stats.writeback_unsupported);
   EXPECT_EQ(context.log_stats.writeback_bytes, 0);
@@ -787,7 +796,7 @@ TEST_F(EventBlockContextTest, StreamWritebackRetriesInterruptedHint)
   EXPECT_FALSE(context.log_stats.writeback_unsupported);
   EXPECT_GT(context.log_stats.writeback_bytes, 0U);
   EXPECT_TRUE(
-      read_final_events_file(temp_dir_, context.get_root_hash()).has_value());
+      read_final_events_file(temp_dir_, context.get_events_hash()).has_value());
 }
 
 TEST_F(EventBlockContextTest, OptionalStreamWritebackErrorsFallBack)
@@ -815,7 +824,7 @@ TEST_F(EventBlockContextTest, OptionalStreamWritebackErrorsFallBack)
     EXPECT_TRUE(context.log_stats.writeback_unsupported);
     EXPECT_EQ(context.log_stats.writeback_count, 1U);
     EXPECT_EQ(context.log_stats.writeback_bytes, 0U);
-    auto root = context.get_root_hash();
+    auto root = context.get_events_hash();
     auto file = EventBlockContext::final_events_filename(temp_dir_, root);
     EXPECT_TRUE(read_final_events_file(temp_dir_, root).has_value());
     EXPECT_EQ(std::filesystem::file_size(file),

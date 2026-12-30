@@ -20,18 +20,18 @@
 
 namespace hogd {
 
-PerThreadARC<ExecutorContext> *
+PerThreadARCRef<ExecutorContext>
 ExecutorStateManager::get_executor_context_slow(BlockID block_id)
 {
   std::scoped_lock g(active_blocks_lock_);
   auto it = active_blocks_.find(block_id);
   if (it == active_blocks_.end() ||
       !it->second.context.try_acquire_reference()) {
-    return nullptr;
+    return {};
   }
   // cache in threadlocal so we avoid contention on the active_blocks_ map
   context_cache_.insert(block_id, &it->second.context);
-  return &it->second.context;
+  return PerThreadARCRef<ExecutorContext>(&it->second.context);
 }
 
 x23::Async<ExecResult>
@@ -94,7 +94,7 @@ x23::Async<ExecResult>
 ExecutorStateManager::remove_block(BlockID block_id)
 {
   trace("Removing block {}", block_id);
-  PerThreadARC<ExecutorContext> *ctx = nullptr;
+  PerThreadARCRef<ExecutorContext> ctx;
   {
     std::scoped_lock g(active_blocks_lock_);
     auto it = active_blocks_.find(block_id);
@@ -109,15 +109,16 @@ ExecutorStateManager::remove_block(BlockID block_id)
     it->second.closing = true;
     // Hold a reference so the context survives the close and gc does not run
     // first.
-    ctx = &it->second.context;
-    const bool acquired = ctx->try_acquire_reference();
+    auto &arc = it->second.context;
+    const bool acquired = arc.try_acquire_reference();
     CHECK(acquired);
-    const bool unreferenced = ctx->initiate_shutdown();
+    ctx = PerThreadARCRef<ExecutorContext>(&arc);
+    const bool unreferenced = arc.initiate_shutdown();
     CHECK(!unreferenced);
   }
 
   ExecResult result = ExecResult::ExecResultOK;
-  auto event_error = co_await ctx->get().await_event_return();
+  auto event_error = co_await ctx->await_event_return();
 
   // Notify event server that we're closing our handle to this block
   auto close_res = co_await event_server_proxy_.close_block(block_id);
@@ -148,7 +149,7 @@ ExecutorStateManager::remove_block(BlockID block_id)
     }
   }
 
-  if (ctx->release_reference()) {
+  if (ctx.release_reference()) {
     // We held the last reference, so gc runs here before we return: a late
     // event error from a straggler callback can still be folded into the
     // finish_block result.

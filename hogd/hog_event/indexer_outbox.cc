@@ -360,17 +360,22 @@ encode_file(const Payload &payload)
   // writing a corrupt record.
   IndexerOutboxRecordHeader header =
       make_header(payload, payload_size, SHA256Hash{});
-  x23::Buf header_bytes = x23::serialize(header);
+  x23::Buf header_bytes;
+  auto status = x23::try_serialize_to(&header_bytes, header);
+  CHECK(status.has_value());
   if (header_bytes.size() > kMaxIndexerOutboxHeaderBytes) {
     return std::unexpected("indexer outbox header exceeds bounded limit");
   }
-  x23::Buf file_bytes =
-      x23::serialize(static_cast<uint32_t>(header_bytes.size()));
+  x23::Buf file_bytes;
+  status = x23::try_serialize_to(&file_bytes,
+                                 static_cast<uint32_t>(header_bytes.size()));
+  CHECK(status.has_value());
   const size_t header_offset = file_bytes.size();
   file_bytes.append_range(header_bytes);
   const size_t payload_offset = file_bytes.size();
   file_bytes.reserve(payload_offset + payload_size);
-  x23::serialize_to(&file_bytes, payload);
+  status = x23::try_serialize_to(&file_bytes, payload);
+  CHECK(status.has_value());
   CHECK_EQ(file_bytes.size() - payload_offset, payload_size);
 
   // Only epoch-origin records carry a payload digest; candidate and committed
@@ -386,7 +391,9 @@ encode_file(const Payload &payload)
   if constexpr (std::same_as<Payload, IndexerOutboxEpochOrigin>) {
     header.payload_digest =
         sha256(x23::BufView(file_bytes.data() + payload_offset, payload_size));
-    x23::Buf final_header_bytes = x23::serialize(header);
+    x23::Buf final_header_bytes;
+    status = x23::try_serialize_to(&final_header_bytes, header);
+    CHECK(status.has_value());
     CHECK_EQ(final_header_bytes.size(), header_bytes.size());
     std::ranges::copy(final_header_bytes, file_bytes.begin() + header_offset);
   }
@@ -662,7 +669,9 @@ IndexerOutboxStore::publish_candidate_encoded(
       .block_height = block_height,
       .event_root = event_root,
   };
-  x23::Buf head = x23::serialize(shape);
+  x23::Buf head;
+  auto status = x23::try_serialize_to(&head, shape);
+  CHECK(status.has_value());
   CHECK_GE(head.size(), 2 * sizeof(uint32_t));
   head.resize(head.size() - (2 * sizeof(uint32_t)));
 
@@ -688,8 +697,11 @@ IndexerOutboxStore::publish_candidate_encoded(
   }
 
   // [prefix][event count][event elements][body count][body elements]
-  x23::serialize_to(&head, pair_count);
-  const x23::Buf body_count = x23::serialize(pair_count);
+  status = x23::try_serialize_to(&head, pair_count);
+  CHECK(status.has_value());
+  x23::Buf body_count;
+  status = x23::try_serialize_to(&body_count, pair_count);
+  CHECK(status.has_value());
   const size_t payload_size =
       head.size() + event_bytes + body_count.size() + body_bytes;
   if (auto size = indexer_outbox_file_size_for_payload(payload_size); !size) {
@@ -714,12 +726,16 @@ IndexerOutboxStore::publish_candidate_encoded(
   // shape yields the same header the structured path would produce.
   IndexerOutboxRecordHeader header =
       make_header(shape, payload_size, SHA256Hash{});
-  x23::Buf header_bytes = x23::serialize(header);
+  x23::Buf header_bytes;
+  status = x23::try_serialize_to(&header_bytes, header);
+  CHECK(status.has_value());
   if (header_bytes.size() > kMaxIndexerOutboxHeaderBytes) {
     return std::unexpected("indexer outbox header exceeds bounded limit");
   }
-  const x23::Buf length_prefix =
-      x23::serialize(static_cast<uint32_t>(header_bytes.size()));
+  x23::Buf length_prefix;
+  status = x23::try_serialize_to(&length_prefix,
+                                 static_cast<uint32_t>(header_bytes.size()));
+  CHECK(status.has_value());
 
   std::vector<std::span<const std::byte>> file_pieces;
   file_pieces.reserve(2 + payload_pieces.size());
@@ -898,10 +914,15 @@ IndexerOutboxStore::publish_committed_stored(
     if (auto ensured = ensure_events_file(*payload_for_ensure); !ensured) {
       co_return ensured;
     }
-    if (auto ensured = publish_payload_file(
-            outbound_file_basename(payload_for_ensure->consensus_value
-                                       .proposal_header.events_hash),
-            x23::serialize(payload_for_ensure->outbound_messages));
+    x23::Buf outbound_bytes;
+    auto status = x23::try_serialize_to(&outbound_bytes,
+                                        payload_for_ensure->outbound_messages);
+    CHECK(status.has_value());
+    if (auto ensured =
+            publish_payload_file(outbound_file_basename(
+                                     payload_for_ensure->consensus_value
+                                         .proposal_header.events_hash),
+                                 outbound_bytes);
         !ensured) {
       co_return ensured;
     }
@@ -2562,8 +2583,10 @@ IndexerOutboxStore::ensure_events_file(
   x23::Buf bytes;
   CHECK_EQ(payload.event_logs.size(), payload.tx_bodies.size());
   for (size_t i = 0; i < payload.event_logs.size(); ++i) {
-    x23::serialize_to(&bytes, payload.event_logs[i]);
-    x23::serialize_to(&bytes, payload.tx_bodies[i]);
+    auto status = x23::try_serialize_to(&bytes, payload.event_logs[i]);
+    CHECK(status.has_value());
+    status = x23::try_serialize_to(&bytes, payload.tx_bodies[i]);
+    CHECK(status.has_value());
   }
 
   return publish_payload_file(name, bytes);

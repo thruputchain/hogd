@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "db_sched.hh"
+#include "hogd/base/async_join.h"
 #include "hogd/base/average_age.h"
 #include "hogd/base/chunk_items.h"
 #include "hogd/base/chunk_position.h"
@@ -521,9 +522,7 @@ Scheduler::prune_transaction_outcomes()
       prune_transaction_outcomes_locked(shard, scheduler.current_block());
     }(*this, shard));
   }
-  for (auto &handle : handles) {
-    co_await handle;
-  }
+  co_await AsyncJoin::all(handles);
 }
 
 void
@@ -610,9 +609,7 @@ Scheduler::record_committed_transaction_outcomes(
           }
         }(*this, transaction_outcome_shards_[i], batches[i], outcome));
   }
-  for (auto &handle : handles) {
-    co_await handle;
-  }
+  co_await AsyncJoin::all(handles);
 }
 
 void
@@ -765,6 +762,13 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
         (*tx_ptr)->signed_tx_hash == signed_tx_hash) {
       return false;
     }
+    // When a second signed encoding arrives, start the set with the first
+    // encoding's hash. We add each incoming hash below.
+    if (!(*tx_ptr)->signed_tx_hashes) {
+      auto hashes = std::make_shared<TxValue::SignedHashes>();
+      hashes->insert((*tx_ptr)->signed_tx_hash);
+      (*tx_ptr)->signed_tx_hashes = std::move(hashes);
+    }
     // Swap in the submitted encoding wherever the cached one is held. A
     // pending nomination keeps its own copy of the tx, and [reenqueue_txs()]
     // re-reads this cache, so an abandoned nomination restores this encoding.
@@ -792,7 +796,6 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
     txs_.insert_or_assign(signed_tx_hash, std::move(replacement));
     return false;
   }
-  (*tx_ptr)->signed_tx_hashes->insert(signed_tx_hash);
   CHECK_PTR(txs_.insert(signed_tx_hash, *tx_ptr).first);
   // [txs_by_body_.find_or_insert()] acquires a lock, so the increment to
   // [tx_cache_size_] happens after the tx is added to the cache from the
@@ -814,6 +817,12 @@ Scheduler::erase_cached_tx(const TransactionHash &tx_hash)
     // anyone accessing the tx in the cache.
     tx_cache_size_.fetch_sub(1, std::memory_order_relaxed);
     CHECK_EQ(txs_by_body_.remove(tx_hash, txs_lock), 1UL);
+  }
+  // No set means we cached only one signed encoding of this transaction.
+  // The [txs_] cache stores its hash as the key for that encoding.
+  if (!tx_value->signed_tx_hashes) {
+    CHECK_EQ(txs_.remove(tx_value->signed_tx_hash), 1UL);
+    return;
   }
   for (const SignedTransactionHash &signed_hash : *tx_value->signed_tx_hashes) {
     CHECK_EQ(txs_.remove(signed_hash), 1UL);
@@ -911,9 +920,7 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
     }(&chunk, txs, tx_hashes, signed_tx_hashes, on_variant, ages, outcomes,
                                                         *this));
   }
-  for (x23::Async<void> &handle : handles) {
-    co_await handle;
-  }
+  co_await AsyncJoin::all(handles);
 
   std::vector<AccountKey> account_keys;
   account_keys.reserve(ages.found.size());
@@ -1228,9 +1235,7 @@ Scheduler::process_transfers(const BlockTransfers &transfers)
       co_return;
     }(chunk, &transfers, this));
   }
-  for (x23::Async<void> &handle : handles) {
-    co_await handle;
-  }
+  co_await AsyncJoin::all(handles);
 }
 
 void
@@ -1626,14 +1631,13 @@ Scheduler::remove_from_scheduler(x23::span<const TransactionHash> tx_hashes)
           co_return num_removed_from_runqueue;
         }(&chunks[i], tx_hashes, accounts, *this));
   }
+  // GCC 15 miscompiles a co_await in a range-for initializer and crashes on
+  // resume.
+  const std::vector<size_t> removed_per_chunk =
+      co_await AsyncJoin::all(handles);
   size_t total_removed_from_runqueue = 0;
-  // There may be fewer chunks that [kNumThreads], so we iterate through the
-  // number of chunks. If we were to iterate through all of the awaitables,
-  // we would deadlock waiting on awaitables for coroutines that do not have a
-  // chunk.
-  for (size_t i = 0; i < chunks.size(); i++) {
-    x23::Async<size_t> &handle = handles[i];
-    total_removed_from_runqueue += co_await handle;
+  for (const size_t removed : removed_per_chunk) {
+    total_removed_from_runqueue += removed;
   }
 
   // [accounts.for_each()] holds each shard's lock while it runs its callback,

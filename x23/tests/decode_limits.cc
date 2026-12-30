@@ -36,7 +36,7 @@ TEST(DecodeLimits, VectorIsCheckedAgainstTheCurrentLimit)
   // Rejected from the length prefix alone: no element bytes follow it.
   auto status = try_deserialize(&out, BufViewEnd(serialize(std::uint32_t{3})));
   ASSERT_FALSE(status);
-  EXPECT_EQ(status.error(), XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(status.error(), XdrErrorCode::kMalformed);
   EXPECT_EQ(out.size(), 2U);
 
   limit = 3;

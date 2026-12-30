@@ -4,7 +4,6 @@
 #include <cassert>
 #include <cstddef>
 #include <cstring>
-#include <exception>
 #include <sys/socket.h>
 #include <type_traits>
 
@@ -55,14 +54,11 @@ public:
   BorrowedQueueEntryReply &operator=(BorrowedQueueEntryReply &&) = delete;
   BorrowedQueueEntryReply &operator=(const BorrowedQueueEntryReply &) = delete;
 
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   ~BorrowedQueueEntryReply()
   {
-    try {
-      if (btx_ && btx_->release_reference()) {
-        ctx_->remove_shutdown_block_tx(block_);
-      }
-    } catch (...) {
-      std::terminate();
+    if (btx_ && btx_->release_reference()) {
+      ctx_->remove_shutdown_block_tx(block_);
     }
   }
 

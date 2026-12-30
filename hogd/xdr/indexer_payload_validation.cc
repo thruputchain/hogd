@@ -14,24 +14,13 @@
 #include "hogd/container/merkle/node.h"
 #include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/xdr/events_hasher.h"
 #include "indexer.hh"
 #include "outbound_queue.hh"
 #include "transaction.hh"
 #include "types.hh"
-#include "x23/serialize.h"
-#include "x23/vec.h"
 
 namespace hogd {
-void
-serialize_event_commitment_leaf(
-    x23::Buf &buf, const TxEventLog &event,
-    const NondeterministicProposalData &nondeterministic_data)
-{
-  buf.resize_uninitialized(0);
-  x23::serialize_to(&buf, event);
-  x23::serialize_to(&buf, nondeterministic_data);
-}
-
 IndexerPayloadStatus<IndexerPayloadRoots>
 compute_indexer_payload_roots(const TxEventLogBatch &event_logs,
                               const ProposedTransactionBatch &tx_bodies)
@@ -40,9 +29,8 @@ compute_indexer_payload_roots(const TxEventLogBatch &event_logs,
     return std::unexpected("event/body batch cardinalities differ");
   }
 
-  MerkleTriePrefix event_trie(/*allocator_type=*/Allocator<Node>::Type::kBump);
+  EventsHasher events_hasher;
   MerkleTriePrefix tx_trie(/*allocator_type=*/Allocator<Node>::Type::kBump);
-  x23::Buf event_leaf;
   for (size_t i = 0; i < tx_bodies.size(); ++i) {
     const TransactionHash body_hash = sha256(tx_bodies[i].signed_tx.tx);
     if (body_hash != event_logs[i].tx_hash) {
@@ -52,17 +40,11 @@ compute_indexer_payload_roots(const TxEventLogBatch &event_logs,
     if (!tx_trie.insert(HexArray(body_hash), std::span<const std::byte>())) {
       return std::unexpected("event/body batch contains duplicate hashes");
     }
-    serialize_event_commitment_leaf(
-        event_leaf, event_logs[i], tx_bodies[i].nondeterministic_proposal_data);
-    const std::span<const std::byte> bytes =
-        std::as_bytes(std::span(event_leaf));
-    if (!event_trie.insert(bytes.first<32>(), bytes.subspan(32))) {
-      return std::unexpected("event/body batch contains duplicate hashes");
-    }
+    events_hasher.add(event_logs[i],
+                      tx_bodies[i].nondeterministic_proposal_data);
   }
-  event_trie.generate_all_hashes(/*num_threads=*/1);
   tx_trie.generate_all_hashes(/*num_threads=*/1);
-  return IndexerPayloadRoots{.events_hash = event_trie.get_root_hash(),
+  return IndexerPayloadRoots{.events_hash = events_hasher.digest(),
                              .txs_hash = tx_trie.get_root_hash()};
 }
 
@@ -71,17 +53,11 @@ compute_indexer_outbox_event_root(const TxEventLogBatch &event_logs,
                                   const ProposedTransactionBatch &tx_bodies)
 {
   CHECK_EQ(event_logs.size(), tx_bodies.size());
-  MerkleTriePrefix trie(/*allocator_type=*/Allocator<Node>::Type::kBump);
-  x23::Buf event_leaf;
+  EventsHasher hasher;
   for (size_t i = 0; i < event_logs.size(); ++i) {
-    serialize_event_commitment_leaf(
-        event_leaf, event_logs[i], tx_bodies[i].nondeterministic_proposal_data);
-    const std::span<const std::byte> bytes =
-        std::as_bytes(std::span(event_leaf));
-    CHECK(trie.insert(bytes.first<32>(), bytes.subspan(32)));
+    hasher.add(event_logs[i], tx_bodies[i].nondeterministic_proposal_data);
   }
-  trie.generate_all_hashes(/*num_threads=*/1);
-  return trie.get_root_hash();
+  return hasher.digest();
 }
 
 IndexerPayloadStatus<TxsHash>

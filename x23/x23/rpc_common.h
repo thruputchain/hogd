@@ -125,7 +125,7 @@ constexpr inline std::uint32_t kLastFragment = 0x8000'0000U;
 try_check_max_message_size(size_t max_message_size)
 {
   if (max_message_size > kMaxRecordPayloadSize) [[unlikely]]
-    return XdrError{XdrErrorCode::kRecordTooLarge};
+    return XdrError{XdrErrorCode::kMalformed};
   return {};
 }
 

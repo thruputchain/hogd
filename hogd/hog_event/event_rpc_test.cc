@@ -1244,36 +1244,6 @@ TEST_F(EventRpcTest, BasicUsage)
   EXPECT_EQ(mempool_rpc.eventsched_abandon_block(1)(), RPCError::kRPCNone);
 }
 
-TEST_F(EventRpcTest, EmitRejectsLengthsThatDoNotFit)
-{
-  EventRPCContext ctx(temp_dir());
-  EventExecRpc exec_rpc(ctx);
-  EventMempoolRpc mempool_rpc(ctx);
-  ASSERT_EQ(mempool_rpc.eventsched_open_block(1)(), RPCError::kRPCNone);
-  ASSERT_EQ(exec_rpc.eventexecutor_open_block(1), RPCError::kRPCNone);
-
-  const ProposedTransaction body = make_body(1);
-  const EncodedTxEvent valid =
-      EventPairCodec::encode(make_event(body, 1), body);
-  EncodedTxEvent no_tx_hash = valid;
-  no_tx_hash.event_log_length = 31;
-  EncodedTxEvent past_end = valid;
-  past_end.signed_tx_length = valid.bytes.size() - valid.event_log_length + 1;
-  // The lengths' sum does not fit in 32 bits.
-  EncodedTxEvent wraps = valid;
-  wraps.signed_tx_length = UINT32_MAX;
-  for (const EncodedTxEvent &invalid : {no_tx_hash, past_end, wraps}) {
-    EXPECT_EQ(exec_rpc.eventexecutor_emit_event(1, 1, invalid, {})(),
-              RPCError::kRPCUnrecoverable);
-  }
-
-  // None of them reached the block, whose trie takes each tx_hash once.
-  EXPECT_EQ(exec_rpc.eventexecutor_emit_event(1, 1, valid, {})(),
-            RPCError::kRPCNone);
-  EXPECT_EQ(exec_rpc.eventexecutor_close_block(1), RPCError::kRPCNone);
-  EXPECT_EQ(mempool_rpc.eventsched_abandon_block(1)(), RPCError::kRPCNone);
-}
-
 TEST_F(EventRpcTest, TestAbandonBlock)
 {
   EventRPCContext ctx(temp_dir());
@@ -1696,7 +1666,7 @@ TEST_F(EventRpcTest, AbandonRacingCloseAfterExecutorsClosedIsClean)
 }
 
 // Test that processing multiple blocks recycles EventBlockContext internals.
-// The second block uses the cached trie/buffers from the first.
+// The second block uses the cached hashers/buffers from the first.
 TEST_F(EventRpcTest, RecycleContextAcrossBlocks)
 {
   EventRPCContext ctx(temp_dir());
@@ -3589,6 +3559,21 @@ TEST_F(EventRpcTest, ReconciliationRejectsCommittedRecordWithMissingEventsFile)
   EXPECT_FALSE(restarted.reconcile_outbox_tip(215, value)().has_value());
 }
 
+TEST_F(EventRpcTest, ReconciliationReturnsInternalErrorForEventsFileStatFailure)
+{
+  EventRPCContext ctx(temp_dir());
+  ConsensusValue tip{};
+  const auto file = events_file(tip);
+  std::filesystem::create_symlink(file.filename(), file);
+
+  auto status = ctx.reconcile_outbox_tip(0, tip)();
+  ASSERT_FALSE(status.has_value());
+  EXPECT_EQ(status.error().code(), EventErrorCode::kInternal);
+
+  std::filesystem::remove(file);
+  EXPECT_TRUE(ctx.reconcile_outbox_tip(0, tip)().has_value());
+}
+
 TEST_F(EventRpcTest, ReconciliationRejectsMismatchedCommittedRecordAhead)
 {
   EventRPCContext ctx(temp_dir());
@@ -4012,9 +3997,9 @@ TEST_F(EventRpcTest, ReusedBlockIdWithLinkedTempDoesNotTruncatePublishedFile)
 
 TEST_F(EventRpcTest, EmptyBlocksShareOneEventsFileAcrossHeights)
 {
-  // Every empty block has the same event root -- the empty trie's -- so they
-  // all publish under one content-addressed name.  That name is therefore not
-  // one block's property: it has to survive until the last block holding it
+  // Every empty block has the same event root, the hash of no events, so
+  // they all publish under one content-addressed name.  That name is therefore
+  // not one block's property: it has to survive until the last block holding it
   // has settled, whatever order they close and commit in.
   EventRPCContext ctx(temp_dir());
   EventMempoolRpc rpc(ctx);

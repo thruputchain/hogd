@@ -5,7 +5,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <mutex>
 #include <optional>
 #include <stop_token>
@@ -27,10 +26,8 @@
 #include "indexer.hh"
 #include "types.hh"
 #include "x23/fastclock.h"
-#include "x23/rpc_common.h"
 #include "x23/serialize.h"
 #include "x23/sockio.h"
-#include "x23/vec.h"
 
 namespace hogd {
 
@@ -38,13 +35,6 @@ namespace {
 
 constexpr std::string_view kLostEventServer =
     "lost the event server connection";
-
-template<typename T>
-bool
-xdr_equal(const T &lhs, const T &rhs)
-{
-  return x23::serialize(lhs) == x23::serialize(rhs);
-}
 
 } // namespace
 
@@ -106,7 +96,7 @@ IndexerPullController::connect_once()
   if (stopping_.load(std::memory_order_acquire)) {
     return false;
   }
-  event_client_.emplace(std::move(*client));
+  event_client_.emplace(std::move(client->__send_call));
   return true;
 }
 
@@ -116,7 +106,7 @@ IndexerPullController::initialize_origin_if_needed(
 {
   const IndexerProgress before = db_.durable_progress();
   if (before.state() == IndexerProgressState::IndexerProgressInitialized &&
-      xdr_equal(before.initialized().origin, origin)) {
+      before.initialized().origin == origin) {
     return false;
   }
 
@@ -128,43 +118,42 @@ IndexerPullController::initialize_origin_if_needed(
   }
   const IndexerProgress after = db_.durable_progress();
   if (after.state() != IndexerProgressState::IndexerProgressInitialized ||
-      !xdr_equal(after.initialized(), initialized.progress()) ||
-      !xdr_equal(after.initialized().origin, origin)) {
+      after.initialized() != initialized.progress() ||
+      after.initialized().origin != origin) {
     panic(
         "indexer epoch initialization returned inconsistent durable progress");
   }
-  return !xdr_equal(before, after);
+  return before != after;
 }
 
 bool
 IndexerPullController::pull_tx_failures(event_indexer_client_t &client)
 {
-  try {
-    IndexerTxFailureNoticeBatch notices =
-        client.event_indexer_pull_tx_failures()();
-    IndexerStatus<BlockHeight> watermark_status = db_.latest_block();
-    if (!watermark_status) {
-      error("indexer tx-failure pull: {}", watermark_status.error());
+  auto notices = client.event_indexer_pull_tx_failures()();
+  if (!notices) {
+    switch (notices.error().code()) {
+    case x23::XdrErrorCode::kConnectionClosed:
+    case x23::XdrErrorCode::kSystemError:
+    case x23::XdrErrorCode::kRpcFailed:
+      if (!stopping_.load(std::memory_order_acquire)) {
+        warn("indexer tx-failure pull transport failed: {}", notices.error());
+      }
       return false;
+    default:
+      panic("malformed indexer tx-failure pull reply: {}", notices.error());
     }
-    const BlockHeight watermark = *watermark_status;
-    for (const IndexerTxFailureNotice &notice : notices) {
-      failure_cache_.report(notice.tx_hash, notice.diagnostic, watermark);
-    }
-    failure_cache_.prune(watermark);
-    return true;
-  } catch (const x23::XdrBadInput &e) {
-    panic("malformed indexer tx-failure pull reply: {}", e.what());
-  } catch (const x23::XdrLengthError &e) {
-    panic("malformed indexer tx-failure pull reply: {}", e.what());
-  } catch (const x23::XdrException &e) {
-    if (!stopping_.load(std::memory_order_acquire)) {
-      warn("indexer tx-failure pull transport failed: {}", e.what());
-    }
-    return false;
-  } catch (const std::exception &e) {
-    panic("internal indexer tx-failure pull failure: {}", e.what());
   }
+  IndexerStatus<BlockHeight> watermark_status = db_.latest_block();
+  if (!watermark_status) {
+    error("indexer tx-failure pull: {}", watermark_status.error());
+    return false;
+  }
+  const BlockHeight watermark = *watermark_status;
+  for (const IndexerTxFailureNotice &notice : *notices) {
+    failure_cache_.report(notice.tx_hash, notice.diagnostic, watermark);
+  }
+  failure_cache_.prune(watermark);
+  return true;
 }
 
 IndexerCommittedBlock
@@ -198,17 +187,7 @@ IndexerPullController::run(const std::stop_token &stop)
       client = event_client_;
     }
     if (!client) {
-      try {
-        if (!connect_once()) {
-          if (!wait(stop, options_.retry_delay)) {
-            return;
-          }
-          continue;
-        }
-      } catch (const x23::XdrException &e) {
-        if (!stopping_.load(std::memory_order_acquire)) {
-          warn("indexer event connection failed: {}", e.what());
-        }
+      if (!connect_once()) {
         if (!wait(stop, options_.retry_delay)) {
           return;
         }
@@ -225,7 +204,7 @@ IndexerPullController::run(const std::stop_token &stop)
 
     bool retry_delay = false;
     bool caught_up_delay = false;
-    try {
+    {
       const IndexerProgress requested_progress = db_.durable_progress();
       EventIndexerPullRequest request{
           .protocol = version::kHogdProtocol(),
@@ -244,11 +223,28 @@ IndexerPullController::run(const std::stop_token &stop)
             IndexerProgress(IndexerProgressState::IndexerProgressCaughtUp);
         request.progress.initialized() = requested_progress.initialized();
       }
-      EventIndexerPullResult result =
-          client->event_indexer_pull_next(request)();
+      auto reply = client->event_indexer_pull_next(request)();
       if (stop.stop_requested()) {
         return;
       }
+      if (!reply) {
+        switch (reply.error().code()) {
+        case x23::XdrErrorCode::kConnectionClosed:
+        case x23::XdrErrorCode::kSystemError:
+          warn("indexer pull transport failed: {}", reply.error());
+          mark_not_ready(std::string(kLostEventServer));
+          reset_event_client();
+          if (!wait(stop, options_.retry_delay)) {
+            return;
+          }
+          continue;
+        case x23::XdrErrorCode::kRpcFailed:
+          panic("event rejected indexer pull RPC: {}", reply.error());
+        default:
+          panic("malformed indexer pull reply: {}", reply.error());
+        }
+      }
+      auto &result = *reply;
 
       switch (result.outcome()) {
       case EventIndexerPullOutcome::EventIndexerPullBlock:
@@ -276,8 +272,8 @@ IndexerPullController::run(const std::stop_token &stop)
         const IndexerProgress durable = db_.durable_progress();
         if (durable.state() !=
                 IndexerProgressState::IndexerProgressInitialized ||
-            !xdr_equal(durable.initialized(), applied.progress()) ||
-            !xdr_equal(applied.progress().origin, pulled.origin) ||
+            durable.initialized() != applied.progress() ||
+            applied.progress().origin != pulled.origin ||
             applied.progress().contiguous_height != pulled_height ||
             applied.progress().last_consensus_hash !=
                 pulled_identity.consensus_hash) {
@@ -322,10 +318,10 @@ IndexerPullController::run(const std::stop_token &stop)
           mark_behind();
           break;
         }
-        if (!xdr_equal(durable, requested_progress) ||
+        if (durable != requested_progress ||
             durable.state() !=
                 IndexerProgressState::IndexerProgressInitialized ||
-            !xdr_equal(durable.initialized().origin, result.origin())) {
+            durable.initialized().origin != result.origin()) {
           panic("caught-up reply disagrees with current durable progress");
         }
         mark_caught_up();
@@ -348,25 +344,6 @@ IndexerPullController::run(const std::stop_token &stop)
         reset_event_client();
         retry_delay = true;
       }
-    } catch (const x23::XdrCallFailed &e) {
-      if (stopping_.load(std::memory_order_acquire)) {
-        return;
-      }
-      panic("event rejected indexer pull RPC: {}", e.what());
-    } catch (const x23::XdrBadInput &e) {
-      panic("malformed indexer pull reply: {}", e.what());
-    } catch (const x23::XdrLengthError &e) {
-      panic("malformed indexer pull reply: {}", e.what());
-    } catch (const x23::XdrException &e) {
-      if (stopping_.load(std::memory_order_acquire)) {
-        return;
-      }
-      warn("indexer pull transport failed: {}", e.what());
-      mark_not_ready(std::string(kLostEventServer));
-      reset_event_client();
-      retry_delay = true;
-    } catch (const std::exception &e) {
-      panic("internal indexer pull failure: {}", e.what());
     }
 
     const auto delay =

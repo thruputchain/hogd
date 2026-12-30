@@ -12,7 +12,7 @@
 
 namespace hogd {
 
-inline constexpr uint32_t kIndexerOutboxFormatVersion = 2;
+inline constexpr uint32_t kIndexerOutboxFormatVersion = 3;
 // x23's unchunked record marker has 31 payload-length bits. Keep this limit
 // local to the indexer replay path instead of narrowing unrelated bulk RPCs.
 inline constexpr size_t kIndexerRpcMaxMessageSize = kMaxEventsFileBytes;
@@ -22,13 +22,6 @@ struct IndexerPayloadRoots {
   EventsHash events_hash;
   TxsHash txs_hash;
 };
-
-// Serializes the canonical event-trie leaf preimage into buf. The leaf key is
-// the first 32 bytes; its value is the remainder of the event followed by
-// nondeterministic data.
-void serialize_event_commitment_leaf(
-    x23::Buf &buf, const TxEventLog &event,
-    const NondeterministicProposalData &nondeterministic_data);
 
 IndexerPayloadStatus<IndexerPayloadRoots>
 compute_indexer_payload_roots(const TxEventLogBatch &event_logs,

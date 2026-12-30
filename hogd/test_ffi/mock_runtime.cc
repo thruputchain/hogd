@@ -54,12 +54,6 @@ MockRuntime::invoke_off_pool(MethodID method_id)
     SyscallHandlerContext *context = owner_;
     SyscallHandlerContext::ScopedContext scoped_context(context);
     context->push_mock_runtime(this);
-    // Pop on every exit path. MockContract::invoke() now catches the foreign
-    // callback's exceptions and returns Unrecoverable instead of letting them
-    // unwind (issue #2789), so the ordinary return path below does the popping.
-    // Keep the RAII pop anyway: the callback type is not noexcept, and if any
-    // throw ever does reach here the mock-runtime stack must still be restored
-    // -- a leaked entry leaves the handler permanently uncloseable (#2470).
     x23::Defer pop_runtime([this, context]() {
       auto *runtime = context->pop_mock_runtime();
       assert(runtime == this);

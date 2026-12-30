@@ -33,11 +33,10 @@
 #include "hogd/base/os.h"
 #include "hogd/base/perthread.h"
 #include "hogd/base/types.h"
-#include "hogd/container/merkle/merkle_trie.h"
 #include "hogd/xdr/event_pair_codec.h"
+#include "hogd/xdr/events_hasher.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
-#include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/cleanup.h"
@@ -106,13 +105,17 @@ EventBlockContext::EventBlockContext(std::string_view work_directory,
                                      BlockID block_id,
                                      ReusableEventBlockContextData data,
                                      x23::UniqueFd events_file)
-  : trie_(std::move(data.trie)), outbound_tree_(std::move(data.outbound_tree)),
+  : events_hasher_(std::move(data.events_hasher)),
+    outbound_tree_(std::move(data.outbound_tree)),
     work_directory_(work_directory), block_id_(block_id),
     buffers_(std::move(data.buffers)), events_file_(std::move(events_file))
 {
   CHECK(static_cast<bool>(events_file_));
-  trie_->clear();
   outbound_tree_->clear();
+  {
+    auto ul = events_hasher_.lock_threads();
+    events_hasher_.for_each(ul, [](EventsHasher &hasher) { hasher.reset(); });
+  }
   {
     auto ul = buffers_.lock_threads();
     buffers_.for_each(ul, [](detail::EventContext &ctx) {
@@ -125,7 +128,7 @@ EventBlockContext::EventBlockContext(std::string_view work_directory,
 ReusableEventBlockContextData
 EventBlockContext::extract_data()
 {
-  return ReusableEventBlockContextData(std::move(trie_),
+  return ReusableEventBlockContextData(std::move(events_hasher_),
                                        std::move(outbound_tree_),
                                        std::move(buffers_));
 }
@@ -134,29 +137,13 @@ x23::MaybeAsync<bool>
 EventBlockContext::add_event(const EncodedTxEvent &event,
                              std::span<const OutboundMessage> outbound)
 {
-  assert(EventPairCodec::lengths_fit(event));
   if (open_executor_handles_.load(std::memory_order_acquire) == 0) {
     return false;
   }
 
-  // The commitment leaf is the event log, whose tx_hash is the key, followed
-  // by the nondeterministic data: the pair without its SignedTransaction.
-  const std::span<const uint8_t> pair(event.bytes);
-  const auto event_log = pair.first(event.event_log_length);
-  constexpr size_t kKeyBytes = TransactionHash{}.size();
-  static PerThread<x23::Buf> leaf_value;
-  leaf_value->resize_uninitialized(0);
-  leaf_value->append_range(event_log.subspan(kKeyBytes));
-  leaf_value->append_range(
-      pair.subspan(event_log.size() + event.signed_tx_length));
+  events_hasher_->add(event.event_log, event.nondeterministic_data);
 
-  // WARNING: insert must happen BEFORE write_event, which may hand off to a
-  // coroutine that waits and resumes on another thread, leaving this thread's
-  // leaf_value for another call to overwrite.
-  CHECK(trie_->insert(std::as_bytes(event_log.first(kKeyBytes)),
-                      std::as_bytes(std::span(*leaf_value))));
-
-  // Also before write_event: the caller's messages may not outlive this call's
+  // Before write_event: the caller's messages may not outlive this call's
   // return. A message the block already has adds nothing to the tree.
   for (const OutboundMessage &message : outbound) {
     outbound_tree_->insert(message);
@@ -172,7 +159,7 @@ EventBlockContext::add_event(const EncodedTxEvent &event,
   //
   // write_event() copies the pair into this thread's staging buffer before it
   // returns, so the caller may free it whichever arm comes back.
-  auto written = write_event(pair);
+  auto written = write_event(event);
   if (written.has_value()) {
     return true;
   }
@@ -183,11 +170,15 @@ EventBlockContext::add_event(const EncodedTxEvent &event,
   }(std::move(written));
 }
 
-SHA256Hash
-EventBlockContext::get_root_hash()
+EventsHash
+EventBlockContext::get_events_hash()
 {
-  trie_->generate_all_hashes(available_parallelism());
-  return trie_->get_root_hash();
+  EventsHasher total;
+  auto ul = events_hasher_.lock_threads();
+  events_hasher_.for_each(ul, [&total](const EventsHasher &partial) {
+    total += partial;
+  });
+  return total.digest();
 }
 
 OutboundHash
@@ -242,7 +233,9 @@ EventBlockContext::publish_outbound_file(x23::CoroGuard const & /*unused*/,
   if (!file) {
     panic("failed to open outbound file '{}': {}", temp_name, strerror(errno));
   }
-  const x23::Buf bytes = x23::serialize(outbound_tree_->leaves());
+  x23::Buf bytes;
+  auto status = x23::try_serialize_to(&bytes, outbound_tree_->leaves());
+  CHECK(status.has_value());
   if (auto written = x23::fullwrite(file, x23::BufView(bytes)); !written) {
     panic("failed to write outbound file '{}': {}", temp_name, written.error());
   }
@@ -356,15 +349,18 @@ EventBlockContext::flush_buffer_async(std::vector<uint8_t> buf)
 }
 
 x23::MaybeAsync<void>
-EventBlockContext::write_event(std::span<const uint8_t> data)
+EventBlockContext::write_event(const EncodedTxEvent &event)
 {
-  // This part never waits, so it may use data, which can point at PerThread
-  // storage: nothing here can resume on another thread.
+  // This part never waits: nothing here can resume on another thread.
+  for (const x23::BufView piece :
+       {x23::BufView(event.event_log), x23::BufView(event.signed_tx),
+        x23::BufView(event.nondeterministic_data)}) {
 #if __cpp_lib_containers_ranges >= 202202L
-  buffers_->buf.append_range(data);
+    buffers_->buf.append_range(piece);
 #else
-  buffers_->buf.insert(buffers_->buf.end(), data.begin(), data.end());
+    buffers_->buf.insert(buffers_->buf.end(), piece.begin(), piece.end());
 #endif
+  }
   buffers_->event_count++;
 
   if (buffers_->buf.size() < kBufferThreshold) {
@@ -560,8 +556,6 @@ EventBlockContext::~EventBlockContext()
 {
   assert(state_ != BlockState::kActive);
   assert(pending_write_count_ == 0);
-
-  trie_.reset();
 }
 
 void

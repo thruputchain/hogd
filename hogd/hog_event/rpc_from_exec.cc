@@ -5,7 +5,6 @@
 #include "db_conflict.hh"
 #include "event_rpc.hh"
 #include "hogd/base/log.h"
-#include "hogd/xdr/event_pair_codec.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
@@ -59,10 +58,6 @@ EventExecRpc::eventexecutor_emit_event(BlockID block_id,
                                        const EncodedTxEvent &event,
                                        const OutboundMessageBatch &outbound)
 {
-  if (!EventPairCodec::lengths_fit(event)) {
-    error("eventexecutor_emit_event: block_id={} lengths do not fit", block_id);
-    return RPCError::kRPCUnrecoverable;
-  }
   auto context = ctx_.get_context(block_id);
   if (!context) {
     return RPCError::kRPCBadBlockID;

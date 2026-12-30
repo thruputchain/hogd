@@ -13,13 +13,13 @@
 #include "hogd/base/log.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/types.h"
-#include "hogd/xdr/event_pair_codec.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
+#include "x23/serialize.h"
 #include "x23/threadpool.h"
 
 namespace hogd {
@@ -153,11 +153,11 @@ struct TestEventAggregatorExecRpc {
                            EncodedTxEvent const &event,
                            OutboundMessageBatch const &outbound)
   {
-    auto pairs = EventPairCodec::decode(event.bytes, "emit_event");
-    CHECK(pairs.has_value());
-    CHECK_EQ(pairs->event_logs.size(), 1UL);
-    return event_aggregator_.emit_event(block_id, tx_id,
-                                        std::move(pairs->event_logs[0]),
+    TxEventLog event_log;
+    auto status =
+        x23::try_deserialize(&event_log, x23::BufView(event.event_log));
+    CHECK(status.has_value());
+    return event_aggregator_.emit_event(block_id, tx_id, std::move(event_log),
                                         outbound);
   }
 

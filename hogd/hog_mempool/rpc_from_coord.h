@@ -55,6 +55,7 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/cleanup.h"
 #include "x23/corosync.h"
 #include "x23/dag.h"
 #include "x23/mvar.h"
@@ -182,12 +183,10 @@ public:
     }
 
     Registration::registration().register_coordinator(card);
-    try {
-      co_await finish_init();
-    } catch (...) {
-      startup_.enter(StartupPhase::kUninitialized);
-      throw;
-    }
+    x23::Defer allow_retry(
+        [this] { startup_.enter(StartupPhase::kUninitialized); });
+    co_await finish_init();
+    allow_retry.release();
     CHECK(startup_.reached(StartupPhase::kInitialized));
 
     co_return CoordinatorRegistrationOutcome::CoordinatorRegistrationOK;
@@ -199,7 +198,7 @@ public:
 
   // Gateway-facing admission helper. This is deliberately not part of the
   // coordinator RPC service; MempoolGatewayRpc exposes it as SchedGateway1.
-  x23::Async<SchedGatewaySubmitOutcomeBatch>
+  x23::Async<SchedGatewaySubmitBatchResult>
   submit_unvetted_with_outcomes(ParallelSignedTransactionBatch batch);
 
   // Submit a vetted tx.
@@ -449,12 +448,6 @@ public:
     co_return;
   }
 
-  void set_finish_executor_started_test_hook(
-      std::function<void(BlockID, size_t)> hook)
-  {
-    finish_executor_started_test_hook_ = std::move(hook);
-  }
-
   void set_propose_batch_result_test_hook(
       std::function<void(ExecProposeBatchResult &)> hook)
   {
@@ -476,11 +469,6 @@ public:
   void set_auth_data_wait_test_hook(std::function<void(BlockHeight)> hook)
   {
     auth_data_wait_test_hook_ = std::move(hook);
-  }
-
-  x23::Async<void> test_finish_all_executors(BlockID block_id)
-  {
-    co_await finish_all_executors(block_id);
   }
 
 private:
@@ -514,9 +502,8 @@ private:
   verify_submission(const SignedTransactionBatch &txs,
                     InstrumentedCoroGuard &commit_guard);
 
-  x23::Async<SchedGatewaySubmitOutcomeBatch>
-  submit_unvetted(ParallelSignedTransactionBatch batch,
-                  bool malformed_is_protocol_error);
+  x23::Async<SchedGatewaySubmitBatchResult>
+  submit_unvetted(ParallelSignedTransactionBatch batch);
 
   // clang-tidy complains that an exception may be thrown in the function
   // [operator=].
@@ -656,12 +643,12 @@ private:
         // is published, seeds the scheduler, and reaches every executor. The
         // failure surfaces to the coordinator as a rejected intro.
         if (recovered_tip.value.proposal_header.network_hash != network_hash_) {
-          throw std::runtime_error(std::format(
+          X23_THROW_OR_ABORT(std::runtime_error(std::format(
               "recovered chain network hash {} does not match requested "
               "network hash {}",
               format_network_hash(
                   recovered_tip.value.proposal_header.network_hash),
-              format_network_hash(network_hash_)));
+              format_network_hash(network_hash_))));
         }
         last_committed_block_ = recovered_tip;
         auth_data_height_.store(
@@ -731,7 +718,6 @@ private:
   x23::Async<DbBlockResult> commit_snapshot(BlockID block_id,
                                             ConsensusValue value);
   x23::Async<void> finish_block(BlockID block_id, size_t executor_idx);
-  x23::Async<void> finish_all_executors(BlockID block_id);
   x23::Vec<x23::DagNode<void>>
   add_finish_all_executors_nodes(x23::Dag &dag, const PendingBlock &cache,
                                  const x23::DagDeps &deps,
@@ -933,7 +919,6 @@ private:
   // reaches executor [i % n]. Batches spread over all of them.
   x23::Vec<exec_sched_client_t> exec_clients_;
   std::unique_ptr<event_sched_client_t> event_sched_client_;
-  std::function<void(BlockID, size_t)> finish_executor_started_test_hook_;
   std::function<void(ExecProposeBatchResult &)> propose_batch_result_test_hook_;
   std::function<x23::Async<void>(BlockHeight, const SignedTransactionBatch &,
                                  bool)>

@@ -1061,8 +1061,7 @@ TEST(IndexerCursorBounds, OversizedCursorRejectedBeforeMaterialization)
   // depend on materializing the declared bytes.
   auto oversized_len = x23::serialize(static_cast<std::uint32_t>(kCap + 1));
   PaginationCursor rejected;
-  EXPECT_THROW(x23::deserialize(&rejected, x23::BufViewEnd(oversized_len)),
-               x23::XdrBadInput);
+  EXPECT_FALSE(x23::try_deserialize(&rejected, x23::BufViewEnd(oversized_len)));
 
   // The bound is carried by the request argument types that reach the
   // indexer handlers, not just a standalone cursor.

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <exception>
 #include <format>
 #include <optional>
 #include <random>
@@ -44,42 +43,18 @@ namespace hogd {
 
 namespace {
 
-// Report a transport failure escaping an RPC body and leave the caller with a
-// structured Unrecoverable.
-//
-// Nothing thrown by the client may leave a DatabaseProxy body.  Callers hold
-// x23::CoroLocks across these calls -- SnapshotStorageItem::rcq_mtx_ and the
-// view gateway's view_state_lock_ -- and every one of them is written to leave
-// through co_await g.reset_and_return(...).  An exception unwinding past them
-// would instead run ~CoroGuard, which resumes the next waiter as a nested call
-// on the unwinding stack; under contention that builds the unbounded
-// unlock->resume chain those locks document, and overruns the worker stack.
-// Several of these also run on detached executor workers, where an escaping
-// exception terminates hog_exec outright.
-//
-// What is contained: x23::XdrBadInput (client-side, an oversized request),
-// x23::XdrCallFailed (server-side SYSTEM_ERR), x23::XdrException (a connection
-// closed before the reply, or a reply that would not decode), and
-// std::bad_alloc (local OOM while serializing).  The diagnostic itself
-// allocates while formatting and can throw again under the same memory
-// pressure, so it falls back to the no-allocation reporter (cf.
-// syscall_invoke.cc, #2719).
-void
-report_rpc_failure(const char *method, std::exception const &e) noexcept
-{
-  try {
-    error("Unrecoverable: {} failed (transport/serialization/allocation "
-          "failure): {}",
-          method, e.what());
-  } catch (...) {
-    report_dropped_log("DatabaseProxy RPC failure diagnostic");
-  }
-}
-
 // Maps an RPC reply to a SystemStatus, one member per reply shape.
 class RpcReply {
 public:
   RpcReply() = delete;
+
+  // The RPC itself failed: the request was too big to send, the connection
+  // closed, hog_db rejected the call, or its reply did not decode.
+  static SystemError failed(const char *method, x23::XdrError err)
+  {
+    error("Unrecoverable: {} failed before an RPC status: {}", method, err);
+    return SystemError{SystemErrorCode::Unrecoverable};
+  }
 
   // The reply codes no RPC expects: kRPCBadBlockID means the chain has moved
   // past the block, which abandons it; anything else is a fault.
@@ -137,10 +112,11 @@ DatabaseProxy::DatabaseProxy(DatabaseIdentifier db_identifier,
   : client_([&] -> client_t {
       if (std::holds_alternative<LocalMockDB>(db_identifier)) {
         auto mock_db = std::get<LocalMockDB>(db_identifier);
-        return make_rpc_multiclient<DatabaseToExecutorInterfaceV1>(
-            x23::HostPort{"localhost",
-                          x23::uformat("{}", mock_db.read_port_number_)},
-            false, *x23::single_bucket_map, max_message_size);
+        return connect_rpc_multiclient(
+                   x23::HostPort{"localhost",
+                                 x23::uformat("{}", mock_db.read_port_number_)},
+                   false, *x23::single_bucket_map, max_message_size)
+            ->try_client<DatabaseToExecutorInterfaceV1>();
         // Uses just one client for local mock testing.
         // This avoids fd ulimit issues in sdk tests
       }
@@ -161,8 +137,9 @@ DatabaseProxy::DatabaseProxy(DatabaseIdentifier db_identifier,
              "{})",
              conn_map.nbuckets(), x23::llc_map->nbuckets(),
              x23::core_map->nbuckets());
-        return make_rpc_multiclient<DatabaseToExecutorInterfaceV1>(
-            hostport, false, conn_map, max_message_size);
+        return connect_rpc_multiclient(hostport, false, conn_map,
+                                       max_message_size)
+            ->try_client<DatabaseToExecutorInterfaceV1>();
       }
       panic("unimplemented");
     }())
@@ -171,40 +148,34 @@ DatabaseProxy::DatabaseProxy(DatabaseIdentifier db_identifier,
 x23::Async<SystemStatus<std::optional<WireStorageItem>>>
 DatabaseProxy::get_snapshot_item(BlockID block_id, AddressAndKey addrkey)
 {
-  try {
-    auto res = co_await client_.get_snapshot_item(block_id, addrkey);
-    co_await default_threadpool().bg();
-    co_return RpcReply::optional(res);
-  } catch (std::exception const &e) {
-    report_rpc_failure("get_snapshot_item", e);
-    co_return SystemError{SystemErrorCode::Unrecoverable};
+  auto res = co_await client_.get_snapshot_item(block_id, addrkey);
+  co_await default_threadpool().bg();
+  if (!res) [[unlikely]] {
+    co_return RpcReply::failed("get_snapshot_item", res.error());
   }
+  co_return RpcReply::optional(*res);
 }
 
 x23::Async<SystemStatus<std::optional<Contract>>>
 DatabaseProxy::get_contract(BlockID block_id, SHA256Hash const &contract_hash)
 {
-  try {
-    auto res = co_await client_.get_contract(block_id, contract_hash);
-    co_await default_threadpool().bg();
-    co_return RpcReply::optional(res);
-  } catch (std::exception const &e) {
-    report_rpc_failure("get_contract", e);
-    co_return SystemError{SystemErrorCode::Unrecoverable};
+  auto res = co_await client_.get_contract(block_id, contract_hash);
+  co_await default_threadpool().bg();
+  if (!res) [[unlikely]] {
+    co_return RpcReply::failed("get_contract", res.error());
   }
+  co_return RpcReply::optional(*res);
 }
 
 x23::Async<SystemStatus<std::optional<DeployedContractHash>>>
 DatabaseProxy::get_deployment(BlockID block_id, ContractAddress const &addr)
 {
-  try {
-    auto res = co_await client_.get_deployment(block_id, addr);
-    co_await default_threadpool().bg();
-    co_return RpcReply::optional(res);
-  } catch (std::exception const &e) {
-    report_rpc_failure("get_deployment", e);
-    co_return SystemError{SystemErrorCode::Unrecoverable};
+  auto res = co_await client_.get_deployment(block_id, addr);
+  co_await default_threadpool().bg();
+  if (!res) [[unlikely]] {
+    co_return RpcReply::failed("get_deployment", res.error());
   }
+  co_return RpcReply::optional(*res);
 }
 
 x23::Async<SystemStatus<std::optional<RetrocausalQueueBlock>>>
@@ -212,16 +183,14 @@ DatabaseProxy::get_next_retrocausal_queue_block(BlockID block_id,
                                                 AddressAndKey addrkey,
                                                 uint64_t search_start_number)
 {
-  try {
-    auto res =
-        co_await client_.get_next_retrocausal_queue_block(block_id, addrkey,
-                                                          search_start_number);
-    co_await default_threadpool().bg();
-    co_return RpcReply::optional(res);
-  } catch (std::exception const &e) {
-    report_rpc_failure("get_next_retrocausal_queue_block", e);
-    co_return SystemError{SystemErrorCode::Unrecoverable};
+  auto res =
+      co_await client_.get_next_retrocausal_queue_block(block_id, addrkey,
+                                                        search_start_number);
+  co_await default_threadpool().bg();
+  if (!res) [[unlikely]] {
+    co_return RpcReply::failed("get_next_retrocausal_queue_block", res.error());
   }
+  co_return RpcReply::optional(*res);
 }
 
 x23::Async<SystemStatus<std::optional<QueueEntry>>>
@@ -229,47 +198,39 @@ DatabaseProxy::get_concurrent_retrocausal_queue_entry(BlockID block_id,
                                                       AddressAndKey addrkey,
                                                       uint32_t index)
 {
-  try {
-    auto res =
-        co_await client_.get_concurrent_retrocausal_queue_entry(block_id,
-                                                                addrkey, index);
-    co_await default_threadpool().bg();
-    co_return RpcReply::optional(res);
-  } catch (std::exception const &e) {
-    report_rpc_failure("get_concurrent_retrocausal_queue_entry", e);
-    co_return SystemError{SystemErrorCode::Unrecoverable};
+  auto res =
+      co_await client_.get_concurrent_retrocausal_queue_entry(block_id, addrkey,
+                                                              index);
+  co_await default_threadpool().bg();
+  if (!res) [[unlikely]] {
+    co_return RpcReply::failed("get_concurrent_retrocausal_queue_entry",
+                               res.error());
   }
+  co_return RpcReply::optional(*res);
 }
 
 x23::Async<SystemStatus<void>>
 DatabaseProxy::commit_transaction(BlockID block_id, TransactionID tx_id,
                                   BorrowedContractBatch const &new_contracts)
 {
-  try {
-    auto res =
-        co_await client_.commit_transaction(block_id, tx_id, new_contracts);
-    co_await default_threadpool().bg();
-    co_return RpcReply::void_result(res);
-  } catch (std::exception const &e) {
-    // Runs on a detached executor worker, where an escaping exception
-    // terminates hog_exec. XdrBadInput here is an oversized new contract
-    // batch; XdrCallFailed can be HogDb's contract rehash throwing.
-    report_rpc_failure("commit_transaction", e);
-    co_return SystemError{SystemErrorCode::Unrecoverable};
+  auto res =
+      co_await client_.commit_transaction(block_id, tx_id, new_contracts);
+  co_await default_threadpool().bg();
+  if (!res) [[unlikely]] {
+    co_return RpcReply::failed("commit_transaction", res.error());
   }
+  co_return RpcReply::void_result(*res);
 }
 
 x23::Async<SystemStatus<void>>
 DatabaseProxy::abort_transaction(BlockID block_id, TransactionID tx_id)
 {
-  try {
-    auto res = co_await client_.abort_transaction(block_id, tx_id);
-    co_await default_threadpool().bg();
-    co_return RpcReply::void_result(res);
-  } catch (std::exception const &e) {
-    report_rpc_failure("abort_transaction", e);
-    co_return SystemError{SystemErrorCode::Unrecoverable};
+  auto res = co_await client_.abort_transaction(block_id, tx_id);
+  co_await default_threadpool().bg();
+  if (!res) [[unlikely]] {
+    co_return RpcReply::failed("abort_transaction", res.error());
   }
+  co_return RpcReply::void_result(*res);
 }
 
 // A transaction's r/w footprint must never encode to a StorageDeltaBatch push
@@ -450,26 +411,22 @@ DatabaseProxy::try_push_new_subtransaction(
       check_delta_type(delta.addrkey.key.key_type(), delta.delta.type());
     }
   }
-  try {
-    auto res = co_await client_.try_push_new_subtransaction(block_id, tx_id,
-                                                            delta_batch, root);
-    co_await default_threadpool().bg();
-    switch (res.error()) {
-    case RPCError::kRPCNone:
-      co_return true;
-    case RPCError::kRPCStorageWriteFailed:
-      if (conflict_out != nullptr) {
-        *conflict_out = std::move(res.conflict());
-      }
-      co_return false;
-    default:
-      co_return RpcReply::unexpected(res.error());
+  auto res = co_await client_.try_push_new_subtransaction(block_id, tx_id,
+                                                          delta_batch, root);
+  co_await default_threadpool().bg();
+  if (!res) [[unlikely]] {
+    co_return RpcReply::failed("try_push_new_subtransaction", res.error());
+  }
+  switch (res->error()) {
+  case RPCError::kRPCNone:
+    co_return true;
+  case RPCError::kRPCStorageWriteFailed:
+    if (conflict_out != nullptr) {
+      *conflict_out = std::move(res->conflict());
     }
-  } catch (std::exception const &e) {
-    // Runs on a detached executor worker, as commit_transaction does.
-    // XdrBadInput here is an oversized delta batch.
-    report_rpc_failure("try_push_new_subtransaction", e);
-    co_return SystemError{SystemErrorCode::Unrecoverable};
+    co_return false;
+  default:
+    co_return RpcReply::unexpected(res->error());
   }
 }
 
@@ -477,60 +434,52 @@ x23::Async<SystemStatus<void>>
 DatabaseProxy::pop_subtransactions(BlockID block_id, TransactionID tx_id,
                                    uint32_t count)
 {
-  try {
-    auto res = co_await client_.pop_subtransactions(block_id, tx_id, count);
-    co_await default_threadpool().bg();
-    co_return RpcReply::void_result(res);
-  } catch (std::exception const &e) {
-    report_rpc_failure("pop_subtransactions", e);
-    co_return SystemError{SystemErrorCode::Unrecoverable};
+  auto res = co_await client_.pop_subtransactions(block_id, tx_id, count);
+  co_await default_threadpool().bg();
+  if (!res) [[unlikely]] {
+    co_return RpcReply::failed("pop_subtransactions", res.error());
   }
+  co_return RpcReply::void_result(*res);
 }
 
 x23::Async<SystemStatus<DbTip>>
 DatabaseProxy::get_db_tip(BlockID block_id, BlockHeight block_height)
 {
-  try {
-    auto res = co_await client_.get_db_tip(block_id, block_height);
-    co_await default_threadpool().bg();
-    auto tip_status = RpcReply::required(res);
-    if (tip_status.has_value() && tip_status->id == block_id) {
-      error("Unrecoverable: Received DbTip with block id equal to current "
-            "block id: {} (should be parent ID)",
-            tip_status->id);
-      co_return SystemError{SystemErrorCode::Unrecoverable};
-    }
-    co_return tip_status;
-  } catch (std::exception const &e) {
-    report_rpc_failure("get_db_tip", e);
+  auto res = co_await client_.get_db_tip(block_id, block_height);
+  co_await default_threadpool().bg();
+  if (!res) [[unlikely]] {
+    co_return RpcReply::failed("get_db_tip", res.error());
+  }
+  auto tip_status = RpcReply::required(*res);
+  if (tip_status.has_value() && tip_status->id == block_id) {
+    error("Unrecoverable: Received DbTip with block id equal to current "
+          "block id: {} (should be parent ID)",
+          tip_status->id);
     co_return SystemError{SystemErrorCode::Unrecoverable};
   }
+  co_return tip_status;
 }
 
 x23::Async<SystemStatus<ViewingSnapshot>>
 DatabaseProxy::open_viewing_snapshot()
 {
-  try {
-    auto res = co_await client_.open_viewing_snapshot();
-    co_await default_threadpool().bg();
-    co_return RpcReply::required(res);
-  } catch (std::exception const &e) {
-    report_rpc_failure("open_viewing_snapshot", e);
-    co_return SystemError{SystemErrorCode::Unrecoverable};
+  auto res = co_await client_.open_viewing_snapshot();
+  co_await default_threadpool().bg();
+  if (!res) [[unlikely]] {
+    co_return RpcReply::failed("open_viewing_snapshot", res.error());
   }
+  co_return RpcReply::required(*res);
 }
 
 x23::Async<SystemStatus<void>>
 DatabaseProxy::close_viewing_snapshot(BlockID block_id)
 {
-  try {
-    auto res = co_await client_.close_viewing_snapshot(block_id);
-    co_await default_threadpool().bg();
-    co_return RpcReply::void_result(res);
-  } catch (std::exception const &e) {
-    report_rpc_failure("close_viewing_snapshot", e);
-    co_return SystemError{SystemErrorCode::Unrecoverable};
+  auto res = co_await client_.close_viewing_snapshot(block_id);
+  co_await default_threadpool().bg();
+  if (!res) [[unlikely]] {
+    co_return RpcReply::failed("close_viewing_snapshot", res.error());
   }
+  co_return RpcReply::void_result(*res);
 }
 
 x23::Async<SystemStatus<bool>>

@@ -69,7 +69,7 @@ TEST(ParallelBatchStatus, LengthErrorLeavesAppendDestinationUnchanged)
   auto result =
       append_to_parallel_batch(x23::span<const SizedBytes>(oversized), batch)();
   ASSERT_FALSE(result);
-  EXPECT_EQ(result.error(), x23::XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(result.error(), x23::XdrErrorCode::kMalformed);
   EXPECT_EQ(batch, original);
 }
 
@@ -98,7 +98,7 @@ TEST(ParallelBatchStatus, FailureWaitsForOtherWorkers)
   release.store(true);
   auto result = pending();
   ASSERT_FALSE(result);
-  EXPECT_EQ(result.error(), x23::XdrErrorCode::kLengthExceeded);
+  EXPECT_EQ(result.error(), x23::XdrErrorCode::kMalformed);
   EXPECT_TRUE(finished.load());
   EXPECT_TRUE(batch.xdr.empty());
   EXPECT_TRUE(batch.segment_tokens.empty());

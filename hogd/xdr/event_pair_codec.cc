@@ -9,6 +9,7 @@
 
 #include "event.hh"
 #include "event_rpc.hh"
+#include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "indexer.hh"
 #include "transaction.hh"
@@ -20,19 +21,18 @@ namespace hogd {
 EncodedTxEvent
 EventPairCodec::encode(const TxEventLog &event, const ProposedTransaction &body)
 {
+  auto event_log = x23::try_serialize(event);
+  CHECK(event_log.has_value());
+  auto signed_tx = x23::try_serialize(body.signed_tx);
+  CHECK(signed_tx.has_value());
+  auto nondeterministic_data =
+      x23::try_serialize(body.nondeterministic_proposal_data);
+  CHECK(nondeterministic_data.has_value());
   return EncodedTxEvent{
-      .bytes = x23::serialize(event, body),
-      .event_log_length = static_cast<uint32_t>(x23::xdr_size(event)),
-      .signed_tx_length = static_cast<uint32_t>(x23::xdr_size(body.signed_tx)),
+      .event_log = std::move(*event_log),
+      .signed_tx = std::move(*signed_tx),
+      .nondeterministic_data = std::move(*nondeterministic_data),
   };
-}
-
-bool
-EventPairCodec::lengths_fit(const EncodedTxEvent &encoded)
-{
-  return encoded.event_log_length >= TransactionHash{}.size() &&
-         size_t{encoded.event_log_length} + encoded.signed_tx_length <=
-             encoded.bytes.size();
 }
 
 size_t
