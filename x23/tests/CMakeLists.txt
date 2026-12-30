@@ -5,9 +5,7 @@ else()
   set(EXCLUDE_TOKEN EXCLUDE_FROM_ALL)
 endif()
 
-if(NOT X23_EXCEPTIONS)
-  set(X23_LIBRARY x23_exceptions)
-endif()
+set(X23_LIBRARY x23_exceptions)
 
 add_xdr(xdrtest xdrtest.x)
 

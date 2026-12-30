@@ -75,14 +75,12 @@ target_include_directories(x23
 
 get_target_property(x23_sources x23 SOURCES)
 
-if(NOT X23_EXCEPTIONS)
-  target_compile_options(x23 PRIVATE -fno-exceptions)
-  # x23's own tests cover the throwing API, so they need a copy that throws.
-  add_library(x23_exceptions EXCLUDE_FROM_ALL ${x23_sources})
-  add_dependencies(x23_exceptions x23_generate_x23_headers)
-  target_include_directories(x23_exceptions
-    PUBLIC ${X23_SOURCE_DIR} ${X23_BINARY_DIR})
-endif()
+target_compile_options(x23 PRIVATE -fno-exceptions)
+# x23's own tests cover the throwing API, so they need a copy that throws.
+add_library(x23_exceptions EXCLUDE_FROM_ALL ${x23_sources})
+add_dependencies(x23_exceptions x23_generate_x23_headers)
+target_include_directories(x23_exceptions
+  PUBLIC ${X23_SOURCE_DIR} ${X23_BINARY_DIR})
 
 set(x23_headers "")
 foreach(source ${x23_sources})

@@ -27,7 +27,7 @@ cmake --build build --target test_rpcstress        # build one target
 
 The build directory is `build/`. `compile_commands.json` is generated automatically.
 
-x23 supports building with and without exceptions. hogd sets `X23_EXCEPTIONS=OFF`, which builds libx23 with `-fno-exceptions` and adds a second copy, `x23_exceptions`, for x23's own tests. A binary must not mix the two modes, because x23's inline functions differ between them.
+libx23 builds with `-fno-exceptions`. x23's own tests cover the throwing API, so they link a second copy, `x23_exceptions`. A binary must not mix the two modes, because x23's inline functions differ between them.
 
 ## Tests
 

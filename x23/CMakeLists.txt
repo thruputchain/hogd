@@ -35,7 +35,6 @@ if(X23_IS_TOP_LEVEL)
   endif()
 endif()
 
-option(X23_EXCEPTIONS "Build the x23 library with exceptions" ON)
 # What the XDR libraries that add_xdr() creates link against.
 set(X23_LIBRARY x23)
 

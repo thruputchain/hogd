@@ -21,14 +21,6 @@ option(BUILD_FUZZERS "Build fuzz targets" OFF)
 # Enable building test ffi (default: OFF)
 # Turning test ffi on requires building with fPIC
 option(ENABLE_TEST_FFI "Enable mock contracts & test FFI" OFF)
-# hogd builds without exceptions. The test FFI and the fuzzers catch them, so
-# a build with either keeps them everywhere: x23's inline functions differ
-# between the two modes, and one binary must not mix them.
-if(ENABLE_TEST_FFI OR BUILD_FUZZERS)
-  set(HOGD_EXCEPTIONS ON)
-else()
-  set(HOGD_EXCEPTIONS OFF)
-endif()
 option(STATIC_LIBCXX "Statically link libc++ into test_ffi" OFF)
 # Debug-only diagnostic: record the lowest sp each rv32 invocation's guest
 # reached, read back through the test FFI's get_rv32_stack_usage() (see
@@ -242,13 +234,11 @@ check_ipo_supported()
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 option(INSTALL_GTEST "" OFF)
 add_subdirectory(external/googletest)
-if(NOT HOGD_EXCEPTIONS)
-  # Otherwise gtest could catch an exception that had already passed through
-  # hogd code without running its destructors.
-  foreach(target gtest gtest_main gmock gmock_main)
-    target_compile_options(${target} PRIVATE -fno-exceptions)
-  endforeach()
-endif()
+# Otherwise gtest could catch an exception that had already passed through hogd
+# code without running its destructors.
+foreach(target gtest gtest_main gmock gmock_main)
+  target_compile_options(${target} PRIVATE -fno-exceptions)
+endforeach()
 set(GOOGLETEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/external/googletest"
   CACHE PATH "Path to googletest" FORCE)
 enable_testing()
@@ -331,7 +321,6 @@ endif()
 
 # Enable x23
 set(X23_MAKE_ALL_DEPEND_ON_TESTS ON)
-set(X23_EXCEPTIONS ${HOGD_EXCEPTIONS})
 add_subdirectory(x23)
 # x23c runs during the build to generate XDR bindings. The server CPU target
 # must not make this host tool require Zen 5 instructions on the CI runner.
@@ -456,9 +445,7 @@ configure_file(
   @ONLY
 )
 
-if(NOT HOGD_EXCEPTIONS)
-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
-endif()
+add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
 
 add_subdirectory(built_contracts)
 
