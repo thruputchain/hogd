@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <format>
 #include <memory>
 #include <optional>
@@ -159,7 +160,7 @@ public:
     info("Done initializing experiment. Now running.");
   }
 
-  x23::Detached run(bool print_stats)
+  x23::Detached run(bool print_stats, size_t lookahead = 0)
   {
     DbTip db_tip = init_block_db_tip_;
 
@@ -175,13 +176,19 @@ public:
     co_await sched_coord_client_.schedulercoord_submit_vetted(kValidatorId,
                                                               txs);
 
+    struct Pending {
+      BlockID id;
+      ConsensusValue value;
+      size_t transactions;
+    };
+    std::deque<Pending> pending;
+    SchedulerCoord1::try_client committing{sched_coord_client_.__send_call};
     size_t block_iteration_count = 0;
     std::optional<x23::Async<SchedulerProposalResult>> propose_handle;
     propose_handle.emplace(
         sched_coord_client_.schedulercoord_propose_block(db_tip.id,
                                                          ProposalContext{}));
     while (propose_handle) {
-      block_iteration_count++;
       const std::chrono::steady_clock::time_point block_start =
           std::chrono::steady_clock::now();
 
@@ -199,35 +206,40 @@ public:
       value.proposal_header = proposed.proposal.header;
       value.proposal_txs_hash =
           proposal_txs_compatibility_hash(proposed.proposal.transactions);
-      auto commit_handle =
-          SchedulerCoord1::try_client{sched_coord_client_.__send_call}
-              .schedulercoord_commit_block(proposed.block_id, value);
-
+      {
+        SignedTransactionBatch proposed_txs;
+        CHECK(co_await parallel_batch_to_t(proposed.txs, proposed_txs,
+                                           kNoBatchSizeLimit));
+        pending.push_back({proposed.block_id, value, proposed_txs.size()});
+      }
+      db_tip = {.id = proposed.block_id, .value = std::move(value)};
       co_await submit_vetted_handle;
 
-      // Start the next proposal on the same stream, then drain the parent
-      // before committing its child. Finish any started proposal on shutdown.
-      if (!shutdown_flag_.load(std::memory_order_acquire)) {
+      // Fill through N+K before asking to commit N. Once full, overlap
+      // refilling the tail with the single outstanding commit.
+      const bool more = !shutdown_flag_.load(std::memory_order_acquire);
+      if (more && pending.size() <= lookahead) {
         propose_handle.emplace(sched_coord_client_.schedulercoord_propose_block(
-            proposed.block_id, ProposalContext{}));
+            db_tip.id, ProposalContext{}));
+        continue;
+      }
+      auto commit_handle =
+          committing.schedulercoord_commit_block(pending.front().id,
+                                                 pending.front().value);
+      if (more) {
+        propose_handle.emplace(sched_coord_client_.schedulercoord_propose_block(
+            db_tip.id, ProposalContext{}));
       }
       ElapsedTimer timer;
       auto committed = co_await commit_handle;
       CHECK(committed.has_value());
       CHECK_EQ(*committed, SchedulerCommitOutcome::SchedulerCommitOK);
-      info("commit handle took {} seconds", timer.elapsed());
-
-      size_t num_txs = 0;
-      {
-        SignedTransactionBatch proposed_txs;
-        CHECK(co_await parallel_batch_to_t(proposed.txs, proposed_txs,
-                                           kNoBatchSizeLimit));
-        num_txs = proposed_txs.size();
-      }
-
-      db_tip = {.id = proposed.block_id,
-                .storage_long_hash = {},
-                .value = std::move(value)};
+      info("committed height {} with {} speculative successors in {} seconds",
+           pending.front().value.proposal_header.block_height,
+           pending.size() - 1, timer.elapsed());
+      const size_t num_txs = pending.front().transactions;
+      pending.pop_front();
+      block_iteration_count++;
 
       if (print_stats && block_iteration_count > kIgnoreFirstNBlocks) {
         // Compute and print the throughputs.
@@ -266,6 +278,13 @@ public:
         start = std::chrono::steady_clock::now();
         total_transactions_nominated = 0;
       }
+    }
+    for (const auto &block : pending) {
+      auto result =
+          co_await committing.schedulercoord_commit_block(block.id,
+                                                          block.value);
+      CHECK(result.has_value());
+      CHECK_EQ(*result, SchedulerCommitOutcome::SchedulerCommitOK);
     }
   }
 
