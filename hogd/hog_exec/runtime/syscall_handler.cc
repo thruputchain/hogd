@@ -1356,7 +1356,7 @@ SystemCallHandler::emit_events(ExecResult exec_result,
       last_frame_.has_value()
           ? last_frame_.value().extract_frame_output()
           : InvocationFrameOutput(InvocationFrameStatusCode::Fault);
-  // gas_consumed is in the event trie leaf, so the events root commits to it.
+  // gas_consumed is in the event log, so the events hash commits to it.
   co_return co_await event_server_proxy_.emit_events(
       TxEventLog{
           .tx_hash = get_source_tx_hash(),
