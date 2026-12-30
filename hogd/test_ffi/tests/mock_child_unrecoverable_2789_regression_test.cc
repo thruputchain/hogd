@@ -1,10 +1,5 @@
-// Regression test for issue #2789.
-//
-// A child mock contract that fails with Unrecoverable must end the parent's
-// transaction with a structured FFI error and leave the handler closeable. The
-// tests drive the child Invoke through mock_syscall_entrypoint(kInvoke, ...),
-// the same syscall_Invoke_inner()() body an RV32 parent reaches through its
-// trampoline.
+// Regression test for issue #2789: a child that returns Unrecoverable ends the
+// parent's transaction with an FFI error and leaves the handler closeable.
 
 #include <cstdint>
 #include <utility>

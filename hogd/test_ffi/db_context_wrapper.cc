@@ -112,7 +112,8 @@ DBContext::DBContext(StorageCostModelXdr const &cost_model,
     return;
   }
 
-  initialized_ = advance_new_block() == kTestFFIErrorCodeNone;
+  CHECK(advance_new_block() == kTestFFIErrorCodeNone);
+  initialized_ = true;
 }
 
 BlockExecutionContext
@@ -141,10 +142,7 @@ DBContext::advance_new_block(BlockExecutionMode mode,
 
   if (current_block_id_ > 0) {
     auto res = db_sched_client_.dbsched_close_snapshot(current_block_id_);
-    if (res.result() != DbSchedResult::DbSchedResultOK) {
-      error("advance_new_block: dbsched_close_snapshot failed");
-      return kTestFFIErrorCodeUnrecoverableError;
-    }
+    CHECK(res.result() == DbSchedResult::DbSchedResultOK);
 
     // block_timepoint_ still holds the outgoing block's value here; the new
     // block's is assigned below. Without this the committed header records 0
@@ -155,10 +153,7 @@ DBContext::advance_new_block(BlockExecutionMode mode,
     value.proposal_header.network_hash = network_hash_;
     value.proposal_header.block_timepoint = block_timepoint_;
     res = db_sched_client_.dbsched_commit_snapshot(current_block_id_, value);
-    if (res.result() != DbSchedResult::DbSchedResultOK) {
-      error("advance_new_block: dbsched_commit_block failed");
-      return kTestFFIErrorCodeUnrecoverableError;
-    }
+    CHECK(res.result() == DbSchedResult::DbSchedResultOK);
     committed_height_++;
 
     event_server_.close_block(current_block_id_, current_block_id_)();
@@ -167,10 +162,7 @@ DBContext::advance_new_block(BlockExecutionMode mode,
   auto res =
       db_sched_client_.dbsched_create_snapshot(current_block_id_,
                                                current_block_id_ + 1, mode);
-  if (res != DbSchedResult::DbSchedResultOK) {
-    error("advance_new_block: dbsched_open_snapshot failed");
-    return kTestFFIErrorCodeUnrecoverableError;
-  }
+  CHECK(res == DbSchedResult::DbSchedResultOK);
 
   current_block_id_++;
   block_timepoint_ = next_timepoint;
@@ -181,10 +173,7 @@ DBContext::advance_new_block(BlockExecutionMode mode,
   // Blocking is legal here: the FFI entrypoint is not an x23 ThreadPool
   // worker, which Async::operator() asserts.
   auto load_res = snapshot_cache_->load_db_tip()();
-  if (!load_res.has_value()) {
-    error("advance_new_block: load_db_tip failed");
-    return kTestFFIErrorCodeUnrecoverableError;
-  }
+  CHECK(load_res.has_value());
   event_server_.open_block(current_block_id_)();
   return kTestFFIErrorCodeNone;
 }

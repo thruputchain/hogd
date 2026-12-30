@@ -151,8 +151,7 @@ public:
   // Scoped borrow for an entry point that touches DB state without owning a
   // handler: a snapshot read, a setup_* write (a base-DB put() must not overlap
   // the sync() an advance commits with), or a handler open ahead of its guard.
-  // An FFI entry point can turn a refusal into a
-  // structured error.
+  // An FFI entry point can turn a refusal into a structured error.
   class Borrow {
   public:
     explicit Borrow(DBContext &db)
