@@ -4,7 +4,9 @@
 #include <string>
 #include <utility>
 
+#include "hogd/base/log.h"
 #include "hogd/ramdb/db_status.h"
+#include "rpc_types.hh"
 
 namespace hogd {
 
@@ -25,6 +27,33 @@ static_assert(is_same(HogDbCode::kIO, DBCode::kIO));
 static_assert(is_same(HogDbCode::kCorruption, DBCode::kCorruption));
 
 } // namespace
+
+RPCError
+to_rpc_error(HogDbError err)
+{
+  switch (err.code()) {
+  case HogDbCode::kNotFound:
+    return RPCError::kRPCNotFound;
+  case HogDbCode::kOverflow:
+  case HogDbCode::kConflict:
+    return RPCError::kRPCStorageWriteFailed;
+  case HogDbCode::kStaleBlock:
+    return RPCError::kRPCBadBlockID;
+  // Corrupt or failing storage, or a bug in hog_db or the executor.
+  case HogDbCode::kExists:
+  case HogDbCode::kTypeMismatch:
+  case HogDbCode::kTooBig:
+  case HogDbCode::kNoMemory:
+  case HogDbCode::kInternal:
+  case HogDbCode::kIO:
+  case HogDbCode::kCorruption:
+  case HogDbCode::kBusy:
+  case HogDbCode::kInvalidExecutorBehavior:
+    break;
+  }
+  error("Unrecoverable: hog_db error: {}", err);
+  return RPCError::kRPCUnrecoverable;
+}
 
 std::string
 HogDbCategory::message(int code) const

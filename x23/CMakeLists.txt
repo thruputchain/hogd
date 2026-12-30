@@ -35,6 +35,9 @@ if(X23_IS_TOP_LEVEL)
   endif()
 endif()
 
+# What the XDR libraries that add_xdr() creates link against.
+set(X23_LIBRARY x23)
+
 # Option for user to override the CPU set size at configure time
 set(X23_CPUSET_NCPUS 0 CACHE STRING
     "Number of CPUs in fixed CpuSet (0 means use system CPU_SETSIZE)")
@@ -95,6 +98,7 @@ if(NOT X23_IS_TOP_LEVEL)
   set(X23_SOURCE_DIR ${X23_SOURCE_DIR} PARENT_SCOPE)
   set(X23_BINARY_DIR ${X23_BINARY_DIR} PARENT_SCOPE)
   set(X23C_EXECUTABLE ${X23C_EXECUTABLE} PARENT_SCOPE)
+  set(X23_LIBRARY ${X23_LIBRARY} PARENT_SCOPE)
 endif()
 
 function(add_xdr target_name)
@@ -119,7 +123,7 @@ function(add_xdr target_name)
   add_library(${target_name} INTERFACE)
   target_include_directories(${target_name}
     INTERFACE "${CMAKE_CURRENT_BINARY_DIR}")
-  target_link_libraries(${target_name} INTERFACE x23)
+  target_link_libraries(${target_name} INTERFACE ${X23_LIBRARY})
 
   add_custom_target(build_${target_name} ALL DEPENDS ${xdr_headers})
   add_dependencies(${target_name} build_${target_name})

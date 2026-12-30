@@ -7,7 +7,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
-#include <system_error>
+#include <system_error> // NOLINT(misc-include-cleaner)
 #include <tuple>
 #include <utility>
 
@@ -97,7 +97,9 @@ TEST(RecoveryTests, RPCContextRejectsNonNotFoundDbTipError)
   HogDbStatus<DbTip> tip = dao.read_dbtip();
   ASSERT_FALSE(tip.has_value());
   ASSERT_EQ(tip.error().code(), HogDbCode::kTypeMismatch);
+#ifdef __cpp_exceptions
   EXPECT_THROW((void)RPCContext(std::move(dao), nullptr), std::system_error);
+#endif // __cpp_exceptions
 }
 
 // #4176: a corrupt <DBTIP> can carry a noncanonical network config. Recovery

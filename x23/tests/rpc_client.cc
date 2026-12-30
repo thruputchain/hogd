@@ -71,8 +71,7 @@ TEST(RpcClient, RecordLengthFailureDoesNotWriteRequests)
     UniqueFd peer(fds[1]);
     auto stream = rpc_stream(cp, fds[0]);
     for (unsigned i = 0; i < 2; ++i)
-      EXPECT_THROW(stream->send_call<EchoMeta>(OversizedArgs{})(),
-                   XdrLengthError);
+      EXPECT_THROW(stream->send_call<EchoMeta>(OversizedArgs{})(), XdrBadInput);
     char byte;
     EXPECT_EQ(recv(peer.get(), &byte, 1, MSG_DONTWAIT), -1);
     EXPECT_EQ(errno, EAGAIN);
@@ -88,8 +87,7 @@ TEST(RpcClient, RecordLengthFailureDoesNotWriteRequests)
     ASSERT_TRUE(peer);
     RefPtr stream(*new SRpcStream<>(std::move(*connection)));
     for (unsigned i = 0; i < 2; ++i)
-      EXPECT_THROW(stream->send_call<EchoMeta>(OversizedArgs{}),
-                   XdrLengthError);
+      EXPECT_THROW(stream->send_call<EchoMeta>(OversizedArgs{}), XdrBadInput);
     char byte;
     EXPECT_EQ(recv(peer.get(), &byte, 1, MSG_DONTWAIT), -1);
     EXPECT_EQ(errno, EAGAIN);
@@ -220,7 +218,7 @@ TEST(RpcClient, CheckedCallsReturnReplyErrors)
         EXPECT_TRUE(result);
       else {
         ASSERT_FALSE(result);
-        EXPECT_EQ(result.error(), XdrErrorCode::kTrailingData);
+        EXPECT_EQ(result.error(), XdrErrorCode::kMalformed);
       }
     }
     else {
@@ -244,7 +242,7 @@ TEST(RpcClient, CheckedCallsReturnReplyErrors)
                     accept_stat::SYSTEM_ERR);
         }
         else if (mode == Reply::kTruncated)
-          EXPECT_EQ(result.error(), XdrErrorCode::kTruncated);
+          EXPECT_EQ(result.error(), XdrErrorCode::kMalformed);
         else
           EXPECT_EQ(result.error(), XdrErrorCode::kConnectionClosed);
       }
@@ -268,7 +266,7 @@ TEST(RpcClient, CheckedLengthFailuresDoNotWriteRequests)
   for (unsigned i = 0; i < 2; ++i) {
     auto result = stream->try_send_call<Meta>(OversizedArgs{})();
     ASSERT_FALSE(result);
-    EXPECT_EQ(result.error(), XdrErrorCode::kRecordTooLarge);
+    EXPECT_EQ(result.error(), XdrErrorCode::kMalformed);
   }
   stream->max_message_size = 64;
   auto client_status = stream->try_client(blank_rpc_v1{});
@@ -276,7 +274,7 @@ TEST(RpcClient, CheckedLengthFailuresDoNotWriteRequests)
   auto client = *std::move(client_status);
   auto result = client.echo(Data(64, 0))();
   ASSERT_FALSE(result);
-  EXPECT_EQ(result.error(), XdrErrorCode::kMessageTooLarge);
+  EXPECT_EQ(result.error(), XdrErrorCode::kMalformed);
   char byte;
   EXPECT_EQ(recv(peer.get(), &byte, 1, MSG_DONTWAIT), -1);
   EXPECT_EQ(errno, EAGAIN);

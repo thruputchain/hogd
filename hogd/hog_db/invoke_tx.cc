@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
-#include <exception>
 #include <expected>
 #include <iterator>
 #include <optional>
@@ -211,7 +210,8 @@ InvokeTX::lock_storage(Address const &addr, int128_t cost)
 }
 
 HogDbStatus<void>
-InvokeTX::commit()
+// NOLINTNEXTLINE(bugprone-exception-escape)
+InvokeTX::commit() noexcept
 {
   assert_is_valid();
 
@@ -281,11 +281,7 @@ InvokeTX::commit()
   // bump the ones it holds and return the rest to the commit RPC's caller.
   if (!failed) {
     for (const auto *hash : refcount_bumps) {
-      if (auto r = block_.get().bump_contract_refcount(*hash); !r) {
-        commit_error = r.error();
-        failed = true;
-        break;
-      }
+      block_.get().bump_contract_refcount(*hash);
     }
   }
 
@@ -532,14 +528,7 @@ InvokeTX::request_auth_data(Address const &addr,
                             const AuthDataChangeArgs &auth_data_change,
                             StorageDeltaFlagSet flags)
 {
-  auto base_auth_data = block_.get().get_db().read_address_auth_data(addr);
-  if (!base_auth_data && base_auth_data.error() != HogDbCode::kNotFound) {
-    return base_auth_data.error();
-  }
-
-  AuthDataItem auth_data_item = base_auth_data
-                                    ? AuthDataItem(std::move(*base_auth_data))
-                                    : AuthDataItem::for_missing_row();
+  AuthDataItem auth_data_item;
   for (const auto &signer : auth_data_change.auth_data_change_signers) {
     if (signer.public_key_id >= kMaxSigners) {
       last_conflict_reason_ = DbConflictCode::CapacityExceeded;
@@ -556,8 +545,8 @@ InvokeTX::request_auth_data(Address const &addr,
     change.set_permanent_exclusive();
   }
   // request_change can fail with kConflict (lock contention from another tx
-  // in the same block) or kStaleBlock (a sibling block committed and changed
-  // the auth base out from under us, detected in AuthDataItem::narrow()).
+  // in the same block) or kStaleBlock (a sibling block committed and
+  // invalidated this one).
   auto ret =
       request_change(make_address_auth_data_item_key(addr), std::move(change));
   if (!ret) {
@@ -693,6 +682,7 @@ InvokeTX::sync_balance_locks(ContractAddress *first_conflicting_addr,
 }
 
 void
+// NOLINTNEXTLINE(bugprone-exception-escape)
 InvokeTX::assert_is_valid() const noexcept
 {
   // A block invalidated by a committed sibling can be left with intentionally
@@ -706,93 +696,87 @@ InvokeTX::assert_is_valid() const noexcept
   assert(tx_depth_ >= 0);
   assert(tx_depth_ <= max_savepoint_depth());
   if constexpr (is_debug_build()) {
-    try {
-      std::unordered_map<Address, int128_t> balance_deltas;
-      for (const auto &[key, vec] : changes_) {
-        [[maybe_unused]] unsigned int depth = 0;
-        for (const ItemVersion &item : vec) {
-          assert(item.tx_depth >= depth);
-          assert(item.tx_depth <= tx_depth_);
-          depth = item.tx_depth + 1;
-        }
-        if (!vec.empty()) {
-          balance_deltas[key.get_address()] += vec.back().locked_storage_cost;
-        }
+    std::unordered_map<Address, int128_t> balance_deltas;
+    for (const auto &[key, vec] : changes_) {
+      [[maybe_unused]] unsigned int depth = 0;
+      for (const ItemVersion &item : vec) {
+        assert(item.tx_depth >= depth);
+        assert(item.tx_depth <= tx_depth_);
+        depth = item.tx_depth + 1;
       }
-      for (const auto &[addr, vec] : balance_deltas_) {
-        if (!vec.empty()) {
-          assert(vec.back().total_locked_storage_amount ==
-                 balance_deltas[addr]);
-        }
-        else {
-          assert(balance_deltas[addr] == 0);
-        }
+      if (!vec.empty()) {
+        balance_deltas[key.get_address()] += vec.back().locked_storage_cost;
       }
-      // rollback_to_savepoint() erases balance_deltas_ entries it empties
-      // (#3090), so an address may legitimately be absent here -- but only
-      // if nothing left in changes_ still locks storage against it.
-      for (const auto &[addr, locked] : balance_deltas) {
-        assert(locked == 0 || balance_deltas_.contains(addr));
+    }
+    for (const auto &[addr, vec] : balance_deltas_) {
+      if (!vec.empty()) {
+        assert(vec.back().total_locked_storage_amount == balance_deltas[addr]);
       }
-
-      // Verify that balance changes in changes_ match what's expected from
-      // balance_deltas_
-      for (const auto &[key, vec] : changes_) {
-        if (key.is_address_balance() && !vec.empty()) {
-          const ItemVersion &item = vec.back();
-          assert(item.change.is_balance());
-          [[maybe_unused]]
-          auto balance = item.change.to_balance();
-          assert(balance);
-
-          Address addr = key.get_address();
-          auto bal_it = balance_deltas_.find(addr);
-          if (bal_it != balance_deltas_.end() && !bal_it->second.empty()) {
-            const auto &bal = bal_it->second.back();
-            [[maybe_unused]]
-            const int128_t expected_delta =
-                bal.manual_transfer_amount - bal.total_locked_storage_amount;
-            assert(balance->delta() == expected_delta);
-          }
-          else {
-            // No balance_deltas_ entry means no storage costs or transfers
-            assert(balance->delta() == 0);
-          }
-        }
+      else {
+        assert(balance_deltas[addr] == 0);
       }
+    }
+    // rollback_to_savepoint() erases balance_deltas_ entries it empties
+    // (#3090), so an address may legitimately be absent here -- but only
+    // if nothing left in changes_ still locks storage against it.
+    for (const auto &[addr, locked] : balance_deltas) {
+      assert(locked == 0 || balance_deltas_.contains(addr));
+    }
 
-      // Verify the reverse: for every address in balance_deltas_, there should
-      // be a corresponding balance item in changes_ with the correct delta
-      for (const auto &[addr, vec] : balance_deltas_) {
-        if (!vec.empty()) {
-          auto key = make_address_balance_item_key(addr);
-          auto it = changes_.find(key);
-          if (it == changes_.end() || it->second.empty()) {
-            [[maybe_unused]]
-            auto const &bal = vec.back();
-            assert(bal.manual_transfer_amount -
-                       bal.total_locked_storage_amount ==
-                   0);
-            continue;
-          }
-          assert(it != changes_.end());
-          assert(!it->second.empty());
+    // Verify that balance changes in changes_ match what's expected from
+    // balance_deltas_
+    for (const auto &[key, vec] : changes_) {
+      if (key.is_address_balance() && !vec.empty()) {
+        const ItemVersion &item = vec.back();
+        assert(item.change.is_balance());
+        [[maybe_unused]]
+        auto balance = item.change.to_balance();
+        assert(balance);
 
-          const ItemVersion &item = it->second.back();
-          assert(item.change.is_balance());
-          [[maybe_unused]]
-          auto balance = item.change.to_balance();
-          assert(balance);
-
-          const auto &bal = vec.back();
+        Address addr = key.get_address();
+        auto bal_it = balance_deltas_.find(addr);
+        if (bal_it != balance_deltas_.end() && !bal_it->second.empty()) {
+          const auto &bal = bal_it->second.back();
           [[maybe_unused]]
           const int128_t expected_delta =
               bal.manual_transfer_amount - bal.total_locked_storage_amount;
           assert(balance->delta() == expected_delta);
         }
+        else {
+          // No balance_deltas_ entry means no storage costs or transfers
+          assert(balance->delta() == 0);
+        }
       }
-    } catch (...) {
-      std::terminate();
+    }
+
+    // Verify the reverse: for every address in balance_deltas_, there should
+    // be a corresponding balance item in changes_ with the correct delta
+    for (const auto &[addr, vec] : balance_deltas_) {
+      if (!vec.empty()) {
+        auto key = make_address_balance_item_key(addr);
+        auto it = changes_.find(key);
+        if (it == changes_.end() || it->second.empty()) {
+          [[maybe_unused]]
+          auto const &bal = vec.back();
+          assert(bal.manual_transfer_amount - bal.total_locked_storage_amount ==
+                 0);
+          continue;
+        }
+        assert(it != changes_.end());
+        assert(!it->second.empty());
+
+        const ItemVersion &item = it->second.back();
+        assert(item.change.is_balance());
+        [[maybe_unused]]
+        auto balance = item.change.to_balance();
+        assert(balance);
+
+        const auto &bal = vec.back();
+        [[maybe_unused]]
+        const int128_t expected_delta =
+            bal.manual_transfer_amount - bal.total_locked_storage_amount;
+        assert(balance->delta() == expected_delta);
+      }
     }
   }
 }

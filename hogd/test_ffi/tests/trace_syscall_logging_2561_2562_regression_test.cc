@@ -1,17 +1,5 @@
-// Regression test for issues #2561 and #2562. See test_ffi_test_helpers.h.
-//
-// wrap_after_parse() runs the syscall body inside a noexcept lambda so gas
-// accounting can never be skipped. Two best-effort diagnostic steps inside that
-// lambda used to be able to terminate an honest test_ffi caller:
-//   #2561 - copying the syscall inputs into the XDR trace record caught
-//           allocation failure and called panic(...).
-//   #2562 - formatting the syscall input/output for the trace log allocated and
-//           could throw straight across the noexcept boundary.
-// Both are now best-effort (drop the record/log line and keep the real syscall
-// result). This test exercises those paths under trace-level logging with
-// tracing enabled and asserts the syscall still succeeds and a trace is
-// produced. The allocation-failure crash itself can only be forced with a
-// global allocator hook, which we deliberately do not install here.
+// Traced mock syscalls preserve their outputs and produce serialized traces
+// with trace-level logging enabled.
 
 #include <array>
 #include <cstddef>
@@ -48,10 +36,6 @@ call_get_calldata(std::span<std::byte> output_buffer,
 
 } // namespace
 
-// With trace logging enabled and a traced mocked handler, a real public mock
-// syscall must run its trace-input copy and trace input/output formatting
-// (issues #2561, #2562) without terminating, return success, and still produce
-// a serialized trace.
 TEST(TestBindingsTest, TracedMockSyscallRunsTraceDiagnosticsWithoutCrashing)
 {
   enable_syscall_logging(kTestFFILogLevelTrace);
@@ -103,7 +87,7 @@ TEST(TestBindingsTest, TracedMockSyscallRunsTraceDiagnosticsWithoutCrashing)
                                    std::to_underlying(InvokeErrorCode::None));
   EXPECT_EQ(finish_res.ffi_error_code, kTestFFIErrorCodeNone);
   // Tracing was enabled, so the finished frame carries a serialized trace that
-  // includes the GetCalldata syscall record built by the now-best-effort paths.
+  // includes the GetCalldata syscall record.
   EXPECT_NE(finish_res.serialized_trace.data, nullptr);
   EXPECT_GT(finish_res.serialized_trace.len, 0U);
   free_ffi_data_buffer(finish_res.serialized_output);

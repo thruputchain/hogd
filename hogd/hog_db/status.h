@@ -12,6 +12,7 @@
 #include "hogd/base/status.h"
 #include "hogd/base/types.h"
 #include "hogd/ramdb/db_status.h"
+#include "rpc_types.hh"
 
 namespace hogd {
 
@@ -108,6 +109,10 @@ to_hog_db_error(DBError err)
   // An out-of-range DBCode is a caller bug; fail toward the generic error.
   return HogDbError(HogDbCode::kInternal);
 }
+
+// to_rpc_error converts a HogDbError to the code an RPC client gets. It logs
+// the errors that map to kRPCUnrecoverable.
+RPCError to_rpc_error(HogDbError err);
 
 // Enable comparisons between HogDbCode and std::error_code.
 inline bool

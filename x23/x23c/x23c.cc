@@ -3,7 +3,6 @@
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
-#include <new>
 #include <print>
 
 #include <cstdio>
@@ -38,8 +37,10 @@ struct Scanner {
 
   Scanner()
   {
-    if (yylex_init(&s))
-      throw std::bad_alloc{};
+    if (yylex_init(&s)) {
+      perror("yylex_init");
+      std::abort();
+    }
   }
   Scanner(const Scanner &) = delete;
   ~Scanner() { yylex_destroy(s); }

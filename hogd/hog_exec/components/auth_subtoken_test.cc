@@ -75,9 +75,8 @@ std::optional<Bytes>
 decode_as(Bytes const &bytes, size_t depth)
 {
   X x;
-  try {
-    x23::deserialize(&x, x23::BufView{bytes.data(), bytes.size()}, depth);
-  } catch (x23::XdrException const &) {
+  if (!x23::try_deserialize(&x, x23::BufView{bytes.data(), bytes.size()},
+                            depth)) {
     return std::nullopt;
   }
   return encode(x);

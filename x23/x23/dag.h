@@ -36,6 +36,23 @@ struct DagFailure {
   DagFailureKind kind{DagFailureKind::None};
   std::string node;
   std::exception_ptr exception;
+
+  // Describes the failure for a log line, using what() if a node threw.
+  std::string message() const
+  {
+#ifdef __cpp_exceptions
+    if (exception) {
+      try {
+        std::rethrow_exception(exception);
+      } catch (const std::exception &e) {
+        return e.what();
+      } catch (...) {
+        return "unknown exception";
+      }
+    }
+#endif
+    return "cancelled";
+  }
 };
 
 // Timing and lifecycle information for one node. queued_at is set for every

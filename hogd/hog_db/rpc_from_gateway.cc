@@ -34,36 +34,6 @@ namespace hogd {
 
 namespace {
 
-// Map a HogDbError to the public RPCError surface.  This is a
-// READ-ONLY path: write-failure codes (`kOverflow`, `kConflict`,
-// `kExists`) shouldn't fire here at all, and the read-relevant
-// codes that *can* surface from a read of corrupted/oversized
-// state (`kTypeMismatch`, `kTooBig`) are unrecoverable for the
-// caller: they don't indicate a write was attempted and rejected.
-// All non-NotFound codes therefore map to `kRPCUnrecoverable`.
-constexpr RPCError
-to_rpc_error(HogDbError err)
-{
-  switch (err.code()) {
-  case HogDbCode::kNotFound:
-    return RPCError::kRPCNotFound;
-  case HogDbCode::kOverflow:
-  case HogDbCode::kConflict:
-  case HogDbCode::kExists:
-  case HogDbCode::kTypeMismatch:
-  case HogDbCode::kTooBig:
-  case HogDbCode::kInternal:
-  case HogDbCode::kCorruption:
-  case HogDbCode::kNoMemory:
-  case HogDbCode::kIO:
-  case HogDbCode::kInvalidExecutorBehavior:
-  case HogDbCode::kStaleBlock:
-  case HogDbCode::kBusy:
-    return RPCError::kRPCUnrecoverable;
-  }
-  return RPCError::kRPCUnrecoverable;
-}
-
 // Read one item at the current committed tip.  Mirrors the logic of
 // HogDbExecutorRpc::get_snapshot_item but is read-only and takes no
 // BlockID (the snapshot is implicitly "latest committed").

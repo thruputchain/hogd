@@ -2,7 +2,6 @@
 
 #include <cassert>
 #include <cstddef>
-#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -149,17 +148,11 @@ public:
   // These should ONLY be used within the testing framework
   // and from the SDK FFI bindings
   //
-  // On success returns the parent trace, if any, which should be stashed and
-  // restored in finish_frame. Returns an Unrecoverable SystemError if child
-  // frame admission fails under memory pressure; no child frame is pushed in
-  // that case, so finish_frame must not be called (#3058).
-  //
-  // The frame's limits come from config_params(), held by the frame stack, so
-  // this stays a noexcept non-coroutine boundary the FFI mock path enters.
-  [[nodiscard]] SystemStatus<std::unique_ptr<InvocationFrameTrace>>
+  // Returns the parent trace to restore when finishing this frame.
+  [[nodiscard]] std::unique_ptr<InvocationFrameTrace>
   start_frame(Invocation invocation, InvokeFlagSet flags,
               ValidatedAuthTokens owned_auth_tokens) noexcept;
-  [[nodiscard]] x23::MaybeAsync<SystemStatus<std::pair<InvokeResult, bool>>>
+  [[nodiscard]] x23::Async<SystemStatus<std::pair<InvokeResult, bool>>>
   finish_frame(
       InvokeStatus<void> result,
       std::unique_ptr<InvocationFrameTrace> stashed_parent_trace) noexcept;
@@ -229,6 +222,7 @@ public:
   // argument they passed in, or they miss the rewrite.
   [[nodiscard]] InvokeResult finalize_after_root_frame(InvokeResult result);
 
+  // NOLINTNEXTLINE(bugprone-exception-escape): a wrong trace arm is fatal.
   template<SyscallNo Syscall> auto *get_syscall_trace_data() noexcept
   {
     if constexpr (Syscall == kNoTracingSyscall) {
@@ -243,12 +237,8 @@ public:
         return static_cast<return_t *>(nullptr);
       }
       assert(!invocation_frame_trace_->system_calls.empty());
-      try {
-        return &get<std::to_underlying(Syscall) + 1>(
-            invocation_frame_trace_->system_calls.back().body);
-      } catch (const std::exception &e) {
-        panic("Failed to get syscall trace data for {}: {}", Syscall, e.what());
-      }
+      return &get<std::to_underlying(Syscall) + 1>(
+          invocation_frame_trace_->system_calls.back().body);
     }
   }
   // Operations after root_invoke()
@@ -673,12 +663,6 @@ private:
   // InvokeStatus for the top level return.
   [[nodiscard]] static InvokeStatus<void> handle_root_host_fn_status(
       SystemStatus<SyscallStatus<InvocationFrameStatusCode>> status);
-
-  // Body of finish_frame(). Not noexcept: it is the coroutine, and its frame
-  // allocation is what finish_frame() catches on its behalf.
-  [[nodiscard]] x23::Async<SystemStatus<std::pair<InvokeResult, bool>>>
-  finish_frame_impl(InvokeStatus<void> result,
-                    std::unique_ptr<InvocationFrameTrace> stashed_parent_trace);
 
   // Resolve the Runtime associated with the queried address.
   // Creates a new runtime if contract is deployed at
