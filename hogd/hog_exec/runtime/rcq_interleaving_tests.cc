@@ -256,9 +256,10 @@ protected:
         std::vector<TxSlot> val_slots;
         val_slots.reserve(slots.size());
         for (size_t i = 0; i < slots.size(); i++) {
-          if (proposed[i])
+          if (proposed[i]) {
             val_slots.push_back(
                 {slots[i].tx, /*committed=*/true, slots[i].proposal});
+          }
         }
 
         model::RunnableActionSet val_actions(val_wq);
