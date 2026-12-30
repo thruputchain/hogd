@@ -6,7 +6,6 @@
 #include <cassert>
 #include <cstddef>
 #include <mutex>
-#include <optional>
 #include <span>
 #include <utility>
 
@@ -48,6 +47,7 @@
 #include "hogd/metrics/health.h"
 #include "x23/async.h"
 #include "x23/cleanup.h"
+#include "x23/threadpool.h"
 #include "x23/vec.h"
 
 namespace hogd {
@@ -270,25 +270,31 @@ HogDbSchedRpc::dbsched_create_snapshot(BlockID parent_id, BlockID new_id,
 x23::Async<DbBlockResult>
 HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
 {
-  // Keep the RPC reader free to open the next snapshot during sync.
-  co_await default_threadpool().bg();
   if constexpr (is_debug_build()) {
     block_id_state_manager_.log_block_commit(id);
   }
 
-  auto *btx = ctx_.get_block_tx(id, false);
-  if (btx == nullptr) [[unlikely]]
-    co_return DbBlockResult(DbSchedResult::DbSchedResultError);
-
-  std::optional<StorageLongHash> db_hash = ctx_.take_db_hash(id);
-  if (!db_hash.has_value()) {
-    error("dbsched_commit_snapshot called before close for block {}", id);
+  // Keep the entire synchronous write pass off the RPC pool. Even a single
+  // worker must be free to open the successor snapshot during disk sync.
+  auto *pool = x23::ThreadPool::get_thread_pool();
+  if (pool == nullptr) {
+    pool = &default_threadpool();
+  }
+  const bool committed = co_await pool->async([&] {
+    auto *btx = ctx_.get_block_tx(id, false);
+    if (btx == nullptr) [[unlikely]] {
+      return false;
+    }
+    auto db_hash = ctx_.take_db_hash(id);
+    if (!db_hash) {
+      error("dbsched_commit_snapshot called before close for block {}", id);
+      return false;
+    }
+    return commit_block(id, std::move(value), btx, *db_hash).has_value();
+  });
+  if (!committed) {
     co_return DbBlockResult(DbSchedResult::DbSchedResultError);
   }
-
-  HogDbStatus<void> ret = commit_block(id, value, btx, *db_hash);
-  if (!ret)
-    co_return DbBlockResult(DbSchedResult::DbSchedResultError);
 
   co_await Health::instance().set_current_block_height(
       ctx_.get_tip().value.proposal_header.block_height);
