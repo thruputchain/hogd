@@ -28,6 +28,7 @@
 #include "x23/fastclock.h"
 #include "x23/serialize.h"
 #include "x23/sockio.h"
+#include "x23/vec.h"
 
 namespace hogd {
 

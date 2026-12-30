@@ -4,7 +4,6 @@
 #include <array>
 #include <atomic>
 #include <chrono> // IWYU pragma: keep
-#include <cstdint>
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
