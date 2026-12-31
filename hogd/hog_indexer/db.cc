@@ -473,19 +473,9 @@ IndexerStatus<IndexDB>
 IndexDB::open_or_make_new(const std::filesystem::path &path,
                           rocksdb::CompressionType compression_algorithm)
 {
-  // Only a path with nothing at it is created. Dispatching on whether the
-  // path exists sent an existing but empty data directory down [open],
-  // which does not create and so fails with kDBNotFound -- fatal, since
-  // every caller panics on it. Launchers make a daemon's data directory
-  // before the daemon runs often enough (a deployment script, the CI
-  // control server clearing its work directory, a plain [mkdir -p]) that
-  // an empty directory says nothing about whether a database is there
-  // (#3890).
-  //
-  // Anything else is [open]'s to make sense of, including a directory
-  // holding files this cannot identify: a database whose CURRENT file is
-  // gone still fails closed rather than having a fresh manifest written
-  // over the top of its data.
+  // A directory holding files this cannot identify is [open]'s to refuse: a
+  // database whose CURRENT file is gone must fail closed, not have a fresh
+  // manifest written over its data.
   if (path_holds_nothing(path)) {
     return make_new(path, compression_algorithm);
   }
