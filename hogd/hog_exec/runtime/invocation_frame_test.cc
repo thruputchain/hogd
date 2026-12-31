@@ -382,7 +382,7 @@ TEST_F(InvocationFrameTest, ChildFramesShareParentBytestring)
 
   stack.start_frame(make_test_address(1), Calldata{}, 0, {});
   ASSERT_TRUE(stack.get_item_view(addrkey)->set(BytestringItem(payload)));
-  finish_child(InvokeStatus<void>{}, false);
+  finish_child(InvokeStatus<void>{}, /*expect_revert=*/false);
 
   auto const *root_data =
       stack.get_item_view(addrkey)->get<BytestringItem>()->bytes().data();
@@ -392,7 +392,7 @@ TEST_F(InvocationFrameTest, ChildFramesShareParentBytestring)
     auto *view = stack.get_item_view(addrkey);
     view->clear_flags();
     EXPECT_EQ(view->get<BytestringItem>()->bytes().data(), root_data);
-    finish_child(InvokeStatus<void>{}, false);
+    finish_child(InvokeStatus<void>{}, /*expect_revert=*/false);
   }
 
   // A sibling that overwrites the key and then reverts leaves the root's
@@ -401,7 +401,8 @@ TEST_F(InvocationFrameTest, ChildFramesShareParentBytestring)
   ASSERT_TRUE(stack.get_item_view(addrkey)->set(BytestringItem(Bytestring{1})));
   stack.set_active_frame_return(
       InvocationFrameOutput(InvocationFrameStatusCode::Fault));
-  finish_child(InvokeError{InvokeErrorCode::Deterministic}, true);
+  finish_child(InvokeError{InvokeErrorCode::Deterministic},
+               /*expect_revert=*/true);
 
   auto const &root_item = *stack.get_item_view(addrkey)->get<BytestringItem>();
   EXPECT_EQ(root_item.bytes().data(), root_data);

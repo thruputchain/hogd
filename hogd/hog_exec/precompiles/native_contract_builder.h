@@ -296,7 +296,7 @@ public:
           return InvokeError{InvokeErrorCode::Deterministic};
         }
         ctx.handler().set_return_buffer(ReturnBuffer(buf->begin(), buf->end()),
-                                        true, {});
+                                        /*revert_frame=*/true, {});
         return {};
       };
 
@@ -342,7 +342,8 @@ public:
         if (!return_buffer.has_value()) {
           return InvokeError{InvokeErrorCode::Deterministic};
         }
-        ctx.handler().set_return_buffer(std::move(*return_buffer), false, {});
+        ctx.handler().set_return_buffer(std::move(*return_buffer),
+                                        /*revert_frame=*/false, {});
         return {};
       };
 
@@ -351,7 +352,8 @@ public:
         auto buf = err_value.serialize();
         if (!buf)
           return InvokeError{InvokeErrorCode::Deterministic};
-        ctx.handler().set_return_buffer(std::move(*buf), true, {});
+        ctx.handler().set_return_buffer(std::move(*buf), /*revert_frame=*/true,
+                                        {});
         return {};
       };
 
