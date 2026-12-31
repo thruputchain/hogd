@@ -62,6 +62,7 @@
 #include "x23/serialize.h"
 #include "x23/tests/death_test.h"
 #include "x23/vec.h"
+#include "x23/x23.h"
 
 namespace hogd {
 namespace {
@@ -267,14 +268,23 @@ TEST_P(CommitSyncBoundaryTest, ClosedLayersShadowOlderWritesAndPinStorage)
   const auto addr = make_addr(1);
   h.commit_genesis(addr, 1000);
   auto &base = h.ctx->get_db();
-  const auto key = make_address_key(addr, Prefix::kAddressAuthData);
   AddressAuthData row{};
   row.last_written_height = 1;
   auto changes = std::make_shared<ChangeSet>(base.create_changeset(false));
-  changes->put(key, 0, x23::serialize(row));
+  changes->stage_auth({addr, x23::Ptr<AddressAuthData>(row)});
   auto layer = RAMDB::index(changes);
   auto deleted = std::make_shared<ChangeSet>(base.create_changeset(false));
-  deleted->remove(key);
+  deleted->stage_auth({addr, nullptr});
+
+  const auto puts = changes->snapshot_key_changes();
+  const auto removals = deleted->snapshot_key_changes();
+  ASSERT_EQ(puts.size(), 1U);
+  EXPECT_EQ(puts.front().address, addr);
+  ASSERT_TRUE(puts.front().auth_data);
+  EXPECT_EQ(*puts.front().auth_data, row);
+  ASSERT_EQ(removals.size(), 1U);
+  EXPECT_EQ(removals.front().address, addr);
+  EXPECT_FALSE(removals.front().auth_data);
 
   HogDbDAO first(RAMDB(base.get_ramdb(), {layer}));
   HogDbDAO second(RAMDB(base.get_ramdb(), {RAMDB::index(deleted), layer}));
@@ -287,6 +297,8 @@ TEST_P(CommitSyncBoundaryTest, ClosedLayersShadowOlderWritesAndPinStorage)
 
   // Applying consumes the change vectors. Only the views retain the arenas.
   ASSERT_TRUE(base.apply(*changes));
+  auto committed = changes->take_key_changes();
+  EXPECT_EQ(*committed, puts);
   changes.reset();
   deleted.reset();
   layer.reset();

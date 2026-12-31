@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "auth_rpc.hh"
 #include "db_conflict.hh"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/types.h"
@@ -141,6 +142,11 @@ public:
   HogDbStatus<StorageLongHash>
   close(const StorageLongHash &base_hash,
         WorkerPool &pool = WorkerPool::get_default_pool());
+
+  KeyChangeBatch snapshot_key_changes()
+  {
+    return changeset_->snapshot_key_changes();
+  }
 
   // Test/benchmark only: stage changes without computing the hash.
   // Do not use in production code: the db hash is required for consensus.
