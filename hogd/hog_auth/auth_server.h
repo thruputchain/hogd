@@ -24,10 +24,12 @@
 #include "hogd/hog_auth/auth_data_cache.h"
 #include "hogd/hog_auth/dbauth_client.h"
 #include "hogd/hog_auth/status.h"
+#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
+#include "x23/mvar.h"
 #include "x23/rpc.h"
 #include "x23/serialize.h"
 
@@ -66,6 +68,12 @@ public:
   verify_transactions(BlockHeight height,
                       std::span<const SignedTransaction> txs,
                       size_t max_parallelism = 1);
+  bool stage_snapshot_auth(BlockID id, BlockID parent, KeyChangeChunk chunk);
+  void discard_snapshot_auth(BlockID id);
+
+  x23::Async<AuthErrorCodeBatch>
+  verify_snapshot_transactions(BlockID tip, BlockID parent,
+                               std::span<const SignedTransaction> txs);
   x23::Async<AuthErrorCode> verify_batch(BlockHeight height,
                                          SignedTransactionBatch txs);
 
@@ -153,6 +161,18 @@ private:
   // must be valid for a block height at least as recent as the current height.
   AuthDataCache auth_data_cache_;
   DBAuthClient dbauth_client_;
+
+  struct Snapshot {
+    BlockID parent;
+    BlockHeight height;
+    uint32_t chunks;
+    uint32_t received = 0;
+    std::unordered_map<ContractAddress, x23::Ptr<AddressAuthData>,
+                       SipHash24Hasher>
+        changes;
+  };
+  // Complete layers are immutable. Verification pins them outside the lock.
+  x23::MVar<std::unordered_map<BlockID, std::shared_ptr<Snapshot>>> snapshots_;
 
   // When initializing from an empty cache: whichever register_auth_data_updates
   // call arrives first will swap the current height to kInitializing.  Any
