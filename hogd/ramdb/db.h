@@ -6,7 +6,6 @@
 #include <cassert>
 #include <condition_variable>
 #include <cstddef>
-#include <functional>
 #include <future>
 #include <latch>
 #include <memory>
@@ -22,6 +21,7 @@
 #include "hogd/base/os.h"
 #include "hogd/base/span.h"
 #include "hogd/base/types.h"
+#include "hogd/base/unique_function.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/metrics/metrics.h"
 #include "hogd/ramdb/constants.h"
@@ -34,8 +34,9 @@
 namespace hogd {
 
 // GetEachCallback is used by get_each(). Arguments are key, type, and value.
-using GetEachCallback = std::function<void(std::span<const std::byte>, uint8_t,
-                                           std::span<const std::byte>)>;
+using GetEachCallback =
+    UniqueFunction<void(std::span<const std::byte>, uint8_t,
+                        std::span<const std::byte>) const noexcept>;
 
 // Database provides the interface for using ramdb. Normally, you should only
 // interact with this class.

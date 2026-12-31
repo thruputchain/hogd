@@ -2,7 +2,7 @@
 
 #include <cerrno>
 #include <format>
-#include <system_error>
+#include <system_error> // NOLINT(misc-include-cleaner)
 
 #include <fcntl.h>
 
@@ -35,12 +35,14 @@ TEST(StatusTest, EnumError)
   EXPECT_EQ(ret.error(), GCode::kInvalidArgument);
   EXPECT_EQ(std::format("{}", ret.error()), "INVALID_ARGUMENT");
 
+#ifdef __cpp_exceptions
   try {
     ret.error().raise();
   } catch (const std::system_error &e) {
     EXPECT_EQ(e.code(), ret.error());
     EXPECT_EQ(e.code(), GCode::kInvalidArgument);
   }
+#endif // __cpp_exceptions
 }
 
 TEST(StatusTest, Errno)

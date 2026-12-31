@@ -83,7 +83,7 @@ protected:
             RuntimeMemoryLength entry_len = 0;
             auto res =
                 co_await ctx.syscall<SyscallNo::kRetrocausalQueueConsume>(
-                    key, false, std::span<std::byte>{}, entry_len);
+                    key, /*peek=*/false, std::span<std::byte>{}, entry_len);
             if (!res.has_value()) {
               co_return NativeContractBuilder::host_fn_error_conversion(
                   res.error());
@@ -256,8 +256,10 @@ protected:
         std::vector<TxSlot> val_slots;
         val_slots.reserve(slots.size());
         for (size_t i = 0; i < slots.size(); i++) {
-          if (proposed[i])
-            val_slots.push_back({slots[i].tx, true, slots[i].proposal});
+          if (proposed[i]) {
+            val_slots.push_back(
+                {slots[i].tx, /*committed=*/true, slots[i].proposal});
+          }
         }
 
         model::RunnableActionSet val_actions(val_wq);

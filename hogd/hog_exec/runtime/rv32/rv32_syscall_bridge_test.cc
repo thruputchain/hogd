@@ -165,13 +165,6 @@ sequenced_gas_entry(ExternHostCallContext context,
   return make_code_result(222, captured->gas_consumed);
 }
 
-MaybeAsyncSyscallResult
-throwing_entry(ExternHostCallContext, ExecutionContext, uint32_t, uint32_t,
-               uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)
-{
-  throw 1;
-}
-
 enum class ParserProbeMode : uint32_t {
   kSpans = 1,
   kBool = 2,
@@ -450,20 +443,6 @@ TEST(Rv32SyscallBridgeTest, trapsWithoutCallingNullEntry)
   std::array<uint32_t, kRegisterCount> registers = {};
   std::vector<uint8_t> memory(64);
   SyscallBridgeHost bridge(nullptr, nullptr);
-  MachineView view(0, 10, registers, memory);
-
-  const HostResult result = bridge.ecall(view, EcallArgs{});
-
-  EXPECT_EQ(result.status, HostStatus::kTrap);
-  EXPECT_EQ(result.trap_payload().kind, HostTrapKind::kFatal);
-  EXPECT_FALSE(bridge.last_result().has_value());
-}
-
-TEST(Rv32SyscallBridgeTest, trapsIfHostEntryThrows)
-{
-  std::array<uint32_t, kRegisterCount> registers = {};
-  std::vector<uint8_t> memory(64);
-  SyscallBridgeHost bridge(nullptr, throwing_entry);
   MachineView view(0, 10, registers, memory);
 
   const HostResult result = bridge.ecall(view, EcallArgs{});

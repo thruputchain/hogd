@@ -8,7 +8,6 @@
 #include <memory>
 #include <span>
 #include <thread>
-#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -39,6 +38,7 @@
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/serialize.h"
+#include "x23/vec.h"
 #include "x23/x23.h"
 
 namespace hogd {
@@ -149,6 +149,31 @@ protected:
     auto res = co_await ctx.syscall<SyscallNo::kDeleteObject>(kStorageKey);
     co_return res.has_value() &&
         res.value() == SyscallErrorCode::kSyscallErrorCodeNone;
+  }
+
+  // Invokes `method` at kContractAddress and requires the child frame to
+  // return normally.
+  [[nodiscard]] static x23::Async<bool>
+  invoke_child_expect_return(NativeSyscallContext &ctx, uint32_t method,
+                             const x23::Buf &calldata, InvokeFlag flag)
+  {
+    CopyableInvokeOutputs outs{};
+    CopyableInvokeInputs in{
+        .entrypoint_id = method,
+        .gas_limit = std::numeric_limits<GasAmount>::max(),
+        .flags = static_cast<InvokeFlagSet>(std::to_underlying(flag)),
+    };
+    auto r =
+        co_await ctx.syscall<SyscallNo::kInvoke>(kContractAddress, calldata,
+                                                 std::span<uint32_t>{}, in,
+                                                 outs);
+    if (!r.has_value() ||
+        r.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
+        outs.frame_status != InvocationFrameStatusCode::Return) {
+      ADD_FAILURE() << "child entrypoint " << method << " failed";
+      co_return false;
+    }
+    co_return true;
   }
 
   // NOLINTNEXTLINE(readability-function-size)
@@ -2239,25 +2264,16 @@ protected:
         74,
         [](NativeSyscallContext &ctx, uint32_t self_val, uint32_t val_a,
            uint32_t val_b) -> x23::Async<InvokeStatus<void>> {
-          for (auto [method, calldata, flag] :
-               {std::tuple{73U, x23::serialize(self_val),
-                           InvokeFlag::TryInvoke},
-                std::tuple{30U, x23::serialize(val_a, val_b),
-                           InvokeFlag::None}}) {
-            CopyableInvokeOutputs outs{};
-            CopyableInvokeInputs in{
-                .entrypoint_id = method,
-                .gas_limit = std::numeric_limits<GasAmount>::max(),
-                .flags = static_cast<InvokeFlagSet>(std::to_underlying(flag)),
-            };
-            auto r = co_await ctx.syscall<SyscallNo::kInvoke>(
-                kContractAddress, calldata, std::span<uint32_t>{}, in, outs);
-            if (!r.has_value() ||
-                r.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
-                outs.frame_status != InvocationFrameStatusCode::Return) {
-              ADD_FAILURE() << "child entrypoint " << method << " failed";
-              co_return InvokeError{InvokeErrorCode::Deterministic};
-            }
+          // GCC 15 leaks the by-value elements of a range-for over a braced
+          // list when the loop body co_awaits, so the children are invoked
+          // one at a time rather than from a loop.
+          const auto self_calldata = x23::serialize(self_val);
+          const auto recreate_calldata = x23::serialize(val_a, val_b);
+          if (!co_await invoke_child_expect_return(ctx, 73, self_calldata,
+                                                   InvokeFlag::TryInvoke) ||
+              !co_await invoke_child_expect_return(ctx, 30, recreate_calldata,
+                                                   InvokeFlag::None)) {
+            co_return InvokeError{InvokeErrorCode::Deterministic};
           }
           co_return InvokeStatus<void>{};
         });

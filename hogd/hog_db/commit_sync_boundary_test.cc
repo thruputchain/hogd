@@ -17,7 +17,6 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -703,42 +702,6 @@ TEST(CommitSyncBoundaryRustTest, MidApplyPartialBatchFailurePoisonsRustBackend)
   auto rec_bal = recovered.read_address_balance(addr);
   ASSERT_TRUE(rec_bal.has_value());
   EXPECT_EQ(*rec_bal, int128_t{1000});
-}
-
-// Exceptions thrown inside get_each_parallel() callbacks do not unwind across
-// extern "C" and are rethrown on both live and read-only paths.
-TEST(CommitSyncBoundaryRustTest,
-     ScanCallbackExceptionPropagatesCleanlyAcrossFfi)
-{
-  const ContractAddress addr = make_addr(5);
-  CommitHarness h(RamdbBackend::kRust);
-  h.commit_genesis(addr, 1000);
-
-  struct ScanSentinelError : std::runtime_error {
-    ScanSentinelError() : std::runtime_error("scan sentinel") {}
-  };
-
-  // Live LatestReader parallel scan path.
-  EXPECT_THROW(h.ctx->get_db().get_ramdb().get_each_parallel(
-                   [](std::span<const std::byte>, uint8_t,
-                      std::span<const std::byte>) {
-                     throw ScanSentinelError();
-                   }),
-               ScanSentinelError);
-
-  // ReadOnlyDatabase path after close.
-  h.close();
-  auto ro =
-      RAMDB::open_read_only_at_lsn(h.dir_path.string(), 1,
-                                   Database::estimate_heap_size(kTestRamBytes),
-                                   0, kDiskLogFileThreshold,
-                                   RamdbBackend::kRust);
-  ASSERT_TRUE(ro.has_value());
-  EXPECT_THROW(ro->get_each_parallel([](std::span<const std::byte>, uint8_t,
-                                        std::span<const std::byte>) {
-    throw ScanSentinelError();
-  }),
-               ScanSentinelError);
 }
 
 // Startup verification, torn-tail recovery, and rollback on the Rust backend.

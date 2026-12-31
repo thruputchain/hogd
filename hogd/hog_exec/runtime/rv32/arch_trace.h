@@ -140,16 +140,10 @@ public:
     : behaviour_(behaviour)
   {}
 
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   HostResult ecall(MachineView view, const EcallArgs &args) noexcept override
   {
-    // Harness bookkeeping only. The Host boundary is noexcept; an allocation
-    // failure while recording test-only state should terminate instead of
-    // escaping through the VM host boundary.
-    try {
-      calls_.push_back(args);
-    } catch (...) {
-      std::terminate();
-    }
+    calls_.push_back(args);
     if (behaviour_ == OnEcall::kContinue) {
       return HostResult::continue_with(0, 0);
     }

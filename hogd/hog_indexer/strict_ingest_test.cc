@@ -11,11 +11,9 @@
 #include <latch>
 #include <memory>
 #include <optional>
-#include <rocksdb/db.h> // NOLINT(misc-header-include-cycle)
 #include <rocksdb/options.h>
 #include <rocksdb/perf_context.h>
 #include <rocksdb/perf_level.h>
-#include <rocksdb/utilities/options_util.h>
 #include <span>
 #include <string>
 #include <string_view>
@@ -38,6 +36,8 @@
 #include "hogd/hog_indexer/event_cursor.h"
 #include "hogd/hog_indexer/key_format.h"
 #include "hogd/hog_indexer/recent_tx_failure_cache.h"
+#include "hogd/hog_indexer/rocks_db.h"
+#include "hogd/hog_indexer/rocks_db_test_support.h"
 #include "hogd/hog_indexer/rpc_from_block_explorer.h"
 #include "hogd/hog_indexer/status.h"
 #include "hogd/xdr/indexer_payload_validation.h"
@@ -157,47 +157,23 @@ refresh_identity(IndexerCommittedBlock &block)
   block.identity.consensus_hash = sha256(block.payload.consensus_value);
 }
 
+constexpr std::string_view kDefaultColumnFamily = "default";
+
 void
 overwrite_column_family(const std::filesystem::path &path,
                         std::string_view column_family, std::string_view key,
                         std::optional<std::string_view> value)
 {
-  rocksdb::Options options;
-  std::vector<std::string> names;
   ASSERT_TRUE(
-      rocksdb::DB::ListColumnFamilies(options, path.string(), &names).ok());
-  std::vector<rocksdb::ColumnFamilyDescriptor> descriptors;
-  descriptors.reserve(names.size());
-  for (const std::string &name : names) {
-    descriptors.emplace_back(name, rocksdb::ColumnFamilyOptions(options));
-  }
-  std::vector<rocksdb::ColumnFamilyHandle *> handles;
-  rocksdb::DB *raw = nullptr;
-  ASSERT_TRUE(
-      rocksdb::DB::Open(options, path.string(), descriptors, &handles, &raw)
+      RocksDbTestSupport::overwrite(path.string(), column_family, key, value)
           .ok());
-  ASSERT_NE(raw, nullptr);
-  auto selected = std::ranges::find_if(handles, [&](const auto *handle) {
-    return handle->GetName() == column_family;
-  });
-  ASSERT_NE(selected, handles.end());
-  const rocksdb::Slice key_slice(key.data(), key.size());
-  auto status =
-      value ? raw->Put(rocksdb::WriteOptions(), *selected, key_slice,
-                       rocksdb::Slice(value->data(), value->size()))
-            : raw->Delete(rocksdb::WriteOptions(), *selected, key_slice);
-  ASSERT_TRUE(status.ok());
-  for (rocksdb::ColumnFamilyHandle *handle : handles) {
-    ASSERT_TRUE(raw->DestroyColumnFamilyHandle(handle).ok());
-  }
-  delete raw;
 }
 
 void
 overwrite_default_metadata(const std::filesystem::path &path,
                            std::string_view key, std::string_view value)
 {
-  overwrite_column_family(path, rocksdb::kDefaultColumnFamilyName, key, value);
+  overwrite_column_family(path, kDefaultColumnFamily, key, value);
 }
 
 class StrictIndexerTest : public ::testing::Test {
@@ -1376,7 +1352,7 @@ TEST_F(StrictIndexerTest, HistoryPagesFailClosedOnStoredRecordCorruption)
       const auto count = x23::serialize(uint32_t{kMaxEventsPerTransaction + 1});
       std::ranges::copy(count, encoded_log.begin() + count_offset);
       TxEventLog decoded;
-      EXPECT_THROW(x23::deserialize(&decoded, encoded_log), x23::XdrBadInput);
+      EXPECT_FALSE(x23::try_deserialize(&decoded, encoded_log));
     }
     stored.append(reinterpret_cast<const char *>(encoded_body.data()),
                   encoded_body.size());
@@ -1807,7 +1783,7 @@ TEST_F(StrictIndexerTest, OldStrictIndexRemainsAvailableWhileSourceCanReplay)
   db_.reset();
   // Model a pre-feature strict database: its existing progress cannot prove
   // that block-query metadata and refs have ever been populated.
-  overwrite_column_family(path_, rocksdb::kDefaultColumnFamilyName,
+  overwrite_column_family(path_, kDefaultColumnFamily,
                           IndexerKeyFormat::kBlockQueryFormatKey, std::nullopt);
   auto old = IndexDB::open(path_);
   ASSERT_TRUE(old);
@@ -1869,7 +1845,7 @@ TEST_F(StrictIndexerTest, MissingBlockReferencesCannotLookLikeAnEmptyBlock)
             IndexerBlockApplyOutcome::IndexerBlockApplied);
   db_.reset();
   overwrite_column_family(
-      path_, rocksdb::kDefaultColumnFamilyName,
+      path_, kDefaultColumnFamily,
       IndexerKeyFormat::make_block_ref_key(1, sha256(body.signed_tx.tx)),
       std::nullopt);
   auto reopened = IndexDB::open(path_);
@@ -1917,12 +1893,10 @@ TEST_F(StrictIndexerTest, ReopenUsesTheMemtableOptionsOfANewDatabase)
   ASSERT_TRUE(reopened.has_value());
 
   // RocksDB records the options of the latest open in an OPTIONS file.
-  rocksdb::ConfigOptions config;
-  rocksdb::DBOptions db_options;
-  std::vector<rocksdb::ColumnFamilyDescriptor> column_families;
-  ASSERT_TRUE(rocksdb::LoadLatestOptions(config, path_.string(), &db_options,
-                                         &column_families)
-                  .ok());
+  std::vector<RocksDb::ColumnFamily> column_families;
+  ASSERT_TRUE(
+      RocksDbTestSupport::load_latest_options(path_.string(), &column_families)
+          .ok());
   ASSERT_EQ(column_families.size(), 3U);
   for (const auto &family : column_families) {
     SCOPED_TRACE(family.name);

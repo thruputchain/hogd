@@ -25,8 +25,7 @@ public:
 
   x23::MaybeAsync<RPCError>
   eventexecutor_emit_event(BlockID block_id, TransactionID tx_id,
-                           const TxEventLog &event_log,
-                           const ProposedTransaction &proposed_tx,
+                           const EncodedTxEvent &event,
                            const OutboundMessageBatch &outbound);
 
   RPCError eventexecutor_report_tx_failure(TransactionHash tx_hash,

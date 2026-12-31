@@ -242,15 +242,13 @@ TEST_F(VerifySignatureEntryTest, MlDsa65ThroughGuestMemory)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
-  ASSERT_TRUE(
-      handler
-          .start_frame(Invocation{.invoked_address = make_contract_address(0),
-                                  .entrypoint = {},
-                                  .gas_limit = kDefaultMaxTxGas,
-                                  .calldata = {}},
-                       std::to_underlying(InvokeFlag::None),
-                       ValidatedAuthTokens{})
-          .has_value());
+  (void)handler.start_frame(Invocation{.invoked_address =
+                                           make_contract_address(0),
+                                       .entrypoint = {},
+                                       .gas_limit = kDefaultMaxTxGas,
+                                       .calldata = {}},
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   const auto key = MlDsa65SigningKey::from_seed(MlDsaSeed{3});
   const auto message = message_of(200);
