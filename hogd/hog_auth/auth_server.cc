@@ -8,7 +8,6 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -236,33 +235,30 @@ AuthServer::subscribe_to_auth_data_changes(AuthCard card)
 {
   BlockHeight current_height =
       co_await dbauth_client_.subscribe_to_auth_data_changes(card);
-  if (current_height != -1) {
-    auto snapshots = snapshots_.take();
-    bool initialized = current_height_futex_.rmw([&](auto &value) {
-      if (value == kUninitializedHeight) {
-        value = current_height;
-        return true;
-      }
-      return false;
-    });
-    if (initialized)
-      snapshots->advance(current_height);
-    snapshots.reset();
-    if (initialized) {
-      info("initializing auth server to height {}", current_height);
-      current_height_futex_.broadcast(&default_threadpool());
-      co_await Health::instance().set_current_block_height(current_height);
-    }
-    else {
-      info("auth server already initialized to height {} by concurrent "
-           "update, intro height was {}",
-           current_height_futex_.load(), current_height);
-    }
-  }
-  else {
+  if (current_height == -1) {
     info("not initializing auth server height");
+    co_return;
   }
-  co_return;
+
+  auto snapshots = snapshots_.take();
+  const bool initialized = current_height_futex_.rmw([&](auto &value) {
+    if (value != kUninitializedHeight)
+      return false;
+    value = current_height;
+    return true;
+  });
+  if (initialized)
+    snapshots->advance(current_height);
+  snapshots.reset();
+  if (!initialized) {
+    info("auth server already initialized to height {} by concurrent "
+         "update, intro height was {}",
+         current_height_futex_.load(), current_height);
+    co_return;
+  }
+  info("initializing auth server to height {}", current_height);
+  current_height_futex_.broadcast(&default_threadpool());
+  co_await Health::instance().set_current_block_height(current_height);
 }
 
 x23::Async<IntroAuthResult>
@@ -534,6 +530,8 @@ AuthServer::SnapshotWait::expire(std::weak_ptr<SnapshotWait> waiter,
                                  std::chrono::milliseconds timeout)
 {
   static x23::CoroSleep timers(default_threadpool());
+  // The compiler calls the awaiter's static await_ready through its instance.
+  // NOLINTNEXTLINE(readability-static-accessed-through-instance)
   co_await timers.sleep(timeout);
   if (auto pending = waiter.lock())
     pending->wake();
@@ -643,9 +641,10 @@ AuthServer::wait_for_snapshot(BlockHeight tip_height, BlockID tip,
   for (;;) {
     auto snapshots = snapshots_.take();
     const auto current = current_height_futex_.load();
-    if (current < kInitializing && current > tip_height)
+    if (current < kInitializing && current > tip_height) {
       co_return std::unexpected(
           AuthError(AuthErrorCode::kAuthStaleBlockHeight));
+    }
 
     SnapshotPath path;
     BlockID id = parent;
@@ -672,6 +671,8 @@ AuthServer::wait_for_snapshot(BlockHeight tip_height, BlockID tip,
       waiter = std::make_shared<SnapshotWait>();
       SnapshotWait::expire(waiter, snapshot_wait_timeout_);
     }
+    // Register under the cache lock. The generation also catches a timeout
+    // or delivery between releasing the lock and suspending.
     const auto generation = waiter->generation.load();
     if (Clock::now() >= deadline)
       co_return unavailable;
@@ -714,9 +715,10 @@ AuthServer::verify_snapshot_transactions(BlockHeight tip_height, BlockID tip,
   }
   // A commit or discard can race verification outside the cache lock.
   auto snapshots = snapshots_.take();
-  if (current_height_futex_.load() != tip_height)
+  if (current_height_futex_.load() != tip_height) {
     co_return AuthErrorCodeBatch(txs.size(),
                                  AuthErrorCode::kAuthStaleBlockHeight);
+  }
   if (snapshots->discarded.contains(parent))
     co_return AuthErrorCodeBatch(txs.size(), AuthErrorCode::kAuthInternal);
   co_return results;
