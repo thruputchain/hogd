@@ -306,7 +306,8 @@ BlockTX::read_balance_base(const Address &addr)
 
 HogDbStatus<void>
 // NOLINTNEXTLINE(bugprone-exception-escape)
-BlockTX::commit(WorkerPool &pool) noexcept
+BlockTX::commit(WorkerPool &pool,
+                const std::function<void()> &publish_tip) noexcept
 {
   if (is_poisoned()) {
     return HogDbError(HogDbCode::kInternal);
@@ -396,6 +397,7 @@ BlockTX::commit(WorkerPool &pool) noexcept
 
   contract_refcounts_.clear(pool);
 
+  publish_tip();
   background_commit_worker_.submit_job(block_height_, std::move(key_changes),
                                        std::move(balance_deltas));
   return {};

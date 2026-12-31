@@ -5,8 +5,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
-#include <mutex>
-#include <optional>
 #include <span>
 #include <utility>
 
@@ -19,6 +17,7 @@
 #include "storage_item.hh"
 
 #include "hogd/base/compiler.h"
+#include "hogd/base/coropoll.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/rpc_message_size.h"
@@ -32,6 +31,7 @@
 
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
+#include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/container/merkle/hex_array.h"
 #include "hogd/crypto/crypto.h"
@@ -46,6 +46,8 @@
 #include "hogd/metrics/health.h"
 #include "x23/async.h"
 #include "x23/cleanup.h"
+#include "x23/corosync.h"
+#include "x23/threadpool.h"
 #include "x23/vec.h"
 
 namespace hogd {
@@ -97,19 +99,18 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
   return ret;
 }
 
-DbSchedResult
-HogDbSchedRpc::dbsched_write_native_token_ages(const NativeTokenAgeBatch &ages)
+x23::Async<DbSchedResult>
+HogDbSchedRpc::dbsched_write_native_token_ages(NativeTokenAgeBatch ages)
 {
-  // A ramdb write pass: must not overlap commit_block()'s sync (#3397).
-  std::scoped_lock write_pass(ctx_.ramdb_write_pass_lock());
-
+  x23::CoroGuard write_pass;
+  co_await write_pass(ctx_.ramdb_write_pass_lock());
   HogDbDAO &db = ctx_.get_db();
   for (const NativeTokenAge &age : ages) {
     if (!db.write_address_average_native_token_age(age)) {
-      return DbSchedResult::DbSchedResultError;
+      co_return DbSchedResult::DbSchedResultError;
     }
   }
-  return DbSchedResult::DbSchedResultOK;
+  co_return DbSchedResult::DbSchedResultOK;
 }
 
 DbAddressAuthDataBatchResult
@@ -154,13 +155,6 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
                             PerThreadARC<BlockTX> *btx,
                             const StorageLongHash &db_hash)
 {
-  // This whole function is one ramdb write pass ending in sync(): the
-  // changeset apply, the dbtip update, and the commit/snapshot. Holding
-  // the pass lock throughout keeps other write passes (the native-token-age
-  // batch) from overlapping the sync (#3397). No co_await may run inside this
-  // scope: commit_block must stay synchronous.
-  std::scoped_lock write_pass(ctx_.ramdb_write_pass_lock());
-
   // Install/clear inside the write pass: other write passes read invariants_.
   if constexpr (is_debug_build()) {
     ctx_.get_db().enable_debug_invariants(ctx_.get_cost_model(),
@@ -201,19 +195,19 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
     // CommitPublicationGuard invalidates sibling blocks), any apply, invariant,
     // tip-update, or sync failure leaves live memory diverged from durable disk
     // state. Fail-stop so readers cannot observe non-durable state.
-    HogDbStatus<void> ret = btx->get().commit();
+    // Subscribers can start work at this height while RAMDB is syncing.
+    auto publish_tip = [&] {
+      if (!ctx_.get_db().check_invariants()) {
+        panic("invariants check failed after applying block {}", id);
+      }
+      if (auto ret = ctx_.update_dbtip(id, std::move(value), db_hash); !ret) {
+        panic("failed to update DbTip after applying block {}: {}", id,
+              ret.error());
+      }
+    };
+    auto ret = btx->get().commit(WorkerPool::get_default_pool(), publish_tip);
     if (!ret) {
       panic("failed to apply block {} to RAMDB: {}", id, ret.error());
-    }
-
-    if (!ctx_.get_db().check_invariants()) {
-      panic("invariants check failed after applying block {}", id);
-    }
-
-    ret = ctx_.update_dbtip(id, std::move(value), db_hash);
-    if (!ret) {
-      panic("failed to update DbTip after applying block {}: {}", id,
-            ret.error());
     }
   }
 
@@ -272,31 +266,41 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
     block_id_state_manager_.log_block_commit(id);
   }
 
-  auto *btx = ctx_.get_block_tx(id, false);
-  if (btx == nullptr) [[unlikely]]
-    co_return DbBlockResult(DbSchedResult::DbSchedResultError);
-
-  std::optional<StorageLongHash> db_hash = ctx_.take_db_hash(id);
-  if (!db_hash.has_value()) {
-    error("dbsched_commit_snapshot called before close for block {}", id);
+  // Keep the entire synchronous write pass off the RPC pool. Even a single
+  // worker must be free to open the successor snapshot during disk sync.
+  auto *pool = x23::ThreadPool::get_thread_pool();
+  if (pool == nullptr) {
+    pool = &default_threadpool();
+  }
+  x23::CoroGuard write_pass;
+  co_await write_pass(ctx_.ramdb_write_pass_lock());
+  const bool committed = co_await pool->async([&] {
+    auto *btx = ctx_.get_block_tx(id, false);
+    if (btx == nullptr) [[unlikely]] {
+      return false;
+    }
+    auto db_hash = ctx_.take_db_hash(id);
+    if (!db_hash) {
+      error("dbsched_commit_snapshot called before close for block {}", id);
+      return false;
+    }
+    return commit_block(id, std::move(value), btx, *db_hash).has_value();
+  });
+  if (!committed) {
     co_return DbBlockResult(DbSchedResult::DbSchedResultError);
   }
 
-  HogDbStatus<void> ret = commit_block(id, value, btx, *db_hash);
-  if (!ret)
-    co_return DbBlockResult(DbSchedResult::DbSchedResultError);
-
+  // Capture this commit's reply before the next writer can advance the tip.
+  const DbTip tip = ctx_.get_tip();
+  write_pass.reset();
   co_await Health::instance().set_current_block_height(
-      ctx_.get_tip().value.proposal_header.block_height);
+      tip.value.proposal_header.block_height);
 
   DbBlockResult result(DbSchedResult::DbSchedResultOK);
-  DbTip tip = ctx_.get_tip();
   result.block().storage_hash = tip.value.proposal_header.storage_hash;
   result.block().storage_long_hash = tip.storage_long_hash;
-  result.block().config_hash_preimage =
-      make_config_hash_preimage(ctx_.get_cost_model(),
-                                ctx_.get_tip().network_config,
-                                ctx_.get_tip().default_wallet);
+  result.block().config_hash_preimage = make_config_hash_preimage(
+      ctx_.get_cost_model(), tip.network_config, tip.default_wallet);
   co_return result;
 }
 
@@ -357,6 +361,8 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
 {
   constexpr BlockID kGenesisBlockID = 0;
   constexpr BlockHeight kGenesisBlockHeight = 0;
+  x23::CoroGuard write_pass;
+  co_await write_pass(ctx_.ramdb_write_pass_lock());
   if (ctx_.get_tip().value.proposal_header.block_height != -1) {
     error("Genesis block can only be loaded if the database has no blocks");
     co_return DbSchedResult::DbSchedResultError;
@@ -569,6 +575,7 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
       sha256(std::as_bytes(std::span(db_hash)));
   const DbSchedResult result = to_db_result(
       commit_block(kGenesisBlockID, std::move(value), block.value(), db_hash));
+  write_pass.reset();
   if (result == DbSchedResult::DbSchedResultOK) {
     co_await Health::instance().set_current_block_height(kGenesisBlockHeight);
   }

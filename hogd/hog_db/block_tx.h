@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -69,10 +70,11 @@ public:
   void poison() { poisoned_.store(true, std::memory_order_release); }
   bool is_poisoned() const { return poisoned_.load(std::memory_order_acquire); }
 
-  // commit applies the staged ChangeSet to the database.
-  // Requires close() to have been called first.
-  HogDbStatus<void>
-  commit(WorkerPool &pool = WorkerPool::get_default_pool()) noexcept;
+  // Apply the closed ChangeSet and publish the tip before notifying
+  // subscribers.
+  HogDbStatus<void> commit(
+      WorkerPool &pool = WorkerPool::get_default_pool(),
+      const std::function<void()> &publish_tip = [] {}) noexcept;
 
   // lock reserves the right to apply change to an item.
   // Lock returns the amount of storage tokens at least as large as what will
