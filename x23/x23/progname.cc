@@ -9,7 +9,6 @@
 
 #include <unistd.h>
 
-#include "x23/mvar.h"
 #include "x23/progname.h"
 
 #ifdef __APPLE__
@@ -20,14 +19,8 @@
 
 namespace x23 {
 
-struct ProgNames {
-  std::string path;
-  std::string name;
-};
-
-// Locked because test_ffi entry points can reach getprogname() (via
-// DebugFd) on several threads at once, and both names are computed lazily.
-static MVar<ProgNames> prognames;
+static std::string progpath;
+static std::string progname;
 
 std::filesystem::path
 find_exe(std::filesystem::path prog)
@@ -88,21 +81,19 @@ get_executable_path()
 void
 setprogpath(std::string_view argv0)
 {
-  auto names = prognames.take();
   if (auto p = argv0.find_last_of('/'); p != argv0.npos) {
-    names->path = argv0;
-    names->name = std::string(argv0.begin() + p + 1, argv0.end());
+    progpath = argv0;
+    progname = std::string(argv0.begin() + p + 1, argv0.end());
   }
   else {
-    names->name = argv0;
-    names->path = find_exe(names->name);
+    progname = argv0;
+    progpath = find_exe(progname);
   }
 }
 
-static const std::string &
-getprogpath(ProgNames &names)
+const std::string &
+getprogpath()
 {
-  std::string &progpath = names.path;
   if (progpath.empty()) {
 #ifdef __APPLE__
     progpath = get_executable_path();
@@ -126,22 +117,11 @@ getprogpath(ProgNames &names)
 }
 
 const std::string &
-getprogpath()
-{
-  return prognames.with([](ProgNames &names) -> const std::string & {
-    return getprogpath(names);
-  });
-}
-
-const std::string &
 getprogname()
 {
-  return prognames.with([](ProgNames &names) -> const std::string & {
-    if (names.name.empty())
-      names.name =
-          std::filesystem::path(getprogpath(names)).filename().string();
-    return names.name;
-  });
+  if (progname.empty())
+    progname = std::filesystem::path(getprogpath()).filename().string();
+  return progname;
 }
 
 } // namespace x23

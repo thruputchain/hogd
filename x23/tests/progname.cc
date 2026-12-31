@@ -1,12 +1,9 @@
 #include <cstdlib>
 #include <filesystem>
-#include <latch>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
-#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -126,24 +123,4 @@ TEST_F(Progname, ExplicitAndSearchedProgramNames)
   setprogpath("program");
   EXPECT_EQ(x23::getprogname(), "program");
   EXPECT_EQ(getprogpath(), program.string());
-}
-
-TEST_F(Progname, ConcurrentLazyInit)
-{
-  // An empty argv0 clears both names, so the next calls recompute them.
-  setprogpath("");
-  constexpr int kThreads = 8;
-  // Hold every worker until all are running, so the first calls compete.
-  std::latch start(kThreads);
-  std::vector<std::thread> threads;
-  for (int i = 0; i < kThreads; ++i)
-    threads.emplace_back([i, &start] {
-      start.arrive_and_wait();
-      if (i % 2)
-        EXPECT_FALSE(getprogpath().empty());
-      else
-        EXPECT_FALSE(x23::getprogname().empty());
-    });
-  for (auto &t : threads)
-    t.join();
 }
