@@ -89,9 +89,10 @@ TEST_F(AuthChangeSubscriptionManagerTest, StagesOrderedChunksAndDiscardsOnBoth)
   }
 
   manager.detached_publish_snapshot(12, 11, 7, changes);
-  for (auto *server : {&first, &second})
+  for (auto *server : {&first, &second}) {
     ASSERT_TRUE(
         server->impl()->delivered.try_acquire_for(std::chrono::seconds(5)));
+  }
   manager.discard_snapshot(12, 7)();
   for (auto *server : {&first, &second}) {
     auto *recorder = server->impl();

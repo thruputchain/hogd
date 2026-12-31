@@ -15,6 +15,7 @@
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
+#include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
@@ -64,7 +65,7 @@ private:
   x23::Async<std::vector<client_ref_t>> snapshot_subscribers();
   x23::Async<void> send_snapshot(client_ref_t client, BlockID id,
                                  BlockID parent, BlockHeight height,
-                                 const KeyChangeBatch &changes);
+                                 const KeyChangeBatch &changes) const;
 
   // Issues one chunk of [height]'s run to one subscriber. It holds its own
   // copy of the client, so a run outlives the map entry it was started from.

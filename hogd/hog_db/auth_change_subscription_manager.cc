@@ -21,6 +21,8 @@
 #include "hogd/base/perthread.h"
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/rpc_message_size.h"
+#include "hogd/base/types.h"
+#include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
@@ -37,6 +39,7 @@ AuthChangeSubscriptionManager::snapshot_subscribers()
   std::vector<client_ref_t> clients;
   x23::CoroGuard guard;
   co_await guard(lock_);
+  clients.reserve(auth_db_clients_.size());
   for (const auto &[_, client] : auth_db_clients_)
     clients.push_back(client.__send_call);
   co_return clients;
@@ -53,24 +56,26 @@ AuthChangeSubscriptionManager::detached_publish_snapshot(BlockID id,
   auto clients = co_await snapshot_subscribers();
   std::vector<x23::Async<void>> sends;
   sends.reserve(clients.size());
-  for (auto &client : clients)
+  for (auto &client : clients) {
     sends.push_back(
         send_snapshot(std::move(client), id, parent, height, changes));
+  }
   co_await AsyncJoin::all(sends);
 }
 
 x23::Async<void>
-AuthChangeSubscriptionManager::send_snapshot(client_ref_t client, BlockID id,
-                                             BlockID parent, BlockHeight height,
-                                             const KeyChangeBatch &changes)
+AuthChangeSubscriptionManager::send_snapshot(
+    client_ref_t client, BlockID id, BlockID parent, BlockHeight height,
+    const KeyChangeBatch &changes) const
 {
   const auto limit = max_key_changes_per_chunk_;
   const auto count = std::max<size_t>(1, (changes.size() + limit - 1) / limit);
   const std::span<const KeyChange> all(changes.data(), changes.size());
   AuthDB1::try_client auth{std::move(client)};
   for (size_t i = 0; i < count; ++i) {
+    const auto offset = i * limit;
     const auto piece =
-        all.subspan(i * limit, std::min(limit, all.size() - i * limit));
+        all.subspan(offset, std::min(limit, all.size() - offset));
     const KeyChangeChunkView chunk{.height = height,
                                    .chunk_index = static_cast<uint32_t>(i),
                                    .chunk_count = static_cast<uint32_t>(count),

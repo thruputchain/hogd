@@ -310,9 +310,10 @@ HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
     ctx_.remove_shutdown_block_tx(id);
   }
 
-  if (staged_auth)
+  if (staged_auth) {
     co_await ctx_.get_auth_change_subscription_manager().discard_snapshot(
         id, height);
+  }
   co_return DbSchedResult::DbSchedResultOK;
 }
 
