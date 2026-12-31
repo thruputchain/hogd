@@ -292,7 +292,7 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
   co_return result;
 }
 
-DbSchedResult
+x23::Async<DbSchedResult>
 HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
 {
   if constexpr (is_debug_build()) {
@@ -300,20 +300,56 @@ HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
   }
   auto *ret = ctx_.get_block_tx(id, false);
   if (!ret) {
-    return DbSchedResult::DbSchedResultError;
+    co_return DbSchedResult::DbSchedResultError;
   }
 
-  ctx_.invalidate_subtree(id);
+  const bool staged_auth = ctx_.invalidate_subtree(id);
   if (ret->initiate_shutdown()) {
     // remove_shutdown_block_tx() also drops any cached db hash for this block.
     ctx_.remove_shutdown_block_tx(id);
   }
 
-  return DbSchedResult::DbSchedResultOK;
+  if (staged_auth)
+    co_await ctx_.get_auth_change_subscription_manager().discard_snapshot(id);
+  co_return DbSchedResult::DbSchedResultOK;
+}
+
+x23::Async<SnapshotCloseResult>
+HogDbSchedRpc::dbsched_close_snapshot_with_auth(BlockID id)
+{
+  SnapshotUpdate update{};
+  SnapshotCloseResult result;
+  result.closed = close_snapshot(id, &update);
+  if (result.closed.result() != DbSchedResult::DbSchedResultOK)
+    co_return result;
+
+  result.accounts.reserve(update.changes.size());
+  for (const auto &change : update.changes)
+    result.accounts.push_back(change.address);
+  if (x23::xdr_size(result) + 1024 > x23::default_max_message_size)
+    co_return SnapshotCloseResult{
+        .closed = DbBlockResult(DbSchedResult::DbSchedResultError)};
+
+  auto &subscribers = ctx_.get_auth_change_subscription_manager();
+  if (!(co_await subscribers.publish_snapshot(id, update.parent, update.height,
+                                              update.changes)) ||
+      !ctx_.finish_close(id, result.closed.block().storage_long_hash,
+                         /*staged_auth=*/true)) {
+    co_await subscribers.discard_snapshot(id);
+    co_return SnapshotCloseResult{
+        .closed = DbBlockResult(DbSchedResult::DbSchedResultError)};
+  }
+  co_return result;
 }
 
 DbBlockResult
-HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
+HogDbSchedRpc::dbsched_close_snapshot(BlockID id)
+{
+  return close_snapshot(id, nullptr);
+}
+
+DbBlockResult
+HogDbSchedRpc::close_snapshot(BlockID id, SnapshotUpdate *update)
 {
   if constexpr (is_debug_build()) {
     block_id_state_manager_.log_block_close(id);
@@ -336,7 +372,14 @@ HogDbSchedRpc::dbsched_close_snapshot(BlockID id) // NOLINT
     return DbBlockResult(DbSchedResult::DbSchedResultError);
   }
   DbBlockResult ret(DbSchedResult::DbSchedResultOK);
-  ctx_.cache_db_hash(id, *db_hash_result);
+  if (update) {
+    update->parent = btx->get().parent();
+    update->height = btx->get().get_height();
+    update->changes = btx->get().snapshot_key_changes();
+  }
+  else if (!ctx_.finish_close(id, *db_hash_result, /*staged_auth=*/false)) {
+    return DbBlockResult(DbSchedResult::DbSchedResultError);
+  }
   ret.block().storage_hash = sha256(std::as_bytes(std::span(*db_hash_result)));
   ret.block().storage_long_hash = *db_hash_result;
   ret.block().config_hash_preimage =

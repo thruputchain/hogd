@@ -210,12 +210,19 @@ public:
   };
   std::optional<ClosedView> closed_view(BlockTXID bid);
   std::optional<DbTip> execution_parent(BlockTXID bid);
-  void invalidate_subtree(BlockTXID bid);
+  // Returns whether there is staged auth state to discard.
+  bool invalidate_subtree(BlockTXID bid);
 
-  void cache_db_hash(BlockTXID bid, const StorageLongHash &db_hash)
+  // The presence of the hash makes a block eligible for children and commit.
+  // For an auth-aware close, publish it only after all acknowledgements.
+  bool finish_close(BlockTXID bid, const StorageLongHash &hash,
+                    bool staged_auth)
   {
     std::scoped_lock g(lock_);
-    db_hashes_[bid] = db_hash;
+    auto it = block_txes_.find(bid);
+    if (it == block_txes_.end() || it->second.get().is_invalidated())
+      return false;
+    return closed_blocks_.emplace(bid, ClosedBlock{hash, staged_auth}).second;
   }
 
   // Children can still close against this hash while apply is in progress.
@@ -223,11 +230,11 @@ public:
   std::optional<StorageLongHash> closed_db_hash(BlockTXID bid)
   {
     std::scoped_lock g(lock_);
-    auto it = db_hashes_.find(bid);
-    if (it == db_hashes_.end()) {
+    auto it = closed_blocks_.find(bid);
+    if (it == closed_blocks_.end()) {
       return std::nullopt;
     }
-    return it->second;
+    return it->second.hash;
   }
 
   const auto &get_sched_db_client() { return sched_db_client_; }
@@ -339,12 +346,16 @@ private:
   std::unordered_map<BlockTXID, PerThreadARC<BlockTX>> block_txes_;
   // used to reduce contention in get_block_tx(), which is called often.
   PerThreadARCCache<BlockTXID, BlockTX> block_tx_cache_;
-  // closed snapshot hashes waiting for commit.
+  struct ClosedBlock {
+    StorageLongHash hash;
+    bool staged_auth;
+  };
+  // Closed snapshots waiting for commit.
   // Declared (with lock_, block_txes_, and block_tx_cache_) before
   // invoke_txes_: destroying an InvokeTX can garbage collect an abandoned
   // block through remove_shutdown_block_tx(), which touches all of them, so
   // they must outlive invoke_txes_ during ~RPCContext().
-  std::map<BlockTXID, StorageLongHash> db_hashes_;
+  std::map<BlockTXID, ClosedBlock> closed_blocks_;
   // pending invocation transactions.
   SynchronizedMap<InvokeTxKey, InvokeTX, InvokeTxKey::Hash> invoke_txes_;
 

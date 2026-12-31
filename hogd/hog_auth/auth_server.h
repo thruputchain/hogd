@@ -195,6 +195,20 @@ class AuthDBRpc {
 public:
   using rpc_service = AuthDB1;
 
+  x23::Async<bool> authdb_stage_snapshot_auth(BlockID id, BlockID parent,
+                                              KeyChangeChunk chunk)
+  {
+    CHECK_PTR(auth_server_);
+    co_return auth_server_->stage_snapshot_auth(id, parent, std::move(chunk));
+  }
+
+  x23::Async<void> authdb_discard_snapshot_auth(BlockID id)
+  {
+    CHECK_PTR(auth_server_);
+    auth_server_->discard_snapshot_auth(id);
+    co_return;
+  }
+
   AuthDBRpc() = default;
 
   void set_auth_server(AuthServer &auth_server)
@@ -241,6 +255,16 @@ static_assert(is_AuthDB1<AuthDBRpc *, x23::Async>);
 class AuthMempoolRpc {
 public:
   using rpc_service = AuthMempool1;
+
+  x23::Async<AuthErrorCodeBatch>
+  authmempool_verify_snapshot_transactions(SnapshotAuthParent parent,
+                                           SignedTransactionBatch txs)
+  {
+    CHECK_PTR(auth_server_);
+    co_return co_await auth_server_->verify_snapshot_transactions(
+        parent.tip, parent.parent,
+        std::span<const SignedTransaction>(txs.data(), txs.size()));
+  }
 
   AuthMempoolRpc() = default;
 

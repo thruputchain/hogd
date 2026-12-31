@@ -5,6 +5,7 @@
 #include <type_traits>
 
 // generated x23 headers
+#include "auth_rpc.hh"
 #include "db_sched.hh"
 #include "genesis.hh"
 #include "hogd/base/compiler.h"
@@ -57,8 +58,9 @@ public:
 
   x23::Async<DbBlockResult> dbsched_commit_snapshot(BlockID id,
                                                     ConsensusValue value);
-  DbSchedResult dbsched_abandon_snapshot(BlockID id);
+  x23::Async<DbSchedResult> dbsched_abandon_snapshot(BlockID id);
   DbBlockResult dbsched_close_snapshot(BlockID id);
+  x23::Async<SnapshotCloseResult> dbsched_close_snapshot_with_auth(BlockID id);
 
   x23::Async<DbSchedResult>
   dbsched_load_genesis_configuration(GenesisConfiguration genesis_configuration,
@@ -78,6 +80,12 @@ public:
   }
 
 private:
+  struct SnapshotUpdate {
+    BlockID parent;
+    BlockHeight height;
+    KeyChangeBatch changes;
+  };
+  DbBlockResult close_snapshot(BlockID id, SnapshotUpdate *update);
   RPCContext &ctx_;
 
   std::conditional_t<is_debug_build(), BlockIDStateManager,

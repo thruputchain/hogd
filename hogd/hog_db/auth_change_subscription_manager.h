@@ -33,6 +33,11 @@ public:
     : max_key_changes_per_chunk_(max_key_changes_per_chunk)
   {}
 
+  x23::Async<bool> publish_snapshot(BlockID id, BlockID parent,
+                                    BlockHeight height,
+                                    const KeyChangeBatch &changes);
+  x23::Async<void> discard_snapshot(BlockID id);
+
   // Sends a committed block's auth-data changes to every subscriber as a run
   // of KeyChangeChunk records, each thread's batch a part of the run, and
   // returns once every subscriber has acknowledged every chunk.
@@ -55,6 +60,8 @@ private:
   using auth_db_client_t = rpc_client_t<AuthDB1>;
   using rpc_stream_t = x23::RpcStream<x23::RpcLogger>;
   using client_ref_t = rpc_stream_t::ClientRef;
+
+  x23::Async<std::vector<client_ref_t>> snapshot_subscribers();
 
   // Issues one chunk of [height]'s run to one subscriber. It holds its own
   // copy of the client, so a run outlives the map entry it was started from.

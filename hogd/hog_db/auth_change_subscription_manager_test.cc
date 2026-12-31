@@ -3,6 +3,9 @@
 #include <atomic>
 #include <format>
 #include <memory>
+#include <mutex>
+#include <utility>
+#include <vector>
 
 #include "auth_card.hh"
 #include "auth_rpc.hh"
@@ -10,6 +13,7 @@
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
+#include "rpc_types.hh"
 #include "x23/serialize.h" // NOLINT(misc-include-cleaner)
 
 namespace hogd {
@@ -18,6 +22,26 @@ namespace {
 struct AuthChangeRecorder {
   using rpc_service = AuthDB1;
   std::atomic<unsigned> calls{0};
+  std::mutex mutex;
+  std::vector<KeyChangeChunk> staged;
+  std::vector<BlockID> discarded;
+
+  bool authdb_stage_snapshot_auth(BlockID id, BlockID parent,
+                                  KeyChangeChunk chunk)
+  {
+    std::scoped_lock guard(mutex);
+    EXPECT_EQ(id, 12U);
+    EXPECT_EQ(parent, 11U);
+    staged.push_back(std::move(chunk));
+    return true;
+  }
+
+  void authdb_discard_snapshot_auth(BlockID id)
+  {
+    std::scoped_lock guard(mutex);
+    discarded.push_back(id);
+  }
+
 #ifdef __cpp_exceptions
   std::atomic<bool> reject{false};
 #endif
@@ -45,6 +69,35 @@ protected:
     };
   }
 };
+
+TEST_F(AuthChangeSubscriptionManagerTest, StagesOrderedChunksAndDiscardsOnBoth)
+{
+  RpcServer<AuthChangeRecorder> first, second;
+  AuthChangeSubscriptionManager manager(1);
+  KeyChangeBatch changes{{ContractAddress{1}, nullptr},
+                         {ContractAddress{2}, nullptr}};
+  for (auto *server : {&first, &second}) {
+    const auto port = server->start_server(x23::HostPort{"127.0.0.1", 0});
+    ASSERT_TRUE(manager.add_full_auth_change_subscriber(card(port))());
+  }
+
+  ASSERT_TRUE(manager.publish_snapshot(12, 11, 7, changes)());
+  manager.discard_snapshot(12)();
+  for (auto *server : {&first, &second}) {
+    auto *recorder = server->impl();
+    std::scoped_lock guard(recorder->mutex);
+    EXPECT_EQ(recorder->calls.load(), 0U);
+    ASSERT_EQ(recorder->staged.size(), changes.size());
+    for (size_t i = 0; i < changes.size(); ++i) {
+      const auto &chunk = recorder->staged[i];
+      EXPECT_EQ(chunk.height, 7);
+      EXPECT_EQ(chunk.chunk_index, i);
+      EXPECT_EQ(chunk.chunk_count, changes.size());
+      EXPECT_EQ(chunk.changes, KeyChangeBatch{changes[i]});
+    }
+    EXPECT_EQ(recorder->discarded, std::vector<BlockID>{12});
+  }
+}
 
 TEST_F(AuthChangeSubscriptionManagerTest, PublishesToEverySubscriber)
 {

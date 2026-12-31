@@ -49,6 +49,34 @@ private:
 };
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
 
+TEST_F(AuthServerTest, SnapshotRpcChecksTheSelectedPathAndHonorsDiscard)
+{
+  auto &auth = auth_server();
+  auth.register_auth_data_updates(0, KeyChangeBatch{})();
+  AuthDBRpc db;
+  db.set_auth_server(auth);
+  AuthMempoolRpc mempool;
+  mempool.set_auth_server(auth);
+  const auto address = make_test_address(4);
+  SignedTransaction tx{};
+  tx.tx.invocation.invoked_address = address;
+  tx.tx.auth_claim = AuthClaim(AuthClaimType::kSourceAddressAuthData);
+  tx.tx.auth_claim.source_address_claim().allowed_keys = 1;
+  tx.tx.auth_claim.source_address_claim().required_weight = 1;
+  auto verify = [&](BlockID tip) {
+    return mempool.authmempool_verify_snapshot_transactions(
+        {.tip = tip, .parent = 12}, SignedTransactionBatch{tx})();
+  };
+  ASSERT_TRUE(db.authdb_stage_snapshot_auth(
+      12, 11,
+      {.height = 1, .chunk_count = 1, .changes = {{address, nullptr}}})());
+  EXPECT_EQ(verify(10), AuthErrorCodeBatch{AuthErrorCode::kAuthInternal});
+  EXPECT_EQ(verify(11), AuthErrorCodeBatch{AuthErrorCode::kAuthFailed});
+  db.authdb_discard_snapshot_auth(12)();
+  EXPECT_EQ(verify(11), AuthErrorCodeBatch{AuthErrorCode::kAuthInternal});
+  EXPECT_EQ(mock_db().lookup_count(), 0UL);
+}
+
 // Test basic lookup of auth data that exists in the mock DB
 TEST_F(AuthServerTest, BasicLookup)
 {
