@@ -299,8 +299,9 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
   DbBlockResult result(DbSchedResult::DbSchedResultOK);
   result.block().storage_hash = tip.value.proposal_header.storage_hash;
   result.block().storage_long_hash = tip.storage_long_hash;
-  result.block().config_hash_preimage = make_config_hash_preimage(
-      ctx_.get_cost_model(), tip.network_config, tip.default_wallet);
+  result.block().config_hash_preimage =
+      make_config_hash_preimage(ctx_.get_cost_model(), tip.network_config,
+                                tip.default_wallet);
   co_return result;
 }
 
