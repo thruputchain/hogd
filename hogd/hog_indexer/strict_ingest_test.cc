@@ -1741,7 +1741,7 @@ TEST_F(StrictIndexerTest, BlockQueryCorruptionIsNotAnEmptyResult)
 
   db_.reset();
   overwrite_default_metadata(path_,
-                             IndexerKeyFormat::make_block_query_key(
+                             IndexerKeyFormat::make_height_key(
                                  IndexerKeyFormat::kBlockQueryRecordPrefix, 1),
                              "bad metadata");
   reopened = IndexDB::open(path_);
