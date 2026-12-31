@@ -60,7 +60,7 @@ public:
                                                     ConsensusValue value);
   x23::Async<DbSchedResult> dbsched_abandon_snapshot(BlockID id);
   DbBlockResult dbsched_close_snapshot(BlockID id);
-  x23::Async<SnapshotCloseResult> dbsched_close_snapshot_with_auth(BlockID id);
+  SnapshotCloseResult dbsched_close_snapshot_with_auth(BlockID id);
 
   x23::Async<DbSchedResult>
   dbsched_load_genesis_configuration(GenesisConfiguration genesis_configuration,

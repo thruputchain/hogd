@@ -65,15 +65,19 @@ TEST_F(AuthServerTest, SnapshotRpcChecksTheSelectedPathAndHonorsDiscard)
   tx.tx.auth_claim.source_address_claim().required_weight = 1;
   auto verify = [&](BlockID tip) {
     return mempool.authmempool_verify_snapshot_transactions(
-        {.tip = tip, .parent = 12}, SignedTransactionBatch{tx})();
+        {.tip = tip, .parent = 12, .tip_height = 0},
+        SignedTransactionBatch{tx});
   };
-  ASSERT_TRUE(db.authdb_stage_snapshot_auth(
+  auto waiting = verify(11);
+  EXPECT_FALSE(waiting.operator co_await().await_ready());
+  EXPECT_TRUE(db.authdb_stage_snapshot_auth(
       12, 11,
       {.height = 1, .chunk_count = 1, .changes = {{address, nullptr}}})());
-  EXPECT_EQ(verify(10), AuthErrorCodeBatch{AuthErrorCode::kAuthInternal});
-  EXPECT_EQ(verify(11), AuthErrorCodeBatch{AuthErrorCode::kAuthFailed});
-  db.authdb_discard_snapshot_auth(12)();
-  EXPECT_EQ(verify(11), AuthErrorCodeBatch{AuthErrorCode::kAuthInternal});
+  EXPECT_EQ(waiting(), AuthErrorCodeBatch{AuthErrorCode::kAuthFailed});
+  EXPECT_EQ(verify(10)(), AuthErrorCodeBatch{AuthErrorCode::kAuthInternal});
+  EXPECT_EQ(verify(11)(), AuthErrorCodeBatch{AuthErrorCode::kAuthFailed});
+  db.authdb_discard_snapshot_auth(12, 1)();
+  EXPECT_EQ(verify(11)(), AuthErrorCodeBatch{AuthErrorCode::kAuthInternal});
   EXPECT_EQ(mock_db().lookup_count(), 0UL);
 }
 

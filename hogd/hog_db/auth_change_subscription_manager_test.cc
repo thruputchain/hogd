@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <format>
 #include <memory>
 #include <mutex>
+#include <semaphore>
 #include <utility>
 #include <vector>
 
@@ -25,6 +27,8 @@ struct AuthChangeRecorder {
   std::mutex mutex;
   std::vector<KeyChangeChunk> staged;
   std::vector<BlockID> discarded;
+  std::binary_semaphore delivered{0};
+  std::atomic<bool> reject_snapshot{false};
 
   bool authdb_stage_snapshot_auth(BlockID id, BlockID parent,
                                   KeyChangeChunk chunk)
@@ -33,11 +37,14 @@ struct AuthChangeRecorder {
     EXPECT_EQ(id, 12U);
     EXPECT_EQ(parent, 11U);
     staged.push_back(std::move(chunk));
-    return true;
+    if (staged.size() == staged.back().chunk_count)
+      delivered.release();
+    return !reject_snapshot.load();
   }
 
-  void authdb_discard_snapshot_auth(BlockID id)
+  void authdb_discard_snapshot_auth(BlockID id, BlockHeight height)
   {
+    EXPECT_EQ(height, 7);
     std::scoped_lock guard(mutex);
     discarded.push_back(id);
   }
@@ -81,8 +88,11 @@ TEST_F(AuthChangeSubscriptionManagerTest, StagesOrderedChunksAndDiscardsOnBoth)
     ASSERT_TRUE(manager.add_full_auth_change_subscriber(card(port))());
   }
 
-  ASSERT_TRUE(manager.publish_snapshot(12, 11, 7, changes)());
-  manager.discard_snapshot(12)();
+  manager.detached_publish_snapshot(12, 11, 7, changes);
+  for (auto *server : {&first, &second})
+    ASSERT_TRUE(
+        server->impl()->delivered.try_acquire_for(std::chrono::seconds(5)));
+  manager.discard_snapshot(12, 7)();
   for (auto *server : {&first, &second}) {
     auto *recorder = server->impl();
     std::scoped_lock guard(recorder->mutex);
@@ -97,6 +107,33 @@ TEST_F(AuthChangeSubscriptionManagerTest, StagesOrderedChunksAndDiscardsOnBoth)
     }
     EXPECT_EQ(recorder->discarded, std::vector<BlockID>{12});
   }
+}
+
+TEST_F(AuthChangeSubscriptionManagerTest,
+       RejectionDiscardsOnlyTheFailedDelivery)
+{
+  RpcServer<AuthChangeRecorder> rejecting, healthy;
+  rejecting.impl()->reject_snapshot.store(true);
+  {
+    AuthChangeSubscriptionManager manager(1);
+    for (auto *server : {&rejecting, &healthy}) {
+      const auto port = server->start_server(x23::HostPort{"127.0.0.1", 0});
+      ASSERT_TRUE(manager.add_full_auth_change_subscriber(card(port))());
+    }
+    manager.detached_publish_snapshot(12, 11, 7,
+                                      {{ContractAddress{1}, nullptr},
+                                       {ContractAddress{2}, nullptr}});
+  }
+  {
+    auto *failed = rejecting.impl();
+    std::scoped_lock guard(failed->mutex);
+    EXPECT_EQ(failed->staged.size(), 1U);
+    EXPECT_EQ(failed->discarded, std::vector<BlockID>{12});
+  }
+  auto *accepted = healthy.impl();
+  std::scoped_lock guard(accepted->mutex);
+  EXPECT_EQ(accepted->staged.size(), 2U);
+  EXPECT_TRUE(accepted->discarded.empty());
 }
 
 TEST_F(AuthChangeSubscriptionManagerTest, PublishesToEverySubscriber)

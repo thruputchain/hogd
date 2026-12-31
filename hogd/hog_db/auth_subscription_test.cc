@@ -572,7 +572,7 @@ public:
   {
     return false;
   }
-  void authdb_discard_snapshot_auth(BlockID) {}
+  void authdb_discard_snapshot_auth(BlockID, BlockHeight) {}
 
   x23::Async<void> authdb_forward_key_changes_chunk(KeyChangeChunk chunk)
   {

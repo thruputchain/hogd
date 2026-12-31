@@ -303,6 +303,7 @@ HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
     co_return DbSchedResult::DbSchedResultError;
   }
 
+  const auto height = ret->get().get_height();
   const bool staged_auth = ctx_.invalidate_subtree(id);
   if (ret->initiate_shutdown()) {
     // remove_shutdown_block_tx() also drops any cached db hash for this block.
@@ -310,36 +311,33 @@ HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
   }
 
   if (staged_auth)
-    co_await ctx_.get_auth_change_subscription_manager().discard_snapshot(id);
+    co_await ctx_.get_auth_change_subscription_manager().discard_snapshot(
+        id, height);
   co_return DbSchedResult::DbSchedResultOK;
 }
 
-x23::Async<SnapshotCloseResult>
+SnapshotCloseResult
 HogDbSchedRpc::dbsched_close_snapshot_with_auth(BlockID id)
 {
   SnapshotUpdate update{};
   SnapshotCloseResult result;
   result.closed = close_snapshot(id, &update);
   if (result.closed.result() != DbSchedResult::DbSchedResultOK)
-    co_return result;
+    return result;
 
   result.accounts.reserve(update.changes.size());
   for (const auto &change : update.changes)
     result.accounts.push_back(change.address);
-  if (x23::xdr_size(result) + 1024 > x23::default_max_message_size)
-    co_return SnapshotCloseResult{
-        .closed = DbBlockResult(DbSchedResult::DbSchedResultError)};
-
-  auto &subscribers = ctx_.get_auth_change_subscription_manager();
-  if (!(co_await subscribers.publish_snapshot(id, update.parent, update.height,
-                                              update.changes)) ||
+  if (x23::xdr_size(result) + 1024 > x23::default_max_message_size ||
       !ctx_.finish_close(id, result.closed.block().storage_long_hash,
                          /*staged_auth=*/true)) {
-    co_await subscribers.discard_snapshot(id);
-    co_return SnapshotCloseResult{
+    return SnapshotCloseResult{
         .closed = DbBlockResult(DbSchedResult::DbSchedResultError)};
   }
-  co_return result;
+
+  ctx_.get_auth_change_subscription_manager().detached_publish_snapshot(
+      id, update.parent, update.height, std::move(update.changes));
+  return result;
 }
 
 DbBlockResult

@@ -37,8 +37,10 @@
 #include "storage_item.hh"
 #include "types.hh"
 
+#include "hogd/base/coropoll.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
+#include "hogd/base/rpc_server.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
@@ -60,7 +62,9 @@
 #include "hogd/ramdb/db.h"
 #include "hogd/rust/ramdb_ffi/bindings.h"
 #include "hogd/storage_cost/storage_cost_model.h"
+#include "x23/async.h"
 #include "x23/cleanup.h"
+#include "x23/corosync.h"
 #include "x23/serialize.h"
 #include "x23/tests/death_test.h"
 #include "x23/vec.h"
@@ -248,7 +252,7 @@ struct CommitHarness {
     CHECK(itx->commit().has_value());
     ctx->close_invoke_tx(block1_id, 1, itx);
 
-    auto close_res = sched->dbsched_close_snapshot_with_auth(block1_id)();
+    auto close_res = sched->dbsched_close_snapshot_with_auth(block1_id);
     CHECK(close_res.closed.result() == DbSchedResult::DbSchedResultOK);
     EXPECT_EQ(close_res.accounts, ContractAddressBatch{addr});
     return block1_id;
@@ -312,12 +316,28 @@ TEST_P(CommitSyncBoundaryTest, ClosedLayersShadowOlderWritesAndPinStorage)
   EXPECT_FALSE(second.read_address_auth_data(addr));
 }
 
-TEST_P(CommitSyncBoundaryTest, RejectedAuthCloseCannotBeExtendedOrCommitted)
+struct HeldSnapshotRpc : MockAuthDBRpc {
+  std::promise<void> started;
+  x23::CoroFutex<bool> released{false};
+
+  x23::Async<bool> authdb_stage_snapshot_auth(BlockID id, BlockID parent,
+                                              KeyChangeChunk chunk)
+  {
+    EXPECT_EQ(id, 101U);
+    EXPECT_EQ(parent, 100U);
+    EXPECT_TRUE(chunk.changes.empty());
+    started.set_value();
+    co_await released.wait(false);
+    co_return false;
+  }
+};
+
+TEST_P(CommitSyncBoundaryTest, CloseAndCommitDoNotWaitForSnapshotDelivery)
 {
-  MockAuthDBServer rejecting;
+  RpcServer<HeldSnapshotRpc> slow;
   CommitHarness h(GetParam());
   h.commit_genesis(make_addr(1), 1000);
-  const auto port = rejecting.start_server(0);
+  const auto port = slow.start_server(0);
   const auto endpoint = std::format("127.0.0.1:{}", port);
   AuthCard card{.address_for_db = endpoint.c_str()};
   auto &subscribers = h.ctx->get_auth_change_subscription_manager();
@@ -326,15 +346,26 @@ TEST_P(CommitSyncBoundaryTest, RejectedAuthCloseCannotBeExtendedOrCommitted)
   const auto mode = BlockExecutionMode::kBlockExecutionModeProposal;
   const auto ok = DbSchedResult::DbSchedResultOK;
   ASSERT_EQ(h.sched->dbsched_create_snapshot(100, 101, mode)(), ok);
-  auto closed = h.sched->dbsched_close_snapshot_with_auth(101)();
-  EXPECT_EQ(closed.closed.result(), DbSchedResult::DbSchedResultError);
-  EXPECT_EQ(h.sched->dbsched_create_snapshot(101, 102, mode)(),
-            DbSchedResult::DbSchedResultInvalidParentId);
-  EXPECT_NE(
+  auto started = slow.impl()->started.get_future();
+  auto close = std::async(std::launch::async, [&] {
+    return h.sched->dbsched_close_snapshot_with_auth(101);
+  });
+  x23::Defer release([&] {
+    slow.impl()->released.store(true);
+    slow.impl()->released.broadcast(&default_threadpool());
+  });
+  ASSERT_EQ(started.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  ASSERT_EQ(close.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  auto result = close.get();
+  ASSERT_EQ(result.closed.result(), ok);
+  EXPECT_TRUE(result.accounts.empty());
+  ASSERT_EQ(h.sched->dbsched_create_snapshot(101, 102, mode)(), ok);
+  ASSERT_EQ(
       h.sched->dbsched_commit_snapshot(101, make_consensus_value(1))().result(),
       ok);
-  EXPECT_EQ(h.ctx->get_tip().id, 100U);
-  EXPECT_EQ(h.sched->dbsched_abandon_snapshot(101)(), ok);
+  EXPECT_EQ(h.ctx->get_tip().id, 101U);
+  EXPECT_EQ(h.sched->dbsched_abandon_snapshot(102)(), ok);
 }
 
 TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
@@ -348,7 +379,7 @@ TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
   ASSERT_EQ(h.sched->dbsched_create_snapshot(100, 110, mode)(), ok);
   EXPECT_EQ(h.sched->dbsched_create_snapshot(110, 111, mode)(),
             DbSchedResult::DbSchedResultInvalidParentId);
-  auto sibling = h.sched->dbsched_close_snapshot_with_auth(110)();
+  auto sibling = h.sched->dbsched_close_snapshot_with_auth(110);
   ASSERT_EQ(sibling.closed.result(), ok);
   EXPECT_TRUE(sibling.accounts.empty());
   ASSERT_EQ(h.sched->dbsched_create_snapshot(110, 111, mode)(), ok);
@@ -406,7 +437,7 @@ TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
   ASSERT_TRUE(tx->sync_balance_locks());
   ASSERT_TRUE(tx->commit());
   h.ctx->close_invoke_tx(102, 1, tx);
-  auto second = h.sched->dbsched_close_snapshot_with_auth(102)();
+  auto second = h.sched->dbsched_close_snapshot_with_auth(102);
   ASSERT_EQ(second.closed.result(), ok);
   EXPECT_TRUE(second.accounts.empty());
   ASSERT_EQ(h.sched->dbsched_create_snapshot(102, 103, mode)(), ok);

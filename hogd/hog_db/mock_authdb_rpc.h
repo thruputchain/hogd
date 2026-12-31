@@ -29,7 +29,7 @@ public:
   {
     return false;
   }
-  void authdb_discard_snapshot_auth(BlockID) {}
+  void authdb_discard_snapshot_auth(BlockID, BlockHeight) {}
 
   MockAuthDBRpc() = default;
 

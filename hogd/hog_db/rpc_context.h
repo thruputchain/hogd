@@ -214,7 +214,6 @@ public:
   bool invalidate_subtree(BlockTXID bid);
 
   // The presence of the hash makes a block eligible for children and commit.
-  // For an auth-aware close, publish it only after all acknowledgements.
   bool finish_close(BlockTXID bid, const StorageLongHash &hash,
                     bool staged_auth)
   {
