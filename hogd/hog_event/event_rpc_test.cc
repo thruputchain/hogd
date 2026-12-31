@@ -1,6 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono> // IWYU pragma: keep
@@ -367,8 +366,9 @@ progress_at(const EventIndexerPulledBlock &pulled)
   IndexerProgress progress(IndexerProgressState::IndexerProgressInitialized);
   progress.initialized() = {
       .origin = pulled.origin,
-      .contiguous_height = pulled.consensus_value.proposal_header.block_height,
-      .last_consensus_hash = pulled.identity.consensus_hash,
+      .contiguous_height =
+          pulled.block.payload.consensus_value.proposal_header.block_height,
+      .last_consensus_hash = pulled.block.identity.consensus_hash,
   };
   return progress;
 }
@@ -484,7 +484,7 @@ TEST_F(EventRpcTest, FreshPullReturnsCurrentOriginOrFirstBlock)
   EventIndexerPullResult first = ctx.pull_indexer_next(pull_request())();
   ASSERT_EQ(first.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
   EXPECT_EQ(first.pulled_block().origin, empty.origin());
-  EXPECT_EQ(first.pulled_block().consensus_value, block_one);
+  EXPECT_EQ(first.pulled_block().block.payload.consensus_value, block_one);
 }
 
 TEST_F(EventRpcTest, ExactProgressReturnsNextAndUnchangedProgressRepeatsIt)
@@ -522,7 +522,7 @@ TEST_F(EventRpcTest, ExactProgressReturnsNextAndUnchangedProgressRepeatsIt)
   ASSERT_EQ(next.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock)
       << std::string_view(next.diagnostic());
   ASSERT_EQ(repeated.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-  EXPECT_EQ(next.pulled_block().consensus_value, two);
+  EXPECT_EQ(next.pulled_block().block.payload.consensus_value, two);
   EXPECT_EQ(x23::serialize(next.pulled_block()),
             x23::serialize(repeated.pulled_block()));
 }
@@ -572,7 +572,7 @@ TEST_F(EventRpcTest, InitializedPullIsAnsweredEveryTimeAndCaughtUpPullParks)
   EventIndexerPullResult next = parked();
   ASSERT_EQ(next.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock)
       << std::string_view(next.diagnostic());
-  EXPECT_EQ(next.pulled_block().consensus_value, two);
+  EXPECT_EQ(next.pulled_block().block.payload.consensus_value, two);
 }
 
 // A pull that would park is answered once its server is draining.
@@ -655,9 +655,10 @@ TEST_F(EventRpcTest, FinalizedCommitMakesRecordPullable)
   EXPECT_TRUE(ctx.indexer_outbox_store().has_committed(1).value_or(false));
   EXPECT_EQ(ctx.pull_indexer_next(pull_request())().outcome(),
             EventIndexerPullOutcome::EventIndexerPullBlock);
-  EXPECT_EQ(
-      ctx.pull_indexer_next(pull_request())().pulled_block().consensus_value,
-      block);
+  EXPECT_EQ(ctx.pull_indexer_next(pull_request())()
+                .pulled_block()
+                .block.payload.consensus_value,
+            block);
 }
 
 TEST_F(EventRpcTest, FailedCommittedPublishPreservesValidatedPulls)
@@ -706,7 +707,7 @@ TEST_F(EventRpcTest, FailedCommittedPublishPreservesValidatedPulls)
     EventIndexerPullResult second =
         ctx.pull_indexer_next(pull_request(first_progress))();
     ASSERT_EQ(second.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-    EXPECT_EQ(second.pulled_block().consensus_value, block_two);
+    EXPECT_EQ(second.pulled_block().block.payload.consensus_value, block_two);
   }
 }
 
@@ -743,7 +744,7 @@ TEST_F(EventRpcTest, CommitWaitsForThePreviousCommitsSync)
     EventIndexerPullResult pulled =
         ctx.pull_indexer_next(pull_request(progress))();
     ASSERT_EQ(pulled.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-    EXPECT_EQ(pulled.pulled_block().consensus_value, block);
+    EXPECT_EQ(pulled.pulled_block().block.payload.consensus_value, block);
     progress = progress_at(pulled.pulled_block());
   }
   EXPECT_EQ(ctx.pull_indexer_next(pull_request(progress))().outcome(),
@@ -770,7 +771,7 @@ TEST_F(EventRpcTest, RetryOfTheNewestCommitWaitsForItsOwnSync)
   ASSERT_EQ(rpc.eventsched_commit_block(930, value)(), RPCError::kRPCNone);
   EventIndexerPullResult pulled = ctx.pull_indexer_next(pull_request())();
   ASSERT_EQ(pulled.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-  EXPECT_EQ(pulled.pulled_block().consensus_value, value);
+  EXPECT_EQ(pulled.pulled_block().block.payload.consensus_value, value);
 }
 
 // Holds height 1's background sync open and checks the three things the
@@ -832,12 +833,12 @@ TEST_F(EventRpcTest, OutstandingSyncBlocksPullsAndTheNextCommit)
   // Commit 2 collected sync 1 before publishing, so height 1 is pullable now.
   EventIndexerPullResult first = ctx.pull_indexer_next(pull_request())();
   ASSERT_EQ(first.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-  EXPECT_EQ(first.pulled_block().consensus_value, block_one);
+  EXPECT_EQ(first.pulled_block().block.payload.consensus_value, block_one);
   ctx.flush_outbox_sync()();
   EventIndexerPullResult second =
       ctx.pull_indexer_next(pull_request(progress_at(first.pulled_block())))();
   ASSERT_EQ(second.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-  EXPECT_EQ(second.pulled_block().consensus_value, block_two);
+  EXPECT_EQ(second.pulled_block().block.payload.consensus_value, block_two);
 }
 
 // A commit links its record before the bytes are durable, so a crash can
@@ -869,11 +870,11 @@ TEST_F(EventRpcTest, RestartRebuildsTornNewestCommittedRecord)
       restarted.indexer_outbox_store().has_committed(2).value_or(false));
   EventIndexerPullResult first = restarted.pull_indexer_next(pull_request())();
   ASSERT_EQ(first.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-  EXPECT_EQ(first.pulled_block().consensus_value, block_one);
+  EXPECT_EQ(first.pulled_block().block.payload.consensus_value, block_one);
   EventIndexerPullResult second = restarted.pull_indexer_next(
       pull_request(progress_at(first.pulled_block())))();
   ASSERT_EQ(second.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-  EXPECT_EQ(second.pulled_block().consensus_value, block_two);
+  EXPECT_EQ(second.pulled_block().block.payload.consensus_value, block_two);
 }
 
 // The same crash when HogDB did not get as far as committing the block: the
@@ -909,7 +910,7 @@ TEST_F(EventRpcTest, RestartDropsTornNewestRecordAheadOfTheCanonicalTip)
   EventIndexerPullResult second =
       restarted.pull_indexer_next(pull_request(progress))();
   ASSERT_EQ(second.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-  EXPECT_EQ(second.pulled_block().consensus_value, block_two);
+  EXPECT_EQ(second.pulled_block().block.payload.consensus_value, block_two);
 }
 
 // Only the newest record can be an unsynced publication. Damage anywhere
@@ -953,7 +954,7 @@ TEST_F(EventRpcTest, ReconciledFinalizedOneAheadRecordRemainsPullable)
   ASSERT_TRUE(restarted.reconcile_outbox_tip(0, genesis)().has_value());
   EventIndexerPullResult pulled = restarted.pull_indexer_next(pull_request())();
   ASSERT_EQ(pulled.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-  EXPECT_EQ(pulled.pulled_block().consensus_value, block);
+  EXPECT_EQ(pulled.pulled_block().block.payload.consensus_value, block);
   ASSERT_TRUE(restarted.commit_block(842, block)().has_value());
   EXPECT_EQ(restarted.pull_indexer_next(pull_request())().outcome(),
             EventIndexerPullOutcome::EventIndexerPullBlock);
@@ -1102,7 +1103,7 @@ TEST_F(EventRpcTest, PullTransitionsFromRetainedToCurrentEpoch)
   ASSERT_EQ(transitioned.outcome(),
             EventIndexerPullOutcome::EventIndexerPullBlock);
   EXPECT_EQ(transitioned.pulled_block().origin, at_boundary.origin());
-  EXPECT_EQ(transitioned.pulled_block().consensus_value, block);
+  EXPECT_EQ(transitioned.pulled_block().block.payload.consensus_value, block);
 }
 
 TEST_F(EventRpcTest, FreshPullStartsAtOldestRetainedEpoch)
@@ -1133,7 +1134,8 @@ TEST_F(EventRpcTest, FreshPullStartsAtOldestRetainedEpoch)
       << std::string_view(first.diagnostic());
   EXPECT_EQ(first.pulled_block().origin.protocol,
             protocol_from_text("hogp/archival"));
-  EXPECT_EQ(first.pulled_block().consensus_value, archival.consensus_value);
+  EXPECT_EQ(first.pulled_block().block.payload.consensus_value,
+            archival.consensus_value);
 
   EventIndexerPullResult transitioned = current.pull_indexer_next(
       pull_request(progress_at(first.pulled_block())))();
@@ -1186,7 +1188,7 @@ TEST_F(EventRpcTest, PullAdvancesThroughConsecutiveEmptyEpochs)
   EXPECT_EQ(first_block.pulled_block().origin.epoch_sequence, 2UL);
   EXPECT_EQ(first_block.pulled_block().origin.protocol,
             version::kHogdProtocol());
-  EXPECT_EQ(first_block.pulled_block().consensus_value, block);
+  EXPECT_EQ(first_block.pulled_block().block.payload.consensus_value, block);
 }
 
 TEST_F(EventRpcTest, DuplicateOpenReturnsExists)
@@ -3732,7 +3734,7 @@ TEST_F(EventRpcTest, CrashBeforeCloseLeavesNothingPullableAfterRestart)
   restarted.flush_outbox_sync()();
   EventIndexerPullResult pulled = restarted.pull_indexer_next(pull_request())();
   ASSERT_EQ(pulled.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-  EXPECT_EQ(pulled.pulled_block().consensus_value, value);
+  EXPECT_EQ(pulled.pulled_block().block.payload.consensus_value, value);
 }
 
 TEST_F(EventRpcTest, RecoveryPicksCanonicalEventsFileAmongCompetingBlocks)
@@ -3831,9 +3833,12 @@ TEST_F(EventRpcTest, IndexerPullsBlockRecoveredAfterCrashBetweenCloseAndCommit)
 
   auto pulled = restarted.pull_indexer_next(pull_request())();
   ASSERT_EQ(pulled.outcome(), EventIndexerPullOutcome::EventIndexerPullBlock);
-  expect_xdr_equal(pulled.pulled_block().consensus_value, value);
-  EXPECT_TRUE(std::ranges::equal(pulled.pulled_block().events_file,
-                                 x23::serialize(event, body)));
+  const auto &payload = pulled.pulled_block().block.payload;
+  expect_xdr_equal(payload.consensus_value, value);
+  ASSERT_EQ(payload.event_logs.size(), 1);
+  ASSERT_EQ(payload.tx_bodies.size(), 1);
+  expect_xdr_equal(payload.event_logs[0], event);
+  expect_xdr_equal(payload.tx_bodies[0], body);
 }
 
 TEST_F(EventRpcTest, ReconciliationDoesNotRepromoteArchivalCommittedTip)

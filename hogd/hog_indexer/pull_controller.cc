@@ -21,14 +21,12 @@
 #include "hogd/hog_indexer/status.h"
 #include "hogd/metrics/health.h"
 #include "hogd/version.h"
-#include "hogd/xdr/event_pair_codec.h"
 #include "hogd/xdr/indexer_payload_validation.h"
 #include "indexer.hh"
 #include "types.hh"
 #include "x23/fastclock.h"
 #include "x23/serialize.h"
 #include "x23/sockio.h"
-#include "x23/vec.h"
 
 namespace hogd {
 
@@ -157,27 +155,6 @@ IndexerPullController::pull_tx_failures(event_indexer_client_t &client)
   return true;
 }
 
-IndexerCommittedBlock
-IndexerPullController::decode_block(EventIndexerPulledBlock &pulled)
-{
-  const x23::Buf events_file = std::move(pulled.events_file);
-  auto pairs = EventPairCodec::decode(events_file, "in pull reply");
-  if (!pairs) {
-    panic("malformed indexer pull reply: {}", pairs.error());
-  }
-  return IndexerCommittedBlock{
-      .payload =
-          {
-              .format_version = pulled.format_version,
-              .consensus_value = std::move(pulled.consensus_value),
-              .event_logs = std::move(pairs->event_logs),
-              .tx_bodies = std::move(pairs->tx_bodies),
-              .outbound_messages = std::move(pulled.outbound_messages),
-          },
-      .identity = std::move(pulled.identity),
-  };
-}
-
 void
 IndexerPullController::run(const std::stop_token &stop)
 {
@@ -252,16 +229,17 @@ IndexerPullController::run(const std::stop_token &stop)
       {
         mark_behind();
         EventIndexerPulledBlock pulled = std::move(result.pulled_block());
-        const IndexerCommittedBlock block = decode_block(pulled);
         initialize_origin_if_needed(pulled.origin);
         const IndexerProgress before_apply = db_.durable_progress();
         const BlockHeight pulled_height =
-            block.payload.consensus_value.proposal_header.block_height;
-        const IndexerCommittedBlockIdentity pulled_identity = block.identity;
-        const std::size_t pulled_event_logs = block.payload.event_logs.size();
+            pulled.block.payload.consensus_value.proposal_header.block_height;
+        const IndexerCommittedBlockIdentity pulled_identity =
+            pulled.block.identity;
+        const std::size_t pulled_event_logs =
+            pulled.block.payload.event_logs.size();
         const auto apply_start = x23::fastclock::now();
         IndexerBlockApplyResult applied =
-            db_.apply_committed_block(pulled.origin, block);
+            db_.apply_committed_block(pulled.origin, pulled.block);
         const auto apply_end = x23::fastclock::now();
         if (applied.outcome() !=
                 IndexerBlockApplyOutcome::IndexerBlockApplied &&

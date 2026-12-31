@@ -7,7 +7,6 @@
 #include <filesystem>
 #include <future>
 #include <latch>
-#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -602,7 +601,7 @@ TEST_F(IndexerOutboxTest, RecognizedNamespaceIncludesCandidatesAndOrigins)
 
 // A committed file's roots are recomputed once per process, and only by a
 // store that did not establish the file itself. The store that published it
-// trusts it for the life of the process.
+// trusts it for the life of the process: a load is a parse and nothing more.
 // A store opened afterwards recomputes on its first load and refuses a file
 // whose pairs no longer match the header.
 TEST_F(IndexerOutboxTest, RootsAreRecomputedOncePerProcessForUnestablishedFiles)
@@ -1754,36 +1753,36 @@ TEST_F(IndexerOutboxTest,
   OutboundTree tree;
   tree.insert(payload.outbound_messages[0]);
   payload.consensus_value.proposal_header.outbound_hash = tree.root_hash(1);
-  const x23::Buf events_file =
-      x23::serialize(payload.event_logs[0], payload.tx_bodies[0]);
+  IndexerCommittedBlock block = *make_indexer_committed_block(payload);
   IndexerOutboxOrigin origin{.protocol = version::kHogdProtocol(),
                              .first_height = 1};
   EventIndexerPullResult result(EventIndexerPullOutcome::EventIndexerPullBlock);
   result.pulled_block() = {
       .origin = std::move(origin),
-      .format_version = payload.format_version,
-      .consensus_value = payload.consensus_value,
-      .events_file = {std::from_range, events_file},
-      .outbound_messages = payload.outbound_messages,
+      .block = std::move(block),
   };
   x23::rpc_msg reply{};
   x23::msg_set_reply_stat(&reply, x23::accept_stat::SUCCESS);
   x23::Buf actual_record;
   ASSERT_TRUE(x23::try_make_record_to(&actual_record, reply, result));
   auto measured = indexer_event_pull_rpc_record_size_for_parts(
-      x23::xdr_size(payload.consensus_value), events_file.size(),
+      x23::xdr_size(payload.consensus_value), x23::xdr_size(payload.event_logs),
+      x23::xdr_size(payload.tx_bodies),
       x23::xdr_size(payload.outbound_messages));
   ASSERT_TRUE(measured.has_value()) << measured.error();
   EXPECT_EQ(*measured, actual_record.size());
 
-  const size_t fixed = *indexer_event_pull_rpc_record_size_for_parts(0, 0, 0);
+  const size_t fixed =
+      *indexer_event_pull_rpc_record_size_for_parts(0, 0, 0, 0);
   const size_t large_event_bytes = kMaxIndexerEventPullRpcRecordBytes - fixed;
   auto max_minus_one =
-      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes - 1, 0);
+      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes - 1, 0,
+                                                   0);
   auto at_max =
-      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes, 0);
+      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes, 0, 0);
   auto overflow =
-      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes + 1, 0);
+      indexer_event_pull_rpc_record_size_for_parts(0, large_event_bytes + 1, 0,
+                                                   0);
   ASSERT_TRUE(max_minus_one.has_value()) << max_minus_one.error();
   ASSERT_TRUE(at_max.has_value()) << at_max.error();
   EXPECT_EQ(*max_minus_one, kMaxIndexerEventPullRpcRecordBytes - 1);

@@ -26,6 +26,7 @@
 #include <vector>
 #include <version>
 
+#include "event.hh"
 #include "event_rpc.hh"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/io.h"
@@ -37,6 +38,7 @@
 #include "hogd/xdr/events_hasher.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
+#include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/cleanup.h"
@@ -141,6 +143,14 @@ EventBlockContext::add_event(const EncodedTxEvent &event,
     return false;
   }
 
+  // Stream the event log and its body to the events file as one pair. The pair
+  // is what the indexer consumes and what restart promotion reads back, so this
+  // one file is the block's whole durable record.
+  //
+  // Both halves go out in a single write_event() call. The staging buffer is
+  // only ever flushed between calls, so a flushed chunk always holds whole
+  // pairs, which is what keeps each body associated with its event even though
+  // chunks from different threads interleave in the file (#2826).
   assert(EventPairCodec::lengths_fit(event));
   const std::span<const uint8_t> pair(event.pair);
   events_hasher_->add(pair.first(event.event_log_length),
@@ -152,14 +162,6 @@ EventBlockContext::add_event(const EncodedTxEvent &event,
     outbound_tree_->insert(message);
   }
 
-  // The pair is what the indexer consumes and what restart promotion reads
-  // back, so this one file is the block's whole durable record.
-  //
-  // It goes out in a single write_event() call. The staging buffer is only
-  // ever flushed between calls, so a flushed chunk always holds whole pairs,
-  // which is what keeps each body associated with its event even though chunks
-  // from different threads interleave in the file (#2826).
-  //
   // write_event() copies the pair into this thread's staging buffer before it
   // returns, so the caller may free it whichever arm comes back.
   auto written = write_event(pair);
@@ -601,6 +603,45 @@ EventBlockContext::await_all_executors_closed()
 }
 
 std::expected<EventBlockPairs, std::string>
+parse_events_file_pairs(std::span<const uint8_t> bytes, std::string_view name)
+{
+  // The file is a flat run of [TxEventLog][ProposedTransaction] pairs.
+  // Each decoder reports how many bytes it consumed.
+  EventBlockPairs pairs;
+  size_t offset = 0;
+  while (offset < bytes.size()) {
+    TxEventLog event;
+    ProposedTransaction body;
+    auto used = x23::try_deserialize_from(
+        &event, x23::BufViewEnd(x23::BufView(bytes.data() + offset,
+                                             bytes.size() - offset)));
+    if (!used) [[unlikely]] {
+      return std::unexpected(
+          std::format("malformed events file {}: {}", name, used.error()));
+    }
+    offset += *used;
+    if (offset >= bytes.size()) {
+      return std::unexpected(
+          std::format("events file {} ends with an event log that has no "
+                      "transaction body",
+                      name));
+    }
+    used = x23::try_deserialize_from(&body,
+                                     x23::BufViewEnd(
+                                         x23::BufView(bytes.data() + offset,
+                                                      bytes.size() - offset)));
+    if (!used) [[unlikely]] {
+      return std::unexpected(
+          std::format("malformed events file {}: {}", name, used.error()));
+    }
+    offset += *used;
+    pairs.event_logs.push_back(std::move(event));
+    pairs.tx_bodies.push_back(std::move(body));
+  }
+  return pairs;
+}
+
+std::expected<EventBlockPairs, std::string>
 read_final_events_file(std::string_view work_directory, SHA256Hash const &hash)
 {
   const std::string name =
@@ -626,7 +667,7 @@ read_final_events_file(std::string_view work_directory, SHA256Hash const &hash)
   if (size > 0 && !file.read(reinterpret_cast<char *>(bytes.data()), size)) {
     return std::unexpected(std::format("failed to read events file {}", name));
   }
-  return EventPairCodec::decode(bytes, name);
+  return parse_events_file_pairs(bytes, name);
 }
 
 } // namespace hogd

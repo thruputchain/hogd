@@ -40,7 +40,6 @@
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/hog_event/metrics.h"
 #include "hogd/version.h"
-#include "hogd/xdr/event_pair_codec.h"
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
 #include "indexer_payload_validation.h"
@@ -191,9 +190,8 @@ validate_payload_sizes(const Payload &payload)
     outbound_messages_size = x23::xdr_size(payload.outbound_messages);
   }
   auto response_size = indexer_event_pull_rpc_record_size_for_parts(
-      consensus_value_size,
-      EventPairCodec::encoded_size(payload.event_logs, payload.tx_bodies),
-      outbound_messages_size);
+      consensus_value_size, x23::xdr_size(payload.event_logs),
+      x23::xdr_size(payload.tx_bodies), outbound_messages_size);
   if (!response_size) {
     return std::unexpected(response_size.error());
   }
@@ -224,11 +222,14 @@ validate_candidate(const IndexerOutboxCandidatePayload &payload)
   return IndexerOutboxStatus<void>{};
 }
 
+// The cheap, always-on checks of a committed payload: its height is the
+// record's, and it fits the replay record and file limits.
 IndexerOutboxStatus<void>
-validate_committed_height(const ConsensusValue &value,
-                          BlockHeight expected_height)
+validate_committed_shape(const IndexerOutboxCommittedPayload &payload,
+                         BlockHeight expected_height)
 {
-  const BlockHeight height = value.proposal_header.block_height;
+  const BlockHeight height =
+      payload.consensus_value.proposal_header.block_height;
   if (height < 0) {
     return std::unexpected("committed outbox height is negative");
   }
@@ -236,7 +237,7 @@ validate_committed_height(const ConsensusValue &value,
     return std::unexpected(
         "committed filename height differs from ConsensusValue");
   }
-  return {};
+  return validate_payload_sizes(payload);
 }
 
 // The full check, roots recomputed over the pairs included. This is what
@@ -247,13 +248,8 @@ IndexerOutboxStatus<void>
 validate_committed(const IndexerOutboxCommittedPayload &payload,
                    BlockHeight expected_height)
 {
-  if (auto height =
-          validate_committed_height(payload.consensus_value, expected_height);
-      !height) {
-    return height;
-  }
-  if (auto sizes = validate_payload_sizes(payload); !sizes) {
-    return sizes;
+  if (auto shape = validate_committed_shape(payload, expected_height); !shape) {
+    return shape;
   }
   return validate_indexer_committed_payload(payload);
 }
@@ -464,14 +460,15 @@ validate_indexer_outbox_file_size(size_t file_size)
 
 IndexerOutboxStatus<size_t>
 indexer_event_pull_rpc_record_size_for_parts(size_t consensus_value_xdr_size,
-                                             size_t events_file_size,
+                                             size_t event_logs_xdr_size,
+                                             size_t tx_bodies_xdr_size,
                                              size_t outbound_messages_xdr_size)
 {
   x23::rpc_msg reply{};
   x23::msg_set_reply_stat(&reply, x23::accept_stat::SUCCESS);
   IndexerOutboxOrigin origin{.protocol = version::kHogdProtocol()};
   // Record marker + successful RPC reply + pull-result discriminant + origin.
-  // The events file is an opaque, so its length precedes it.
+  // The committed block is its payload fields followed by its identity.
   auto size = checked_add(kIndexerRpcRecordMarkerBytes, x23::xdr_size(reply));
   size = size.and_then([&](size_t value) { return checked_add(value, 4); });
   size = size.and_then(
@@ -480,9 +477,10 @@ indexer_event_pull_rpc_record_size_for_parts(size_t consensus_value_xdr_size,
   size = size.and_then([&](size_t value) {
     return checked_add(value, consensus_value_xdr_size);
   });
-  size = size.and_then([&](size_t value) { return checked_add(value, 4); });
   size = size.and_then(
-      [&](size_t value) { return checked_add(value, events_file_size); });
+      [&](size_t value) { return checked_add(value, event_logs_xdr_size); });
+  size = size.and_then(
+      [&](size_t value) { return checked_add(value, tx_bodies_xdr_size); });
   size = size.and_then([&](size_t value) {
     return checked_add(value, outbound_messages_xdr_size);
   });
@@ -691,7 +689,8 @@ IndexerOutboxStore::publish_candidate_encoded(
   }
   auto response_size = indexer_event_pull_rpc_record_size_for_parts(
       x23::detail::xdr_size_bounds<ConsensusValue>().max_,
-      event_bytes + body_bytes, sizeof(uint32_t));
+      sizeof(uint32_t) + event_bytes, sizeof(uint32_t) + body_bytes,
+      sizeof(uint32_t));
   if (!response_size) {
     return std::unexpected(response_size.error());
   }
@@ -888,8 +887,8 @@ IndexerOutboxStore::publish_committed_stored(
   if (payload_for_ensure) {
     auto response_size = indexer_event_pull_rpc_record_size_for_parts(
         x23::xdr_size(stored.consensus_value),
-        EventPairCodec::encoded_size(payload_for_ensure->event_logs,
-                                     payload_for_ensure->tx_bodies),
+        x23::xdr_size(payload_for_ensure->event_logs),
+        x23::xdr_size(payload_for_ensure->tx_bodies),
         x23::xdr_size(payload_for_ensure->outbound_messages));
     if (!response_size) {
       co_return std::unexpected(response_size.error());
@@ -932,11 +931,16 @@ IndexerOutboxStore::publish_committed_stored(
     // fsynced the file at close. It must exist -- a record must never
     // reference a payload that is not durable -- and it must fit the pull
     // RPC's replay record, so an unservable block fails at commit rather than
-    // at first pull.
+    // at first pull. The two batch counts (4 bytes each) are the only
+    // reassembly bytes not in the file.
     auto file_size = probe_events_file_size(
         stored.consensus_value.proposal_header.events_hash);
     if (!file_size) {
       co_return std::unexpected(file_size.error());
+    }
+    auto batches_size = checked_add(static_cast<size_t>(*file_size), 8);
+    if (!batches_size) {
+      co_return std::unexpected("events file size overflows replay record");
     }
     // The outbound file is the whole encoded batch, its count included.
     auto outbound_size = probe_outbound_file_size(
@@ -945,7 +949,7 @@ IndexerOutboxStore::publish_committed_stored(
       co_return std::unexpected(outbound_size.error());
     }
     auto rpc_size = indexer_event_pull_rpc_record_size_for_parts(
-        x23::xdr_size(stored.consensus_value), static_cast<size_t>(*file_size),
+        x23::xdr_size(stored.consensus_value), *batches_size, 0,
         static_cast<size_t>(*outbound_size));
     if (!rpc_size) {
       co_return std::unexpected(rpc_size.error());
@@ -1087,7 +1091,7 @@ IndexerOutboxStore::load_committed(BlockHeight block_height) const
   if (!record) {
     co_return std::unexpected(record.error());
   }
-  co_return decode_committed_payload(*record);
+  co_return std::move(record->payload);
 }
 
 x23::Async<IndexerOutboxStatus<IndexerOutboxLoadedCommittedRecord>>
@@ -1114,26 +1118,19 @@ IndexerOutboxStore::load_committed_record(
   if (!bytes) {
     co_return std::unexpected(bytes.error());
   }
-  auto record = read_committed_record_files(*header, *bytes);
-  if (!record) {
-    co_return std::unexpected(record.error());
+  auto payload = assemble_committed_payload(*header, *bytes);
+  if (!payload) {
+    co_return std::unexpected(payload.error());
   }
-  const ConsensusValue &consensus_value = record->stored.consensus_value;
-  if (auto height = validate_committed_height(consensus_value, block_height);
-      !height) {
-    co_return std::unexpected(height.error());
-  }
-  if (auto rpc_size = indexer_event_pull_rpc_record_size_for_parts(
-          x23::xdr_size(consensus_value), record->events_file.size(),
-          x23::xdr_size(record->outbound_messages));
-      !rpc_size) {
-    co_return std::unexpected(rpc_size.error());
+  if (auto shape = validate_committed_shape(*payload, block_height); !shape) {
+    co_return std::unexpected(shape.error());
   }
   // The roots are recomputed over the pairs only for a file this process has
   // not established: one it neither streamed nor promoted, seen for the first
   // time since it started. That is the restart case, where damage at rest is
-  // caught fail-closed, once. No other load decodes the pairs.
-  const SHA256Hash event_root = consensus_value.proposal_header.events_hash;
+  // caught fail-closed, once. Every other load is a parse and nothing more.
+  const SHA256Hash event_root =
+      payload->consensus_value.proposal_header.events_hash;
   bool established = false;
   {
     x23::CoroGuard publication_guard;
@@ -1141,10 +1138,6 @@ IndexerOutboxStore::load_committed_record(
     established = established_event_roots_.contains(event_root);
   }
   if (!established) {
-    auto payload = decode_committed_payload(*record);
-    if (!payload) {
-      co_return std::unexpected(payload.error());
-    }
     if (auto valid = validate_indexer_committed_payload(*payload); !valid) {
       co_return std::unexpected(valid.error());
     }
@@ -1152,13 +1145,17 @@ IndexerOutboxStore::load_committed_record(
     co_await publication_guard(*committed_publication_lock_);
     established_event_roots_.insert(event_root);
   }
-  if (sha256(consensus_value) != header->consensus_hash ||
-      consensus_value.prev_hash != header->prev_hash ||
-      consensus_value.proposal_header.events_hash != header->event_root) {
+  if (sha256(payload->consensus_value) != header->consensus_hash ||
+      payload->consensus_value.prev_hash != header->prev_hash ||
+      payload->consensus_value.proposal_header.events_hash !=
+          header->event_root) {
     co_return std::unexpected(
         "committed outbox header/payload metadata mismatch");
   }
-  co_return std::move(*record);
+  co_return IndexerOutboxLoadedCommittedRecord{
+      .info = committed_record_info_from_header(*header),
+      .payload = std::move(*payload),
+  };
 }
 
 x23::Async<IndexerOutboxStatus<std::optional<IndexerOutboxCommittedRecordInfo>>>
@@ -2275,7 +2272,7 @@ events_file_basename(const EventsHash &event_root)
 
 } // namespace
 
-IndexerOutboxStatus<x23::Buf>
+IndexerOutboxStatus<std::vector<uint8_t>>
 IndexerOutboxStore::read_payload_file(const std::string &name) const
 {
   const int fd = openat(events_directory_fd_.get(), name.c_str(),
@@ -2295,8 +2292,7 @@ IndexerOutboxStore::read_payload_file(const std::string &name) const
     return std::unexpected(
         std::format("{} exceeds replayable payload size", name));
   }
-  x23::Buf bytes;
-  bytes.resize_uninitialized(static_cast<size_t>(file_stat.st_size));
+  std::vector<uint8_t> bytes(static_cast<size_t>(file_stat.st_size));
   size_t offset = 0;
   while (offset < bytes.size()) {
     const ssize_t read_size =
@@ -2453,8 +2449,8 @@ IndexerOutboxStore::probe_outbound_file_size(const EventsHash &event_root) const
   return static_cast<uint64_t>(file_stat.st_size);
 }
 
-IndexerOutboxStatus<IndexerOutboxLoadedCommittedRecord>
-IndexerOutboxStore::read_committed_record_files(
+IndexerOutboxStatus<IndexerOutboxCommittedPayload>
+IndexerOutboxStore::assemble_committed_payload(
     const IndexerOutboxRecordHeader &header,
     std::span<const uint8_t> stored_bytes) const
 {
@@ -2464,38 +2460,27 @@ IndexerOutboxStore::read_committed_record_files(
   if (!stored) {
     return std::unexpected(stored.error());
   }
-  auto events_file = read_payload_file(events_file_basename(header.event_root));
-  if (!events_file) {
-    return std::unexpected(events_file.error());
+
+  const std::string name = events_file_basename(header.event_root);
+  auto bytes = read_payload_file(name);
+  if (!bytes) {
+    return std::unexpected(bytes.error());
+  }
+
+  auto pairs = parse_events_file_pairs(*bytes, name);
+  if (!pairs) {
+    return std::unexpected(pairs.error());
   }
   auto outbound_messages = load_outbound_file(header.event_root);
   if (!outbound_messages) {
     return std::unexpected(outbound_messages.error());
   }
-  return IndexerOutboxLoadedCommittedRecord{
-      .info = committed_record_info_from_header(header),
-      .stored = std::move(*stored),
-      .events_file = std::move(*events_file),
-      .outbound_messages = std::move(*outbound_messages),
-  };
-}
-
-IndexerOutboxStatus<IndexerOutboxCommittedPayload>
-IndexerOutboxStore::decode_committed_payload(
-    const IndexerOutboxLoadedCommittedRecord &record)
-{
-  auto pairs =
-      EventPairCodec::decode(record.events_file,
-                             events_file_basename(record.info.event_root));
-  if (!pairs) {
-    return std::unexpected(pairs.error());
-  }
   return IndexerOutboxCommittedPayload{
-      .format_version = record.stored.format_version,
-      .consensus_value = record.stored.consensus_value,
+      .format_version = stored->format_version,
+      .consensus_value = std::move(stored->consensus_value),
       .event_logs = std::move(pairs->event_logs),
       .tx_bodies = std::move(pairs->tx_bodies),
-      .outbound_messages = record.outbound_messages,
+      .outbound_messages = std::move(*outbound_messages),
   };
 }
 
@@ -2550,13 +2535,17 @@ IndexerOutboxStore::validate_committed_record_reference(
   if (!file_size) {
     return std::unexpected(file_size.error());
   }
+  auto batches_size = checked_add(static_cast<size_t>(*file_size), 8);
+  if (!batches_size) {
+    return std::unexpected("events file size overflows replay record");
+  }
   auto outbound_size = probe_outbound_file_size(header->event_root);
   if (!outbound_size) {
     return std::unexpected(outbound_size.error());
   }
   if (auto rpc_size = indexer_event_pull_rpc_record_size_for_parts(
-          x23::xdr_size(stored->consensus_value),
-          static_cast<size_t>(*file_size), static_cast<size_t>(*outbound_size));
+          x23::xdr_size(stored->consensus_value), *batches_size, 0,
+          static_cast<size_t>(*outbound_size));
       !rpc_size) {
     return std::unexpected(rpc_size.error());
   }

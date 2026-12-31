@@ -232,8 +232,8 @@ write_epoch_origin(std::string_view directory, std::string_view protocol,
   ASSERT_TRUE(file->close().has_value());
 }
 
-// An outbox origin's first, empty block.
-EventIndexerPulledBlock
+// An outbox origin and its first, empty block.
+std::pair<IndexerOutboxOrigin, IndexerCommittedBlock>
 make_first_outbox_block()
 {
   IndexerOutboxOrigin origin{};
@@ -251,13 +251,13 @@ make_first_outbox_block()
   value.proposal_header.txs_hash = *txs_root;
   value.proposal_header.outbound_hash = OutboundTree().root_hash(1);
   value.proposal_txs_hash = proposal_txs_compatibility_hash(proposal);
-  const ConsensusValueHash consensus_hash = sha256(value);
-  return {
-      .origin = std::move(origin),
+  IndexerCommittedBlockPayload payload{
       .format_version = kIndexerOutboxFormatVersion,
       .consensus_value = std::move(value),
-      .identity = {.consensus_hash = consensus_hash},
   };
+  auto block = make_indexer_committed_block(payload);
+  CHECK(block.has_value());
+  return {std::move(origin), std::move(*block)};
 }
 
 class CaughtUpPullRpc {
@@ -266,6 +266,9 @@ public:
 
   CaughtUpPullRpc()
   {
+    auto [origin, block] = make_first_outbox_block();
+    origin_ = std::move(origin);
+    block_ = std::move(block);
     std::ranges::fill(notice_.tx_hash, 0x51);
     notice_.diagnostic.attempt_height = 0;
     notice_.diagnostic.cause.conflict().code = DbConflictCode::ValueMismatch;
@@ -287,12 +290,13 @@ public:
     if (call == 1) {
       EventIndexerPullResult result(
           EventIndexerPullOutcome::EventIndexerPullBlock);
-      result.pulled_block() = block_;
+      result.pulled_block().origin = origin_;
+      result.pulled_block().block = block_;
       co_return result;
     }
     EventIndexerPullResult result(
         EventIndexerPullOutcome::EventIndexerPullCaughtUp);
-    result.origin() = block_.origin;
+    result.origin() = origin_;
     co_return result;
   }
 
@@ -318,11 +322,12 @@ public:
                                    [&] { return requests_.size() >= count; });
   }
 
-  const IndexerOutboxOrigin &origin() const { return block_.origin; }
+  const IndexerOutboxOrigin &origin() const { return origin_; }
   const TransactionHash &failure_hash() const { return notice_.tx_hash; }
 
 private:
-  EventIndexerPulledBlock block_ = make_first_outbox_block();
+  IndexerOutboxOrigin origin_{};
+  IndexerCommittedBlock block_{};
   IndexerTxFailureNotice notice_{};
   std::atomic<std::size_t> calls_ = 0;
   std::atomic<bool> notice_returned_ = false;
@@ -400,6 +405,13 @@ public:
   static constexpr std::size_t kBlockCall = 3;
   static constexpr std::size_t kHeldCall = 4;
 
+  RecoveringPullRpc()
+  {
+    auto [origin, block] = make_first_outbox_block();
+    origin_ = std::move(origin);
+    block_ = std::move(block);
+  }
+
   x23::Async<EventIndexerPullResult>
   event_indexer_pull_next(EventIndexerPullRequest /*unused*/)
   {
@@ -416,7 +428,8 @@ public:
     if (call == kBlockCall) {
       EventIndexerPullResult result(
           EventIndexerPullOutcome::EventIndexerPullBlock);
-      result.pulled_block() = block_;
+      result.pulled_block().origin = origin_;
+      result.pulled_block().block = block_;
       co_return result;
     }
     while (call >= kHeldCall && !released_.load()) {
@@ -424,7 +437,7 @@ public:
     }
     EventIndexerPullResult result(
         EventIndexerPullOutcome::EventIndexerPullCaughtUp);
-    result.origin() = block_.origin;
+    result.origin() = origin_;
     co_return result;
   }
 
@@ -446,7 +459,8 @@ public:
   }
 
 private:
-  EventIndexerPulledBlock block_ = make_first_outbox_block();
+  IndexerOutboxOrigin origin_{};
+  IndexerCommittedBlock block_{};
   std::mutex mutex_;
   std::condition_variable calls_wake_;
   std::size_t calls_ = 0;

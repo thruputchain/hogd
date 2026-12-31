@@ -26,7 +26,6 @@
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
 #include "hogd/container/merkle/outbound_tree.h"
-#include "hogd/xdr/event_pair_codec.h"
 #include "hogd/xdr/events_hasher.h"
 #include "indexer.hh"
 #include "outbound_queue.hh"
@@ -82,6 +81,18 @@ struct ReusableEventBlockContextData {
   ReusableEventBlockContextData &
   operator=(ReusableEventBlockContextData const &) = delete;
 };
+
+// The event logs and transaction bodies a block streamed to its events file.
+struct EventBlockPairs {
+  TxEventLogBatch event_logs;
+  ProposedTransactionBatch tx_bodies;
+};
+
+// Parses the byte contents of a finalized events file: a flat sequence of
+// [TxEventLog][ProposedTransaction] pairs with no header or counts. [name] is
+// used in diagnostics only.
+std::expected<EventBlockPairs, std::string>
+parse_events_file_pairs(std::span<const uint8_t> bytes, std::string_view name);
 
 // Reads back a finalized events file, which is a flat sequence of
 // [TxEventLog][ProposedTransaction] pairs.
