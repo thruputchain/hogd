@@ -78,7 +78,7 @@ public:
   CoordWrapper(uint16_t port)
     : coord_client_([port] {
         return make_srpc_client<DbSched1>(x23::HostPort{"localhost", port},
-                                          false);
+                                          /*retry=*/false);
       }())
   {}
 
@@ -105,7 +105,7 @@ private:
 
   static client_t connect_to_event_sched_server(uint16_t port)
   {
-    auto server_addr = x23::HostPort{"localhost", port}.to_addr(true);
+    auto server_addr = x23::HostPort{"localhost", port}.to_addr(/*dns=*/true);
     if (!server_addr) {
       panic("Failed to connect to event server");
     }
