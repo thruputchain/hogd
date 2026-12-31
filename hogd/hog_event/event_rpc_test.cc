@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <source_location>
 #include <span>
 #include <string>
@@ -48,7 +49,8 @@
 #include "hogd/hog_mempool/registration.h"
 #include "hogd/hog_mempool/rpc_from_event.h"
 #include "hogd/version.h"
-#include "hogd/xdr/event_pair_codec.h"
+#include "hogd/xdr/encoded_tx_event_test_util.h"
+#include "hogd/xdr/encoded_tx_event_view.h"
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
 #include "indexer_payload_validation.h"
@@ -1244,6 +1246,20 @@ TEST_F(EventRpcTest, BasicUsage)
                 {})(),
             RPCError::kRPCNone);
   EXPECT_EQ(mempool_rpc.eventsched_abandon_block(1)(), RPCError::kRPCNone);
+}
+
+TEST(EncodedTxEventView, SerializesAsTheEncodedTxEvent)
+{
+  const ProposedTransaction body = make_body(1);
+  const TxEventLog event = make_event(body, 1);
+  const EncodedTxEvent expected{
+      .pair = {std::from_range, x23::serialize(event, body)},
+      .event_log_length = static_cast<uint32_t>(x23::serialize(event).size()),
+      .nondeterministic_data_length = static_cast<uint32_t>(
+          x23::serialize(body.nondeterministic_proposal_data).size()),
+  };
+  EXPECT_EQ(x23::serialize(EncodedTxEventView(event, body)),
+            x23::serialize(expected));
 }
 
 TEST_F(EventRpcTest, EmitRejectsLengthsThatDoNotFit)

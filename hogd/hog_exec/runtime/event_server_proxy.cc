@@ -8,7 +8,7 @@
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/common/status.h"
-#include "hogd/xdr/event_pair_codec.h"
+#include "hogd/xdr/encoded_tx_event_view.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
@@ -87,8 +87,7 @@ EventServerProxy::emit_event(BlockID block_id, TransactionID tx_id,
                              ProposedTransaction const &proposed_tx,
                              OutboundMessageBatch const &outbound_messages)
 {
-  const EncodedTxEvent event =
-      EventPairCodec::encode(tx_event_log, proposed_tx);
+  const EncodedTxEventView event(tx_event_log, proposed_tx);
   auto r = co_await client_.eventexecutor_emit_event(block_id, tx_id, event,
                                                      outbound_messages);
   co_return rpc_status("emit_event", r);

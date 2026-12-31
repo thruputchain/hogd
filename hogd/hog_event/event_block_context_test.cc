@@ -26,7 +26,7 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/init.h"
-#include "hogd/xdr/event_pair_codec.h"
+#include "hogd/xdr/encoded_tx_event_test_util.h"
 #include "hogd/xdr/indexer_payload_validation.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"

@@ -42,7 +42,7 @@
 #include "hogd/hog_indexer/recent_tx_failure_cache.h"
 #include "hogd/metrics/health.h"
 #include "hogd/version.h"
-#include "hogd/xdr/event_pair_codec.h"
+#include "hogd/xdr/encoded_tx_event_test_util.h"
 #include "hogd/xdr/indexer_payload_validation.h"
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"

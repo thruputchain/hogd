@@ -34,7 +34,6 @@
 #include "hogd/base/os.h"
 #include "hogd/base/perthread.h"
 #include "hogd/base/types.h"
-#include "hogd/xdr/event_pair_codec.h"
 #include "hogd/xdr/events_hasher.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
@@ -151,7 +150,6 @@ EventBlockContext::add_event(const EncodedTxEvent &event,
   // only ever flushed between calls, so a flushed chunk always holds whole
   // pairs, which is what keeps each body associated with its event even though
   // chunks from different threads interleave in the file (#2826).
-  assert(EventPairCodec::lengths_fit(event));
   const std::span<const uint8_t> pair(event.pair);
   events_hasher_->add(pair.first(event.event_log_length),
                       pair.last(event.nondeterministic_data_length));
