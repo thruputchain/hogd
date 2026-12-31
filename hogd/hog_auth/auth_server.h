@@ -1,12 +1,15 @@
 #pragma once
 
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "address_auth.hh"
 #include "auth_card.hh"
@@ -46,10 +49,13 @@ public:
   static constexpr size_t kMaxLookupBatchesInFlight = 4;
 
   // [max_key_changes_per_chunk] is a test seam; production uses the default.
-  explicit AuthServer(dbauth_client_t &&dbauth_client, NetworkHash network_hash,
-                      int bucket_size = 1'048'576,
-                      size_t max_key_changes_per_chunk = kMaxKeyChangesPerChunk)
+  explicit AuthServer(
+      dbauth_client_t &&dbauth_client, NetworkHash network_hash,
+      int bucket_size = 1'048'576,
+      size_t max_key_changes_per_chunk = kMaxKeyChangesPerChunk,
+      std::chrono::milliseconds snapshot_wait_timeout = std::chrono::seconds(5))
     : auth_data_cache_(bucket_size), dbauth_client_(std::move(dbauth_client)),
+      snapshot_wait_timeout_(snapshot_wait_timeout),
       network_hash_(network_hash),
       max_key_changes_per_chunk_(max_key_changes_per_chunk)
   {}
@@ -69,10 +75,11 @@ public:
                       std::span<const SignedTransaction> txs,
                       size_t max_parallelism = 1);
   bool stage_snapshot_auth(BlockID id, BlockID parent, KeyChangeChunk chunk);
-  void discard_snapshot_auth(BlockID id);
+  void discard_snapshot_auth(BlockID id, BlockHeight height);
 
   x23::Async<AuthErrorCodeBatch>
-  verify_snapshot_transactions(BlockID tip, BlockID parent,
+  verify_snapshot_transactions(BlockHeight tip_height, BlockID tip,
+                               BlockID parent,
                                std::span<const SignedTransaction> txs);
   x23::Async<AuthErrorCode> verify_batch(BlockHeight height,
                                          SignedTransactionBatch txs);
@@ -171,8 +178,28 @@ private:
                        SipHash24Hasher>
         changes;
   };
-  // Complete layers are immutable. Verification pins them outside the lock.
-  x23::MVar<std::unordered_map<BlockID, std::shared_ptr<Snapshot>>> snapshots_;
+  struct SnapshotWait {
+    x23::CoroFutex<uint64_t> generation{0};
+    BlockID missing{};
+    void wake();
+    static x23::Detached expire(std::weak_ptr<SnapshotWait> waiter,
+                                std::chrono::milliseconds timeout);
+  };
+
+  struct SnapshotCache {
+    std::unordered_map<BlockID, std::shared_ptr<Snapshot>> layers;
+    // An abandon can outrun the first chunk of a block.
+    std::unordered_map<BlockID, BlockHeight> discarded;
+    std::unordered_set<std::shared_ptr<SnapshotWait>> waiters;
+    void discard(BlockID id, BlockHeight height);
+    void advance(BlockHeight height);
+  };
+  x23::MVar<SnapshotCache> snapshots_;
+  const std::chrono::milliseconds snapshot_wait_timeout_;
+
+  using SnapshotPath = std::vector<std::shared_ptr<const Snapshot>>;
+  x23::Async<AuthStatus<SnapshotPath>>
+  wait_for_snapshot(BlockHeight tip_height, BlockID tip, BlockID parent);
 
   // When initializing from an empty cache: whichever register_auth_data_updates
   // call arrives first will swap the current height to kInitializing.  Any
