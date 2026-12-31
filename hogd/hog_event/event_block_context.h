@@ -20,6 +20,7 @@
 
 #include "event.hh"
 #include "event_outbox_internal.hh"
+#include "event_rpc.hh"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/perthread.h"
 #include "hogd/base/string.h"
@@ -227,14 +228,12 @@ public:
   // was not called). Events must only be emitted while an executor handle is
   // held.
   //
-  // Keep [body] paired with its event log for the durable indexer outbox. Its
-  // nondeterministic proposal data, but not its signature wrapper, is hashed
-  // into the events hash.
+  // [event]'s lengths must fit its pair, which goes to the events file as it
+  // is.
   //
   // [outbound] is the transaction's outbound messages, for the block's
   // outbound tree, which finish_file() writes beside the events file.
-  x23::MaybeAsync<bool> add_event(const TxEventLog &event,
-                                  const ProposedTransaction &body,
+  x23::MaybeAsync<bool> add_event(const EncodedTxEvent &event,
                                   std::span<const OutboundMessage> outbound);
   // ProposalHeader::events_hash, over every event add_event() was given.
   EventsHash get_events_hash();

@@ -35,6 +35,7 @@
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/hog_event/indexer_outbox.h"
 #include "hogd/version.h"
+#include "hogd/xdr/event_pair_codec.h"
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
 #include "indexer_payload_validation.h"
@@ -1855,8 +1856,8 @@ TEST_F(IndexerOutboxTest, EventRootMatchesEventBlockContext)
       dir_.directory(), 100,
       EventBlockContext::create_events_file(dir_.directory(), 100));
   context.executor_open_block();
-  ASSERT_TRUE(context.add_event(event_a, body_a, {})());
-  ASSERT_TRUE(context.add_event(event_b, body_b, {})());
+  ASSERT_TRUE(context.add_event(EventPairCodec::encode(event_a, body_a), {})());
+  ASSERT_TRUE(context.add_event(EventPairCodec::encode(event_b, body_b), {})());
   context.executor_close_block();
   context.finish_file_write()();
   const SHA256Hash production_root = context.get_events_hash();

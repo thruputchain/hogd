@@ -27,12 +27,14 @@
 #include <version>
 
 #include "event.hh"
+#include "event_rpc.hh"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
 #include "hogd/base/perthread.h"
 #include "hogd/base/types.h"
+#include "hogd/xdr/event_pair_codec.h"
 #include "hogd/xdr/events_hasher.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
@@ -134,8 +136,7 @@ EventBlockContext::extract_data()
 }
 
 x23::MaybeAsync<bool>
-EventBlockContext::add_event(const TxEventLog &event,
-                             const ProposedTransaction &body,
+EventBlockContext::add_event(const EncodedTxEvent &event,
                              std::span<const OutboundMessage> outbound)
 {
   if (open_executor_handles_.load(std::memory_order_acquire) == 0) {
@@ -150,17 +151,10 @@ EventBlockContext::add_event(const TxEventLog &event,
   // only ever flushed between calls, so a flushed chunk always holds whole
   // pairs, which is what keeps each body associated with its event even though
   // chunks from different threads interleave in the file (#2826).
-  static PerThread<x23::Buf> pair_buf;
-  pair_buf->resize_uninitialized(0);
-  auto status = x23::try_serialize_to(&*pair_buf, event, body);
-  CHECK(status.has_value());
-
-  // The nondeterministic data is the body's last field, so the hashed parts are
-  // the two ends of the pair.
-  const std::span<const uint8_t> pair(*pair_buf);
-  events_hasher_->add(pair.first(x23::xdr_size(event)),
-                      pair.last(
-                          x23::xdr_size(body.nondeterministic_proposal_data)));
+  assert(EventPairCodec::lengths_fit(event));
+  const std::span<const uint8_t> pair(event.pair);
+  events_hasher_->add(pair.first(event.event_log_length),
+                      pair.last(event.nondeterministic_data_length));
 
   // Before write_event: the caller's messages may not outlive this call's
   // return. A message the block already has adds nothing to the tree.
@@ -168,8 +162,8 @@ EventBlockContext::add_event(const TxEventLog &event,
     outbound_tree_->insert(message);
   }
 
-  // write_event() copies pair_buf into this thread's staging buffer before it
-  // returns, so pair_buf is free for reuse whichever arm comes back.
+  // write_event() copies the pair into this thread's staging buffer before it
+  // returns, so the caller may free it whichever arm comes back.
   auto written = write_event(pair);
   if (written.has_value()) {
     return true;
