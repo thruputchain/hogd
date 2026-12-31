@@ -21,6 +21,7 @@ class HogDbDAO;
 // interact through ChangeSet's public API.
 class ChangeSet {
   friend class HogDbDAO;
+  friend class RAMDB;
   ChangeSet(HogDbDAO *dao, bool compute_hash);
 
 public:

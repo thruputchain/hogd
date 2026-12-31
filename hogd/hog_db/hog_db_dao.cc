@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -22,6 +23,7 @@
 #include "contract.hh"
 #include "db_sched.hh"
 #include "hogd/base/log.h"
+#include "hogd/crypto/crypto.h"
 #include "hogd/crypto/lthash16.h"
 #include "hogd/hog_db/item_lock/retrocausal_queue_lock.h"
 #include "hogd/ramdb/db_status.h"
@@ -49,6 +51,56 @@
 #include "x23/vec.h"
 
 namespace hogd {
+
+struct RAMDB::Layer {
+  // apply() consumes the change vectors. Keep their backing arenas alive
+  // and index copies of the spans so children can finish reading across it.
+  std::shared_ptr<ChangeSet> owner;
+  struct KeyHash {
+    size_t operator()(std::string_view key) const
+    {
+      return SipHash24::get_default()(std::as_bytes(std::span(key)));
+    }
+  };
+  std::unordered_map<std::string_view, MaterializedChange, KeyHash> rows;
+
+  static std::string_view key(std::span<const std::byte> k)
+  {
+    return {reinterpret_cast<const char *>(k.data()), k.size()};
+  }
+};
+
+std::shared_ptr<const RAMDB::Layer>
+RAMDB::index(std::shared_ptr<ChangeSet> changes)
+{
+  auto layer = std::make_shared<Layer>();
+  layer->owner = changes;
+  auto lock = changes->changes_.lock_threads();
+  changes->changes_.for_each(lock, [&](const auto &part) {
+    for (const auto &row : part) {
+      const auto [_, inserted] =
+          layer->rows.emplace(Layer::key(row.key()), row);
+      CHECK(inserted);
+    }
+  });
+  return layer;
+}
+
+HogDbStatus<DBItem>
+RAMDB::lookup(std::span<const std::byte> key)
+{
+  for (const auto &layer : layers_) {
+    auto it = layer->rows.find(Layer::key(key));
+    if (it == layer->rows.end())
+      continue;
+    const auto &row = it->second;
+    if (row.op == MaterializedChange::Op::kRemove)
+      return HogDbError(HogDbCode::kNotFound);
+    return DBItem{row.type,
+                  OwningSpan<const std::byte>(row.value(), [keep = layer] {})};
+  }
+  return base_->get(key);
+}
 
 namespace {
 
