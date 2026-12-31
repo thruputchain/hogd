@@ -69,7 +69,6 @@ target_link_libraries(protocol INTERFACE crypto_interface)
 
 add_library(
   indexer_payload_validation STATIC
-  event_pair_codec.cc
   indexer_payload_validation.cc
 )
 target_link_libraries(

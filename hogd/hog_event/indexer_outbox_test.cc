@@ -35,7 +35,7 @@
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/hog_event/indexer_outbox.h"
 #include "hogd/version.h"
-#include "hogd/xdr/event_pair_codec.h"
+#include "hogd/xdr/encoded_tx_event_test_util.h"
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
 #include "indexer_payload_validation.h"
