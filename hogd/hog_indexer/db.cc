@@ -1306,10 +1306,6 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
 
   const BlockHeight height =
       block.payload.consensus_value.proposal_header.block_height;
-  if (height < 0) {
-    return apply_failure(IndexerBlockApplyOutcome::IndexerBlockContentConflict,
-                         "committed block height is negative");
-  }
   if (height < durable_progress_->origin.first_height) {
     return apply_failure(IndexerBlockApplyOutcome::IndexerBlockContentConflict,
                          "committed block predates the current outbox epoch");
@@ -1431,17 +1427,7 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
     // atomic batch changes; per-transaction event sequence is preserved.
     std::vector<ContractRow> contract_rows;
     size_t row_count = events.size(); // One root record per transaction.
-    if (row_count > contract_rows.max_size()) {
-      return apply_failure(
-          IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-          "committed block has too many index rows");
-    }
     for (const auto &event_log : events) {
-      if (event_log.events.size() > contract_rows.max_size() - row_count) {
-        return apply_failure(
-            IndexerBlockApplyOutcome::IndexerBlockInternalFailure,
-            "committed block has too many index rows");
-      }
       row_count += event_log.events.size();
     }
     contract_rows.reserve(row_count);
