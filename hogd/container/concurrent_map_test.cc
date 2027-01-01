@@ -699,6 +699,41 @@ TEST(ConcurrentMap, SkipDestructorsNeverDestroysValues)
   EXPECT_EQ(skipped_destroy_count.load(std::memory_order_relaxed), 0);
 }
 
+// A map that destroys its values skips them in a destructive walk asked to,
+// and still destroys them however else it is disposed of.
+TEST(ConcurrentMap, DestructiveWalkCanSkipDestructors)
+{
+  using map_t = counting_map_t<SkippedValue<2>, ValueDisposal::kDestroy>;
+  constexpr size_t kBuckets = 64;
+  constexpr int kNumEntries = 200;
+
+  skipped_destroy_count.store(0, std::memory_order_relaxed);
+  {
+    map_t map(kBuckets);
+    for (int i = 0; i < kNumEntries; i++) {
+      ASSERT_NE(map.insert_or_get(i, i), nullptr);
+    }
+    std::atomic<int> visited{0};
+    map.for_each_parallel_destructive_among_workers<
+        ValueDisposal::kSkipDestructors>(
+        [&](std::pair<const int &, SkippedValue<2> &> kv) {
+          EXPECT_EQ(kv.first, kv.second.v);
+          visited.fetch_add(1, std::memory_order_relaxed);
+        });
+    EXPECT_EQ(visited.load(), kNumEntries);
+  }
+  EXPECT_EQ(skipped_destroy_count.load(std::memory_order_relaxed), 0);
+
+  {
+    map_t map(kBuckets);
+    for (int i = 0; i < kNumEntries; i++) {
+      ASSERT_NE(map.insert_or_get(i, i), nullptr);
+    }
+  }
+  map_t::wait_for_background_recycling();
+  EXPECT_EQ(skipped_destroy_count.load(std::memory_order_relaxed), kNumEntries);
+}
+
 // The head array is zeroed rather than walked, so a map that reuses it must
 // find no trace of the previous map's entries, however that map was disposed
 // of.

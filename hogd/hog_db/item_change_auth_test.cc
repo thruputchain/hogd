@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <utility>
+#include <vector>
 
 #include "address_auth.hh"
 #include "auth_claim.hh"
@@ -80,10 +82,13 @@ protected:
                                  }};
   }
 
-  // An ItemLock snapshot whose committed auth row is base_data_.
-  std::pair<int128_t, ItemLockCacheData> snapshot() const
+  // An ItemLock snapshot whose committed auth row is base_data_. The lock
+  // borrows the row, as from a BlockTX.
+  std::pair<int128_t, ItemLockCacheData> snapshot()
   {
-    return {0, ItemLockCacheData::from_auth_row(base_data_)};
+    auto cache = ItemLockCacheData::from_auth_row(base_data_);
+    rows_.push_back(cache.take_cached_auth_row());
+    return {0, std::move(cache)};
   }
 
   // Commits [change] on a lock over base_data_, and checks that the lock and
@@ -95,6 +100,8 @@ protected:
     ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &change,
                                             make_dummy_context(cost_model_))
                     .has_value());
+    // An exclusive lock has no state until it commits.
+    EXPECT_EQ(lock.owns_nothing(), change.is_exclusive());
 
     auto *probe = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
     ASSERT_TRUE(lock.commit_change(std::move(change),
@@ -106,12 +113,14 @@ protected:
     EXPECT_GE(used, lock_and_row);
     EXPECT_LT(used, lock_and_row + alignof(AuthLock));
 
+    EXPECT_TRUE(lock.owns_nothing());
     auto const *inner = lock.get_inner<PointerLock<AuthLock>>();
     ASSERT_NE(inner, nullptr);
     EXPECT_EQ(inner->get()->written_row(), expected);
   }
 
   AddressAuthData base_data_;
+  std::vector<std::unique_ptr<const AddressAuthData>> rows_;
   StorageCostModel cost_model_ = StorageCostModel(StorageCostModelXdr{
       .ext = ExtensionPoint(0),
       .base_data_item_cost = 1000,

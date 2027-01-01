@@ -110,6 +110,9 @@ BlockTX::get_snapshot_cost_and_cache_data(const ItemKey &key)
 
     return std::make_pair(0, ItemLockCacheData::from_none());
   }
+  if (auto &cache = snapshot_cost->second; cache.is_cached_auth_row()) {
+    snapshot_auth_rows_->push_back(cache.take_cached_auth_row());
+  }
   return std::move(*snapshot_cost);
 }
 
@@ -340,8 +343,12 @@ BlockTX::commit(WorkerPool &pool) noexcept
   // Extract auth/balance data (parallel destructive, no DAO writes).
   PerThread<KeyChangeBatch> key_changes;
 
-  item_locks_.for_each_parallel_destructive_among_workers(
+  // Every transaction has committed or aborted, so no lock owns anything. A
+  // block that never commits destroys its locks: a failed commit leaves some.
+  item_locks_.for_each_parallel_destructive_among_workers<
+      ValueDisposal::kSkipDestructors>(
       [&key_changes](std::pair<const ItemKey &, const ItemLock &> v) {
+        CHECK(v.second.owns_nothing());
         if (!v.second.is_finalized()) {
           return;
         }

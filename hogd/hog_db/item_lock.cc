@@ -604,6 +604,23 @@ ItemLock::prepare_lock_contents(const ItemChange *after, const LockContext &ctx,
   panic("unsupported change type");
 }
 
+bool
+ItemLock::owns_nothing() const
+{
+  return std::visit(
+      [](auto const &contents) {
+        if constexpr (requires { contents.owns_nothing(); }) {
+          return contents.owns_nothing();
+        }
+        else {
+          static_assert(std::is_trivially_destructible_v<
+                        std::decay_t<decltype(contents)>>);
+          return true;
+        }
+      },
+      lock_contents_);
+}
+
 void
 ItemLock::reset_lock_contents(std::unique_lock<x23::TestLock> const &ul)
 {
