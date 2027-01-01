@@ -1,9 +1,5 @@
 #pragma once
 
-#include <cstddef>
-#include <utility>
-
-#include "hogd/base/span.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
@@ -14,9 +10,7 @@ namespace hogd {
 
 class BytestringLock {
 public:
-  BytestringLock(OwningSpan<const std::byte> bytestring)
-    : bytestring_(std::move(bytestring))
-  {}
+  explicit BytestringLock(const Bytes &bytestring) : bytestring_(bytestring) {}
 
   using change_type = Bytes;
 
@@ -30,14 +24,14 @@ public:
   int128_t get_storage_cost_of_committed_value(
       const StorageCostModel *cost_model) const noexcept
   {
-    return cost_model->get_bytestring_cost(bytestring_.size());
+    return cost_model->get_bytestring_cost(bytestring_.value_view().size());
   }
 
   int128_t commit_change(bool did_finalize, int128_t snapshot_cost,
                          Bytes & /*unused*/, const LockContext &ctx) const
   {
     if (did_finalize) {
-      return ctx.cost_model->get_bytestring_cost(bytestring_.size()) -
+      return get_storage_cost_of_committed_value(ctx.cost_model) -
              snapshot_cost;
     }
     return 0;
@@ -47,7 +41,7 @@ public:
                                             ChangeSet &changes) const;
 
 private:
-  const OwningSpan<const std::byte> bytestring_;
+  const Bytes bytestring_;
 };
 
 static_assert(item_lock<BytestringLock>);

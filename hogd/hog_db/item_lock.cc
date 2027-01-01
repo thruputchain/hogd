@@ -495,7 +495,9 @@ ItemLock::prepare_lock_contents(const ItemChange *after,
   CHECK(ul.owns_lock());
 
   if (after->is_bytes()) {
-    lock_contents_.emplace<BytestringLock>(after->to_bytes());
+    auto const *bytes = after->get_inner<Bytes>();
+    CHECK_PTR(bytes);
+    lock_contents_.emplace<BytestringLock>(*bytes);
     return;
   }
 
