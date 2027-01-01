@@ -108,8 +108,7 @@ try_move_native_tokens_to_already_scheduled_group(
   return true;
 }
 
-// Writes one record of a run of native-token ages to the database. The position
-// goes unused: the database applies each record as its own write pass.
+// Each age record can be applied independently.
 struct WriteNativeTokenAgeRecord {
   db_sched_client_t *client;
 
@@ -173,12 +172,13 @@ Scheduler::write_dirty_native_token_ages_to_db()
   if (parts.empty()) {
     co_return;
   }
-  // A failed write is fatal, so the marks cleared above are never silently
-  // lost.
-  ChunkRunSender sender(parts, max_native_token_ages_per_record_,
-                        WriteNativeTokenAgeRecord{.client =
-                                                      db_sched_client_.get()});
-  if (auto status = co_await sender.try_send(); !status) {
+  // Commits share this connection. Keep at most one 104 KiB age payload
+  // ahead of them, even when a flush covers many accounts.
+  constexpr size_t kMaxAgesPerWrite = 1024;
+  ChunkRunSender sender(
+      parts, std::min(kMaxAgesPerWrite, max_native_token_ages_per_record_),
+      WriteNativeTokenAgeRecord{.client = db_sched_client_.get()});
+  if (auto status = co_await sender.try_send(/*max_in_flight=*/1); !status) {
     panic("writing native-token ages to the database failed: {}",
           status.error());
   }
