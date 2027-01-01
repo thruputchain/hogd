@@ -258,7 +258,9 @@ public:
       std::shared_ptr<TxValue> tx_value;
       {
         const auto [tx_value_ptr, lock] = txs_by_body_.find(tx_hash);
-        CHECK_PTR(tx_value_ptr);
+        // An earlier commit may have evicted a peer's cached signing.
+        if (!tx_value_ptr)
+          continue;
         tx_value = *tx_value_ptr;
       }
 

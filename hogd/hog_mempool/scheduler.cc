@@ -1651,7 +1651,9 @@ Scheduler::remove_from_scheduler(x23::span<const TransactionHash> tx_hashes)
             {
               const auto [tx_value_ptr, txs_lock] =
                   scheduler.txs_by_body_.find(tx_hash);
-              CHECK_PTR(tx_value_ptr);
+              // A closed peer block can outlive its admission cache entry.
+              if (!tx_value_ptr)
+                continue;
               tx_value = *tx_value_ptr;
             }
 

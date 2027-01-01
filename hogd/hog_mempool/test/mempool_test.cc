@@ -3641,9 +3641,7 @@ TEST(Mempool, UnknownParentBlockReleasesValidationGate)
   EXPECT_EQ(res_commit, SchedulerCommitOutcome::SchedulerCommitOK);
 }
 
-// A block two heights above the tip answers UnknownParentBlock at once,
-// rather than wait for its parent.
-TEST(Mempool, ValidationAboveTheTipIsUnknownParentWithoutWaiting)
+TEST(Mempool, ValidationRejectsHeightGapAbovePendingParent)
 {
   MempoolTestInfra server;
 
@@ -3655,7 +3653,7 @@ TEST(Mempool, ValidationAboveTheTipIsUnknownParentWithoutWaiting)
   ASSERT_EQ(res_nominate.outcome(),
             SchedulerProposalOutcome::SchedulerProposalOK);
   Proposal above = res_nominate.proposed_block().proposal;
-  above.header.block_height = db_tip.value.proposal_header.block_height + 2;
+  above.header.block_height = db_tip.value.proposal_header.block_height + 3;
 
   auto res_validate =
       validate_block(server.mempool_coord_rpc(),
@@ -6475,6 +6473,121 @@ TEST(Mempool, ProducesThreeNonemptyHeightsBeforeAnyCommit)
   EXPECT_EQ(server.auth_checks().speculative.load(), 0UL);
 }
 
+TEST(Mempool, MixedParentsSurviveOrderedCommit)
+{
+  MempoolTestInfra server;
+  auto &rpc = server.mempool_coord_rpc();
+  const auto base = rpc.schedcoord_get_tip()().db_tip();
+  fib_client_t fib(MempoolTestInfra::kAccountAddresses[0]);
+  constexpr std::array peer{false, true, true, false, true, false, true};
+  const auto txs = generate_unsigned_txs(fib, peer.size());
+  std::vector<DbTip> chain{base};
+  std::vector<SchedulerProposedBlock> proposals;
+  const auto initial = server.auth_checks().committed.load();
+  for (size_t i = 0; i < peer.size(); ++i) {
+    SCOPED_TRACE(i);
+    rpc.schedulercoord_submit_unvetted(
+        t_to_parallel_batch(SignedTransactionBatch{txs[i]})())();
+    auto result =
+        propose_block(server, chain.back(), {.block_timepoint = 10 + i});
+    ASSERT_EQ(result.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+    const auto &local =
+        proposals.emplace_back(std::move(result.proposed_block()));
+    ASSERT_EQ(nominated_hashes(local.proposal),
+              SignedTransactionHashBatch{sha256(txs[i])});
+    DbTip next{.id = local.block_id,
+               .value = consensus_value(chain.back(), local.proposal)};
+    if (peer[i]) {
+      // Keep the peer copy as the only way to reach the next height.
+      auto validation = validate_block(rpc, chain.back().id, local.proposal);
+      ASSERT_EQ(validation.outcome(),
+                SchedulerValidationOutcome::SchedulerValidationOK);
+      next.id = validation.block().block_id;
+      rpc.schedulercoord_discard_block(local.block_id)();
+      EXPECT_TRUE(server.db_context().is_snapshot_read_stale(local.block_id));
+    }
+    chain.push_back(std::move(next));
+    EXPECT_EQ(rpc.schedcoord_get_tip()().db_tip(), base);
+    EXPECT_EQ(server.db_context().get_tip().id, base.id);
+  }
+  EXPECT_EQ(rpc.schedulercoord_commit_block(chain[2].id, chain[2].value)(),
+            SchedulerCommitOutcome::SchedulerCommitBlockNotFound);
+  for (size_t i = 0; i < peer.size(); ++i) {
+    SCOPED_TRACE(i);
+    if (!peer[i]) {
+      auto retry = propose_block(server, chain[i], {.block_timepoint = 10 + i});
+      ASSERT_EQ(retry.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+      EXPECT_EQ(retry.proposed_block(), proposals[i]);
+    }
+    const auto &winner = chain[i + 1];
+    ASSERT_EQ(rpc.schedulercoord_commit_block(winner.id, winner.value)(),
+              SchedulerCommitOutcome::SchedulerCommitOK);
+    EXPECT_EQ(rpc.schedcoord_get_tip()().db_tip().value, winner.value);
+  }
+  EXPECT_EQ(rpc.scheduler()->tx_cache_size(), 0UL);
+  EXPECT_EQ(server.auth_checks().committed.load() - initial, txs.size());
+  EXPECT_EQ(server.auth_checks().speculative.load(), 0UL);
+}
+
+TEST(Mempool, ValidatedForkKeepsOnlyWinningDescendants)
+{
+  MempoolTestInfra server;
+  auto &rpc = server.mempool_coord_rpc();
+  auto base = rpc.schedcoord_get_tip()().db_tip();
+  fib_client_t fib(MempoolTestInfra::kAccountAddresses[0]);
+  const auto txs = generate_unsigned_txs(fib, 3);
+  std::vector<DbTip> local{base}, peer{base};
+  std::vector<Proposal> proposals;
+  for (const auto &tx : txs) {
+    rpc.schedulercoord_submit_unvetted(
+        t_to_parallel_batch(SignedTransactionBatch{tx})())();
+    auto result = propose_block(server, local.back());
+    ASSERT_EQ(result.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+    const auto &block = result.proposed_block();
+    const auto &proposal = proposals.emplace_back(block.proposal);
+    local.push_back({.id = block.block_id,
+                     .value = consensus_value(local.back(), proposal)});
+    auto validated = validate_block(rpc, peer.back().id, proposal);
+    ASSERT_EQ(validated.outcome(),
+              SchedulerValidationOutcome::SchedulerValidationOK);
+    peer.push_back(
+        {.id = validated.block().block_id, .value = local.back().value});
+  }
+
+  auto sibling = validate_block(rpc, peer[1].id, proposals[1]);
+  ASSERT_EQ(sibling.outcome(),
+            SchedulerValidationOutcome::SchedulerValidationOK);
+  auto grandchild = validate_block(rpc, sibling.block().block_id, proposals[2]);
+  ASSERT_EQ(grandchild.outcome(),
+            SchedulerValidationOutcome::SchedulerValidationOK);
+  rpc.schedulercoord_discard_block(sibling.block().block_id)();
+  EXPECT_TRUE(
+      server.db_context().is_snapshot_read_stale(grandchild.block().block_id));
+  EXPECT_EQ(
+      validate_block(rpc, sibling.block().block_id, proposals[2]).outcome(),
+      SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock);
+  auto bad = peer[1].value;
+  bad.prev_hash[0] ^= 1;
+  EXPECT_EQ(rpc.schedulercoord_commit_block(peer[1].id, bad)(),
+            SchedulerCommitOutcome::SchedulerCommitInvalidConsensusValue);
+  ASSERT_EQ(rpc.schedulercoord_commit_block(peer[1].id, peer[1].value)(),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  EXPECT_TRUE(server.db_context().is_snapshot_read_stale(local.back().id));
+  EXPECT_EQ(rpc.schedulercoord_commit_block(local[2].id, local[2].value)(),
+            SchedulerCommitOutcome::SchedulerCommitBlockNotFound);
+  EXPECT_EQ(rpc.scheduler()->size(), 2UL);
+  const auto child = propose_block(server, peer.back());
+  ASSERT_EQ(child.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_TRUE(nominated_hashes(child.proposed_block().proposal).empty());
+  EXPECT_EQ(rpc.scheduler()->size(), 0UL);
+  for (size_t i = 2; i < peer.size(); ++i) {
+    ASSERT_EQ(rpc.schedulercoord_commit_block(peer[i].id, peer[i].value)(),
+              SchedulerCommitOutcome::SchedulerCommitOK);
+  }
+  EXPECT_EQ(commit_block(server, peer.back(), child.proposed_block()),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+}
+
 TEST(Mempool, DiscardSuffixAndReplaceHeadRestoreReservations)
 {
   MempoolTestInfra server;
@@ -6551,6 +6664,78 @@ threshold_change_txs(MempoolTestInfra &server)
   return txs;
 }
 } // namespace
+
+TEST(Mempool, ValidationChecksOnlyTheSelectedFork)
+{
+  MempoolTestInfra server;
+  auto &rpc = server.mempool_coord_rpc();
+  const auto txs = threshold_change_txs(server);
+  const auto base = rpc.schedcoord_get_tip()().db_tip();
+  auto empty = propose_block(server, base);
+  ASSERT_EQ(empty.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  auto unchanged =
+      validate_block(rpc, base.id, empty.proposed_block().proposal);
+  ASSERT_EQ(unchanged.outcome(),
+            SchedulerValidationOutcome::SchedulerValidationOK);
+  rpc.schedulercoord_discard_block(empty.proposed_block().block_id)();
+
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+  const auto root = propose_block(server, base, {.block_timepoint = 10});
+  ASSERT_EQ(root.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  const auto &first = root.proposed_block();
+  auto changed = validate_block(rpc, base.id, first.proposal);
+  ASSERT_EQ(changed.outcome(),
+            SchedulerValidationOutcome::SchedulerValidationOK);
+  const DbTip parent{.id = first.block_id,
+                     .value = consensus_value(base, first.proposal)};
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[2]})())();
+  const auto child = propose_block(server, parent, {.block_timepoint = 11});
+  ASSERT_EQ(child.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  const auto &proposal = child.proposed_block().proposal;
+  auto weak = txs[2];
+  weak.signatures.pop_back();
+  rpc.schedulercoord_submit_vetted(ValidatorID{},
+                                   t_to_parallel_batch(
+                                       SignedTransactionBatch{weak})())();
+  SchedulerValidationInput input{
+      .network_hash = proposal.header.network_hash,
+      .block_height = proposal.header.block_height,
+      .context = {.block_timepoint = 9},
+      .transactions = proposal.transactions,
+  };
+  const auto before = server.auth_checks().speculative.load();
+  EXPECT_EQ(rpc.schedulercoord_validate_block(parent.id, input)().outcome(),
+            SchedulerValidationOutcome::SchedulerValidationInvalid);
+  input.context.block_timepoint = 11;
+  input.transactions.signed_hash =
+      t_to_parallel_batch(SignedTransactionHashBatch{sha256(weak)})();
+  auto ok =
+      rpc.schedulercoord_validate_block(unchanged.block().block_id, input)();
+  ASSERT_EQ(ok.outcome(), SchedulerValidationOutcome::SchedulerValidationOK);
+  EXPECT_EQ(server.auth_checks().speculative.load(), before);
+  for (const auto id : {parent.id, changed.block().block_id}) {
+    EXPECT_EQ(rpc.schedulercoord_validate_block(id, input)().outcome(),
+              SchedulerValidationOutcome::SchedulerValidationInvalid);
+  }
+  EXPECT_EQ(server.auth_checks().speculative.load() - before, 2UL);
+  server.auth_checks().truncate_next_reply = true;
+  EXPECT_EQ(validate_block(rpc, changed.block().block_id, proposal).outcome(),
+            SchedulerValidationOutcome::SchedulerValidationDbFailed);
+  auto winner = validate_block(rpc, changed.block().block_id, proposal);
+  ASSERT_EQ(winner.outcome(),
+            SchedulerValidationOutcome::SchedulerValidationOK);
+  ASSERT_EQ(rpc.schedulercoord_commit_block(changed.block().block_id,
+                                            parent.value)(),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  rpc.wait_for_block_commit(first.proposal.header.block_height)();
+  EXPECT_TRUE(server.db_context().is_snapshot_read_stale(ok.block().block_id));
+  EXPECT_EQ(rpc.schedulercoord_commit_block(winner.block().block_id,
+                                            consensus_value(parent,
+                                                            proposal))(),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+}
 
 TEST(Mempool, ExtendsValidatedParentBeforeCommit)
 {
