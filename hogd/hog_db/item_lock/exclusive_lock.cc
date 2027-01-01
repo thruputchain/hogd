@@ -30,8 +30,7 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
   // but I do not want to mess storage accounting inside ItemChange yet
 
   if (after->is_bytes()) {
-    // Read the size in place rather than via to_bytes(), which would copy
-    // the whole bytestring just to measure it.
+    // Read the size in place to avoid copying the whole bytestring.
     auto const *bytes = after->get_inner<Bytes>();
     CHECK_PTR(bytes);
     return ctx.cost_model->get_bytestring_cost(bytes->value_view().size());

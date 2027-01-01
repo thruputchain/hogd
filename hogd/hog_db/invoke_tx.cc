@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstddef>
 #include <expected>
 #include <iterator>
 #include <optional>
@@ -17,7 +16,6 @@
 #include "db_conflict.hh"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
-#include "hogd/base/span.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/block_tx.h"
@@ -59,20 +57,6 @@ InvokeTX::read_nnint128(const ItemKey &key)
   if (!ret)
     return HogDbError(HogDbCode::kTypeMismatch);
   return *ret;
-}
-
-HogDbStatus<OwningSpan<const std::byte>>
-InvokeTX::read_bytes(const ItemKey &key)
-{
-  const ItemChange *change = read_change(key);
-  if (!change)
-    return block_.get().get_db().read_bytes(key);
-  if (change->is_deletion())
-    return HogDbError(HogDbCode::kNotFound);
-  OwningSpan<const std::byte> ret = change->to_bytes();
-  if (!ret)
-    return HogDbError(HogDbCode::kTypeMismatch);
-  return ret;
 }
 
 HogDbStatus<Balance>

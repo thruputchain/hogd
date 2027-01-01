@@ -14,7 +14,6 @@
 #include "db_conflict.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/perthread_arc.h"
-#include "hogd/base/span.h"
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/block_tx.h"
@@ -110,15 +109,9 @@ public:
     return block_.get().max_savepoint_depth();
   }
 
-  //
-  // All of the read_* methods below read the current value of an item in just
-  // this transaction relative to the snapshot state. They will return
-  // kTypeMistmatch if the stored type is different from the requested type or
-  // kNotFound if the item does not exist.
-  //
-
+  // Reads this transaction's value, falling back to the snapshot. Returns
+  // kTypeMismatch for a different type and kNotFound for a missing item.
   HogDbStatus<int128_t> read_nnint128(const ItemKey &key);
-  HogDbStatus<OwningSpan<const std::byte>> read_bytes(const ItemKey &key);
 
   //
   // All of the request_* methods below are different operations that can be

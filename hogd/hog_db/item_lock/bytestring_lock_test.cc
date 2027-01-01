@@ -1,10 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <cstddef>
-#include <span>
-#include <utility>
-#include <vector>
-
 #include "hogd/base/span.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/hog_db_dao.h"
@@ -20,12 +15,7 @@ namespace {
 constexpr StorageCostModel kTestCostModel =
     StorageCostModel(12000, 1, 1, 1, 1234);
 
-OwningSpan<const std::byte>
-make_owning_span(std::vector<uint8_t> bytes)
-{
-  auto span = std::as_bytes(std::span(bytes));
-  return OwningSpan(span, [ref = std::move(bytes)] {});
-}
+constexpr uint8_t kBytestring[] = {0, 1, 2, 3};
 
 // Helper to create a dummy LockContext for testing
 inline LockContext
@@ -41,10 +31,12 @@ make_dummy_context()
 
 TEST(BytestringLockTest, BasicUsage)
 {
-  BytestringLock lock(make_owning_span({0, 1, 2, 3}));
-
-  Bytes match(make_owning_span({0, 1, 2, 3}));
-  Bytes nomatch(make_owning_span({4, 5, 6, 7}));
+  constexpr uint8_t kOther[] = {4, 5, 6, 7};
+  const Bytes match(byte_view(kBytestring));
+  const Bytes nomatch(byte_view(kOther));
+  Bytes source = match;
+  BytestringLock lock(source);
+  source = nomatch;
 
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &match, make_dummy_context())
                   .has_value());
@@ -63,16 +55,15 @@ TEST(BytestringLockTest, BasicUsage)
 
 TEST(BytestringLockTest, CommitCost)
 {
-  BytestringLock lock(make_owning_span({0, 1, 2, 3}));
-
-  Bytes item1(make_owning_span({0, 1, 2, 3}));
+  Bytes item1(byte_view(kBytestring));
+  BytestringLock lock(item1);
 
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context())
                   .has_value());
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context())
                   .has_value());
   EXPECT_EQ(lock.commit_change(true, 0, item1, make_dummy_context()),
-            kTestCostModel.get_bytestring_cost(4));
+            kTestCostModel.get_bytestring_cost(sizeof(kBytestring)));
   EXPECT_EQ(lock.commit_change(false, 0, item1, make_dummy_context()), 0);
 }
 } // namespace hogd
