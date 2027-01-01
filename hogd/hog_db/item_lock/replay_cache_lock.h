@@ -1,16 +1,19 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <map>
-#include <memory>
 #include <mutex>
-#include <optional>
 #include <span>
 #include <utility>
+#include <vector>
 
 #include "hogd/base/types.h"
 #include "hogd/container/concurrent_set.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/item_lock/pointer_lock.h"
@@ -38,6 +41,8 @@ class ReplayCacheLock {
 public:
   using change_type = PointerItem<ReplayCacheIt>;
 
+  ReplayCacheLock() : ReplayCacheLock(nullptr) {}
+
   HogDbStatus<void> initialize(LockContext const &ctx);
 
   HogDbStatus<int128_t>
@@ -50,32 +55,102 @@ public:
   HogDbStatus<void> stage_committed_changes(const LockContext &ctx,
                                             ChangeSet &changes) const;
 
+  // Copies this pending lock into [arena]. What the copy loads or reserves
+  // later goes into the arena too.
+  ReplayCacheLock *copy_into(ValueArena &arena) const;
+
 private:
-  HogDbStatus<ReplayCacheData>
-  build_result(const LockContext &ctx, BlockHeight block_height,
-               const std::span<Uniquifier> &uniquifiers) const;
+  // Without an arena, what the lock loads and reserves lives on the heap and
+  // is freed with it.
+  explicit ReplayCacheLock(ValueArena *arena)
+    : arena_(arena), bases_(BaseMap::allocator_type(arena)),
+      conflicts_(ConflictSet::allocator_type(arena))
+  {}
 
   struct ActiveHeight {
-    ActiveHeight(ReplayCacheData &&data) : data(std::move(data)) {}
-    ActiveHeight() : data(), is_new(true) {}
-    ReplayCacheData data;
+    // A height the snapshot has, owning its nonces.
+    explicit ActiveHeight(ReplayCacheData &&data)
+      : owned(std::move(data)), nonces(owned.nonces)
+    {}
+    // A height whose nonces are in the arena.
+    ActiveHeight(std::span<const uint64_t> arena_nonces, bool is_new)
+      : nonces(arena_nonces), is_new(is_new)
+    {}
+    ActiveHeight() : is_new(true) {}
+    ReplayCacheData owned;
+    std::span<const uint64_t> nonces;
     std::atomic<int32_t> pending_additions{0};
     bool is_new{false};
   };
 
+  // The snapshot's metadata, with the height list split in two so that each
+  // part fits in one arena chunk.
+  struct Meta {
+    int64_t size = 0;
+    std::span<const BlockHeight> heights;
+    std::span<const uint32_t> nonce_counts;
+  };
+
+  using BaseMap =
+      std::map<BlockHeight, ActiveHeight, std::less<>,
+               ArenaAllocator<std::pair<const BlockHeight, ActiveHeight>>>;
+  using ConflictSet = ConcurrentSet<uint128_t, ReplayConflictSetTraits,
+                                    ArenaAllocator<std::atomic<uint128_t>>>;
+
+  HogDbStatus<ReplayCacheData>
+  build_result(const LockContext &ctx, BlockHeight block_height,
+               const std::span<Uniquifier> &uniquifiers) const;
+  static ReplayCacheData merge(const ActiveHeight &base,
+                               BlockHeight block_height,
+                               std::span<const Uniquifier> uniquifiers);
+
   HogDbStatus<ActiveHeight *> get_base(const LockContext &ctx,
                                        BlockHeight block_height) const;
-  HogDbStatus<ReplayCacheMetadata *> get_meta(const LockContext *ctx) const;
+  HogDbStatus<const Meta *> get_meta(const LockContext *ctx) const;
+  static uint64_t count_pruned(const Meta &meta, BlockHeight block_height);
+  void store_meta(const ReplayCacheMetadata &meta) const;
 
-  mutable std::map<BlockHeight, ActiveHeight> bases_;
-  mutable x23::SharedLock bases_lock_;
+  // An array of [n] in the arena, or in [owned] without one.
+  template<typename U>
+  std::span<U> new_array(size_t n, std::vector<U> &owned) const
+  {
+    if (arena_ == nullptr) {
+      owned.resize(n);
+      return owned;
+    }
+    if (n == 0) {
+      return {};
+    }
+    return {static_cast<U *>(arena_->alloc_bytes(n * sizeof(U), alignof(U))),
+            n};
+  }
 
-  mutable std::atomic<ReplayCacheMetadata *> meta_;
-  mutable std::optional<ReplayCacheMetadata> meta_cell_;
+  // A copy of [from] in [arena].
+  template<typename U>
+  static std::span<const U> copy_to(ValueArena &arena, std::span<const U> from)
+  {
+    if (from.empty()) {
+      return {};
+    }
+    auto *to =
+        static_cast<U *>(arena.alloc_bytes(from.size_bytes(), alignof(U)));
+    std::ranges::copy(from, to);
+    return {to, from.size()};
+  }
+
+  ValueArena *const arena_;
+
+  mutable BaseMap bases_;
+  mutable x23::TestLock bases_lock_;
+
+  mutable std::atomic<const Meta *> meta_{nullptr};
+  mutable Meta meta_cell_;
+  mutable std::vector<BlockHeight> owned_heights_;
+  mutable std::vector<uint32_t> owned_nonce_counts_;
   mutable std::once_flag meta_once_flag_;
   mutable bool meta_poisoned_{false};
 
-  mutable ConcurrentSet<uint128_t, ReplayConflictSetTraits> conflicts_;
+  mutable ConflictSet conflicts_;
   mutable std::atomic<uint64_t> committed_additions_{0};
 
   mutable std::atomic<int32_t> pending_new_heights_{0};

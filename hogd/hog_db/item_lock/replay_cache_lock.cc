@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cstdint>
 #include <iterator>
 #include <mutex>
+#include <new>
 #include <ranges>
 #include <span>
 #include <utility>
@@ -15,6 +17,7 @@
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/container/concurrent_set.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/change_set.h"
 #include "hogd/hog_db/hog_db_dao.h"
@@ -32,16 +35,36 @@
 
 namespace hogd {
 
+// A height's nonces, and the metadata's heights, each fit in one arena chunk.
+static_assert(kReplayCacheNoncesMaxLen * sizeof(uint64_t) + alignof(uint64_t) -
+                  1 <=
+              ValueArena::kPerThreadAllocLength);
+
 size_t
 ReplayConflictSetTraits::hash(const uint128_t &v)
 {
   return SipHash24::get_default()(std::as_bytes(std::span(&v, 1)));
 }
 
-HogDbStatus<ReplayCacheMetadata *>
+void
+ReplayCacheLock::store_meta(const ReplayCacheMetadata &meta) const
+{
+  auto heights = new_array(meta.heights.size(), owned_heights_);
+  auto nonce_counts = new_array(meta.heights.size(), owned_nonce_counts_);
+  for (size_t i = 0; i < meta.heights.size(); i++) {
+    heights[i] = meta.heights[i].height;
+    nonce_counts[i] = meta.heights[i].nonce_count;
+  }
+  meta_cell_ = {.size = meta.size,
+                .heights = heights,
+                .nonce_counts = nonce_counts};
+  meta_.store(&meta_cell_, std::memory_order_release);
+}
+
+HogDbStatus<const ReplayCacheLock::Meta *>
 ReplayCacheLock::get_meta(const LockContext *ctx) const
 {
-  ReplayCacheMetadata *r = meta_.load(std::memory_order_acquire);
+  const Meta *r = meta_.load(std::memory_order_acquire);
   if (r != nullptr) {
     return {r};
   }
@@ -57,7 +80,7 @@ ReplayCacheLock::get_meta(const LockContext *ctx) const
         ctx->dao->read_address_replay_cache_meta(ctx->key.get_address());
     if (!meta) {
       if (meta.error() == HogDbCode::kNotFound) {
-        meta_cell_.emplace(ReplayCacheMetadata{});
+        store_meta(ReplayCacheMetadata{});
       }
       else {
         meta_poisoned_ = true;
@@ -66,9 +89,8 @@ ReplayCacheLock::get_meta(const LockContext *ctx) const
       }
     }
     else {
-      meta_cell_.emplace(std::move(*meta));
+      store_meta(*meta);
     }
-    meta_.store(&*meta_cell_, std::memory_order_release);
     ret = {};
   });
 
@@ -100,8 +122,13 @@ ReplayCacheLock::build_result(const LockContext &ctx, BlockHeight block_height,
   if (!r) {
     return r.error();
   }
-  auto &base = *r.value();
+  return merge(*r.value(), block_height, uniquifiers);
+}
 
+ReplayCacheData
+ReplayCacheLock::merge(const ActiveHeight &base, BlockHeight block_height,
+                       std::span<const Uniquifier> uniquifiers)
+{
   // Get an iterator to the range of additions with matching
   // block_expiry_height. Caller must sort uniquifiers so the
   // block_expiry_height projection is non-decreasing; Uniquifier's
@@ -117,9 +144,9 @@ ReplayCacheLock::build_result(const LockContext &ctx, BlockHeight block_height,
 
   ReplayCacheData result;
   // An extra iteration over filtered_nonces avoids extra allocs.
-  result.nonces.reserve(base.data.nonces.size() + std::distance(b, e));
+  result.nonces.reserve(base.nonces.size() + std::distance(b, e));
   // Merge sorted ranges to produce a sorted base nonce list.
-  std::ranges::set_union(base.data.nonces, filtered_nonces,
+  std::ranges::set_union(base.nonces, filtered_nonces,
                          std::back_inserter(result.nonces));
 
   return result;
@@ -129,19 +156,8 @@ HogDbStatus<ReplayCacheLock::ActiveHeight *>
 ReplayCacheLock::get_base(const LockContext &ctx,
                           BlockHeight block_height) const
 {
-  {
-    // Fast path; shared lock only.
-    auto sl = bases_lock_.hold_shared();
-    auto it = bases_.find(block_height);
-    if (it != bases_.end()) {
-      return &it->second;
-    }
-  }
+  std::unique_lock<x23::TestLock> ul(bases_lock_);
 
-  std::unique_lock<x23::SharedLock> ul(bases_lock_);
-
-  // Seems dumb to double check, but x23::SharedLock doesn't support upgrades,
-  // and I'd rather not have wasted accesses to the db.
   auto it = bases_.find(block_height);
   if (it != bases_.end()) {
     return &it->second;
@@ -164,8 +180,7 @@ ReplayCacheLock::get_base(const LockContext &ctx,
       return meta.error();
     }
     const auto &heights = meta.value()->heights;
-    auto live_begin = std::ranges::lower_bound(heights, ctx.block_height, {},
-                                               &ReplayCacheHeightCount::height);
+    auto live_begin = std::ranges::lower_bound(heights, ctx.block_height);
     auto live_height_count =
         static_cast<size_t>(std::distance(live_begin, heights.end()));
     auto pending = pending_new_heights_.fetch_add(1, std::memory_order_relaxed);
@@ -178,9 +193,31 @@ ReplayCacheLock::get_base(const LockContext &ctx,
     return &res->second;
   }
 
-  auto [res, inserted] = bases_.try_emplace(block_height, std::move(*base));
+  if (arena_ == nullptr) {
+    auto [res, inserted] = bases_.try_emplace(block_height, std::move(*base));
+    CHECK(inserted);
+    return &res->second;
+  }
+  auto [res, inserted] =
+      bases_.try_emplace(block_height,
+                         copy_to(*arena_,
+                                 std::span<const uint64_t>(base->nonces)),
+                         /*is_new=*/false);
   CHECK(inserted);
   return &res->second;
+}
+
+uint64_t
+ReplayCacheLock::count_pruned(const Meta &meta, BlockHeight block_height)
+{
+  auto prune_end = std::ranges::lower_bound(meta.heights, block_height);
+  auto n_pruned = static_cast<size_t>(prune_end - meta.heights.begin());
+
+  uint64_t pruned_count = 0;
+  for (uint32_t count : meta.nonce_counts.first(n_pruned)) {
+    pruned_count += count;
+  }
+  return pruned_count;
 }
 
 namespace {
@@ -196,20 +233,6 @@ public:
     return (static_cast<uint128_t>(u.block_expiry_height) << 64) | u.nonce;
   }
 };
-
-uint64_t
-count_pruned_replay_cache_entries(const ReplayCacheMetadata &meta,
-                                  BlockHeight block_height)
-{
-  auto prune_end = std::ranges::lower_bound(meta.heights, block_height, {},
-                                            &ReplayCacheHeightCount::height);
-
-  uint64_t pruned_count = 0;
-  for (auto it = meta.heights.begin(); it != prune_end; ++it) {
-    pruned_count += it->nonce_count;
-  }
-  return pruned_count;
-}
 
 } // namespace
 
@@ -254,8 +277,7 @@ ReplayCacheLock::try_atomic_change_lock(
   }
   auto &base = *r.value();
 
-  if (std::ranges::binary_search(base.data.nonces.begin(),
-                                 base.data.nonces.end(), addition.nonce)) {
+  if (std::ranges::binary_search(base.nonces, addition.nonce)) {
     trace("attempted to consume {}.{} but it was already the base cache",
           addition.block_expiry_height, addition.nonce);
     return ctx.conflict(DbConflictCode::ReplayProtection);
@@ -266,7 +288,7 @@ ReplayCacheLock::try_atomic_change_lock(
       base.pending_additions.fetch_add(1, std::memory_order_relaxed);
 
   // Check limit
-  if (base.data.nonces.size() + additions + 1 > kReplayCacheNoncesMaxLen) {
+  if (base.nonces.size() + additions + 1 > kReplayCacheNoncesMaxLen) {
     base.pending_additions.fetch_sub(1, std::memory_order_relaxed);
     return ctx.conflict(DbConflictCode::CapacityExceeded);
   }
@@ -299,7 +321,7 @@ ReplayCacheLock::commit_change(bool /*did_finalize*/, int128_t snapshot_cost,
   auto &meta = **get_meta(nullptr);
 
   std::call_once(pruned_count_once_flag_, [this, &meta, &ctx]() {
-    uint64_t pruned = count_pruned_replay_cache_entries(meta, ctx.block_height);
+    uint64_t pruned = count_pruned(meta, ctx.block_height);
     CHECK_LE(pruned, static_cast<uint64_t>(meta.size));
     cached_pruned_count_.store(pruned, std::memory_order_relaxed);
     pruned_count_block_height_.store(ctx.block_height,
@@ -333,6 +355,41 @@ ReplayCacheLock::commit_change(bool /*did_finalize*/, int128_t snapshot_cost,
   return new_cost - previous_cost;
 }
 
+ReplayCacheLock *
+ReplayCacheLock::copy_into(ValueArena &arena) const
+{
+  // Only admission has run: commit_change() runs on the copy. Every admitted
+  // change loaded the metadata.
+  CHECK_EQ(committed_additions_.load(std::memory_order_relaxed), 0U);
+  auto const *meta = meta_.load(std::memory_order_acquire);
+  CHECK_PTR(meta);
+
+  auto *copy =
+      new (arena.alloc_bytes(sizeof(ReplayCacheLock), alignof(ReplayCacheLock)))
+          ReplayCacheLock(&arena);
+  copy->meta_cell_ = {.size = meta->size,
+                      .heights = copy_to(arena, meta->heights),
+                      .nonce_counts = copy_to(arena, meta->nonce_counts)};
+  copy->meta_.store(&copy->meta_cell_, std::memory_order_release);
+
+  for (auto const &[height, base] : bases_) {
+    auto [it, inserted] =
+        copy->bases_.try_emplace(height, copy_to(arena, base.nonces),
+                                 base.is_new);
+    CHECK(inserted);
+    it->second.pending_additions.store(base.pending_additions.load(
+                                           std::memory_order_relaxed),
+                                       std::memory_order_relaxed);
+  }
+  for (uint128_t value : conflicts_) {
+    CHECK(copy->conflicts_.try_insert(value) == InsertResult::kInserted);
+  }
+  copy->pending_new_heights_.store(pending_new_heights_.load(
+                                       std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  return copy;
+}
+
 HogDbStatus<void>
 ReplayCacheLock::stage_committed_changes(const LockContext &ctx,
                                          ChangeSet &changes) const
@@ -340,26 +397,27 @@ ReplayCacheLock::stage_committed_changes(const LockContext &ctx,
   CHECK(ctx.key.is_replay_cache());
 
   CHECK(meta_.load(std::memory_order_acquire) != nullptr);
-  auto meta = **get_meta(nullptr);
+  auto const &meta = **get_meta(nullptr);
 
-  auto sl = bases_lock_.hold_shared();
+  std::unique_lock<x23::TestLock> ul(bases_lock_);
 
   x23::Vec<ReplayCacheHeightCount> new_heights;
   new_heights.reserve(meta.heights.size() + bases_.size());
 
-  auto prune_end = std::ranges::lower_bound(meta.heights, ctx.block_height, {},
-                                            &ReplayCacheHeightCount::height);
+  size_t prune_end = std::ranges::lower_bound(meta.heights, ctx.block_height) -
+                     meta.heights.begin();
 
   // Prune old heights.
   size_t pruned_count = 0;
-  for (auto it = meta.heights.begin(); it != prune_end; ++it) {
-    auto key = make_replay_cache_data_key(ctx.key.get_address(), it->height);
+  for (size_t i = 0; i < prune_end; i++) {
+    auto key =
+        make_replay_cache_data_key(ctx.key.get_address(), meta.heights[i]);
     changes.remove(key);
-    pruned_count += it->nonce_count;
+    pruned_count += meta.nonce_counts[i];
   }
 
-  auto it = prune_end;
-  auto end = meta.heights.end();
+  size_t i = prune_end;
+  size_t end = meta.heights.size();
 
   std::vector<Uniquifier> all_additions;
   all_additions.reserve(conflicts_.size());
@@ -368,47 +426,46 @@ ReplayCacheLock::stage_committed_changes(const LockContext &ctx,
   }
   std::ranges::sort(all_additions);
 
-  for (BlockHeight height : std::views::keys(bases_)) {
+  for (auto const &[height, base] : bases_) {
     CHECK(height >= ctx.block_height);
 
-    while (it != end && it->height < height) {
-      new_heights.push_back(*it);
-      ++it;
+    while (i != end && meta.heights[i] < height) {
+      new_heights.emplace_back(meta.heights[i], meta.nonce_counts[i]);
+      ++i;
     }
-    if (it != end && it->height == height) {
-      ++it;
+    if (i != end && meta.heights[i] == height) {
+      ++i;
     }
 
-    auto res = build_result(ctx, height, all_additions);
-    if (!res) {
-      return res.error();
-    }
+    auto res = merge(base, height, all_additions);
 
     // A fresh (is_new) height whose only reservation was aborted leaves an
     // empty base here. Skip serializing so we don't persist a zero-count
     // meta entry or an empty data row.
-    if (res->nonces.empty()) {
+    if (res.nonces.empty()) {
       continue;
     }
 
     auto key = make_replay_cache_data_key(ctx.key.get_address(), height);
-    auto buf = x23::serialize(*res);
+    auto buf = x23::serialize(res);
     changes.put(key, 0, buf);
 
     new_heights.emplace_back(height,
-                             static_cast<unsigned int>(res->nonces.size()));
+                             static_cast<unsigned int>(res.nonces.size()));
   }
 
-  while (it != end) {
-    new_heights.push_back(*it);
-    ++it;
+  while (i != end) {
+    new_heights.emplace_back(meta.heights[i], meta.nonce_counts[i]);
+    ++i;
   }
 
-  meta.size = meta.size - pruned_count + all_additions.size();
-  meta.heights = std::move(new_heights);
+  ReplayCacheMetadata staged{.size =
+                                 static_cast<int64_t>(meta.size - pruned_count +
+                                                      all_additions.size()),
+                             .heights = std::move(new_heights)};
 
   auto meta_key = make_address_key(ctx.key.get_address(), Prefix::kReplayCache);
-  auto meta_buf = x23::serialize(meta);
+  auto meta_buf = x23::serialize(staged);
   changes.put(meta_key, 0, meta_buf);
 
   return {};

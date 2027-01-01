@@ -2,17 +2,21 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <future>
 #include <latch>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "hogd/base/io.h"
 #include "hogd/base/types.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
@@ -67,16 +71,15 @@ public:
     std::int64_t total = 0;
     x23::Vec<ReplayCacheHeightCount> heights;
     for (const auto &pair : lock.bases_) {
-      auto s = static_cast<std::int64_t>(pair.second.data.nonces.size());
+      auto s = static_cast<std::int64_t>(pair.second.nonces.size());
       total += s;
       if (s > 0) {
         heights.push_back({.height = pair.first,
                            .nonce_count = static_cast<unsigned int>(s)});
       }
     }
-    lock.meta_cell_.emplace(
+    lock.store_meta(
         ReplayCacheMetadata{.size = total, .heights = std::move(heights)});
-    lock.meta_.store(&lock.meta_cell_.value());
   }
 
   // Set empty base data for a range of heights to avoid DAO calls
@@ -92,8 +95,7 @@ public:
     }
     // Initialize metadata if not already set
     if (lock.meta_.load() == nullptr) {
-      lock.meta_cell_.emplace(ReplayCacheMetadata{.size = 0, .heights = {}});
-      lock.meta_.store(&lock.meta_cell_.value());
+      lock.store_meta(ReplayCacheMetadata{.size = 0, .heights = {}});
     }
   }
 
@@ -115,9 +117,36 @@ public:
     return lock.build_result(ctx, height, all_additions);
   }
 
-  static x23::SharedLock::SharedHolder hold_bases_shared(ReplayCacheLock &lock)
+  static std::unique_lock<x23::TestLock> hold_bases(ReplayCacheLock &lock)
   {
-    return lock.bases_lock_.hold_shared();
+    return std::unique_lock<x23::TestLock>(lock.bases_lock_);
+  }
+
+  static std::span<const uint64_t> nonces(const ReplayCacheLock &lock,
+                                          BlockHeight height)
+  {
+    return lock.bases_.at(height).nonces;
+  }
+
+  static int32_t pending_additions(const ReplayCacheLock &lock,
+                                   BlockHeight height)
+  {
+    return lock.bases_.at(height).pending_additions.load();
+  }
+
+  static std::span<const BlockHeight> meta_heights(const ReplayCacheLock &lock)
+  {
+    return lock.meta_.load()->heights;
+  }
+
+  static std::vector<Uniquifier> reservations(ReplayCacheLock &lock)
+  {
+    std::vector<Uniquifier> result;
+    for (const auto &value : lock.conflicts_) {
+      result.push_back(u_from_uint128(value));
+    }
+    std::ranges::sort(result);
+    return result;
   }
 };
 
@@ -160,6 +189,41 @@ TEST_F(ReplayCacheLockTest, DisallowDuplicateConsume)
   auto r3 = lock.try_atomic_change_lock(nullptr, &item3, ctx);
   ASSERT_FALSE(r3.has_value());
   EXPECT_EQ(r3.error(), HogDbError(HogDbCode::kConflict));
+}
+
+// copy_into puts the copy, its heights' nonces and its metadata in the arena,
+// and keeps only the reservations still held.
+TEST_F(ReplayCacheLockTest, CopyIntoKeepsTheStateInTheArena)
+{
+  ReplayCacheLock lock;
+  ReplayCacheLockTestHelper::set_base(lock, height_ + 1,
+                                      ReplayCacheData{.nonces = {100, 200}});
+  auto ctx = make_dummy_context(height_);
+  PointerItem<ReplayCacheIt> kept(u(height_ + 1, 101));
+  PointerItem<ReplayCacheIt> dropped(u(height_ + 1, 102));
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &kept, ctx).has_value());
+  ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &dropped, ctx).has_value());
+  ASSERT_TRUE(lock.try_atomic_change_lock(&dropped, nullptr, ctx).has_value());
+
+  ValueArena arena;
+  auto *before = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+  ReplayCacheLock *copy = lock.copy_into(arena);
+  auto *after = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+  auto in_arena = [&](const void *p) {
+    return static_cast<const std::byte *>(p) > before &&
+           static_cast<const std::byte *>(p) < after;
+  };
+
+  EXPECT_TRUE(in_arena(copy));
+  auto nonces = ReplayCacheLockTestHelper::nonces(*copy, height_ + 1);
+  EXPECT_TRUE(in_arena(nonces.data()));
+  EXPECT_EQ(std::vector<uint64_t>(nonces.begin(), nonces.end()),
+            (std::vector<uint64_t>{100, 200}));
+  EXPECT_TRUE(in_arena(ReplayCacheLockTestHelper::meta_heights(*copy).data()));
+  EXPECT_EQ(ReplayCacheLockTestHelper::reservations(*copy),
+            std::vector<Uniquifier>{u(height_ + 1, 101)});
+  EXPECT_EQ(ReplayCacheLockTestHelper::pending_additions(*copy, height_ + 1),
+            1);
 }
 
 TEST_F(ReplayCacheLockTest, DisallowConsumeInThePast)
@@ -920,7 +984,7 @@ TEST(ReplayConflictSetTraitsTest, HashMixesExpiryLimb)
 }
 
 // Inserting a new height into bases_ must wait for
-// readers holding bases_lock_ in shared mode.
+// readers holding bases_lock_.
 TEST(ReplayCacheLockConcurrency, NewHeightWaitsForSharedReaders)
 {
   auto dir = Directory::open_temporary();
@@ -935,7 +999,7 @@ TEST(ReplayCacheLockConcurrency, NewHeightWaitsForSharedReaders)
   LockContext ctx(&dao, 10, key, &kTestCostModel, nullptr);
   PointerItem<ReplayCacheIt> item(u(11, 1));
 
-  auto reader = ReplayCacheLockTestHelper::hold_bases_shared(lock);
+  auto reader = ReplayCacheLockTestHelper::hold_bases(lock);
   std::latch started(1);
   auto writer = std::async(std::launch::async, [&] {
     started.count_down();
@@ -944,7 +1008,7 @@ TEST(ReplayCacheLockConcurrency, NewHeightWaitsForSharedReaders)
   started.wait();
   EXPECT_EQ(std::future_status::timeout,
             writer.wait_for(std::chrono::milliseconds(100)));
-  reader.reset();
+  reader.unlock();
   EXPECT_TRUE(writer.get());
 }
 

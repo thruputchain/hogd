@@ -1,15 +1,17 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <concepts>
 #include <cstddef>
 #include <functional>
+#include <memory>
 
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
-#include "x23/x23/nmvec.h"
 
 namespace hogd {
 
@@ -43,21 +45,38 @@ enum class InsertResult {
 };
 
 template<concurrent_set_element T,
-         typename TraitsT = DefaultConcurrentSetTraits<T>>
+         typename TraitsT = DefaultConcurrentSetTraits<T>,
+         typename Allocator = std::allocator<std::atomic<T>>>
 class alignas(alignof(T)) ConcurrentSet {
 public:
   using Traits = TraitsT;
+  using allocator_type = Allocator;
 
   static_assert(Traits::kEmpty != Traits::kTombstone &&
                     Traits::kEmpty != Traits::kInserting &&
                     Traits::kTombstone != Traits::kInserting,
                 "The three reserved slot markers must be distinct");
 
-  ConcurrentSet() : initial_level_{Traits::kEmpty}, capacity_{kInitialCapacity}
+  explicit ConcurrentSet(const Allocator &alloc = Allocator())
+    : initial_level_{Traits::kEmpty}, alloc_(alloc), capacity_{kInitialCapacity}
   {}
 
   ConcurrentSet(const ConcurrentSet &other) = delete;
   ConcurrentSet &operator=(const ConcurrentSet &other) = delete;
+
+  ~ConcurrentSet()
+  {
+    ChunkTableAllocator table_alloc(alloc_);
+    size_t n_levels = levels();
+    for (size_t level = 1; level < n_levels; level++) {
+      auto **chunks = extra_levels_[level - 1].load(std::memory_order_relaxed);
+      size_t n_chunks = chunks_for_level(level);
+      for (size_t c = 0; c < n_chunks; c++) {
+        alloc_.deallocate(chunks[c], entries_per_chunk(level));
+      }
+      table_alloc.deallocate(chunks, n_chunks);
+    }
+  }
 
   // Return the number of live elements in the set. Since inserts
   // and erases are tracked separately and the count fields are not
@@ -86,7 +105,7 @@ public:
 
       for (size_t i = 0; i < level_capacity; i++) {
         size_t index = (hash + i) & (level_capacity - 1);
-        auto *l = get_level(level);
+        auto l = get_level(level);
 
         T v = l[index].load(std::memory_order_acquire);
         if (v == Traits::kInserting) {
@@ -302,18 +321,56 @@ private:
 
   constexpr static size_t entries_for_level(size_t level)
   {
-    return kInitialCapacity * (1 << level);
+    return kInitialCapacity * (size_t{1} << level);
   }
 
-  std::atomic<T> *get_level(size_t level)
+  // A level's slots, kept in chunks of at most kChunkEntries so that no
+  // allocation exceeds 32 KiB.
+  class Level {
+  public:
+    explicit Level(std::atomic<T> *const *chunks) : chunks_(chunks) {}
+    std::atomic<T> &operator[](size_t index) const
+    {
+      return chunks_[index / kChunkEntries][index % kChunkEntries];
+    }
+
+  private:
+    std::atomic<T> *const *chunks_;
+  };
+
+  Level get_level(size_t level)
   {
     if (level == 0) {
-      return initial_level_;
+      return Level(initial_chunks_.data());
     }
-    return extra_levels_[level - 1].get();
+    return Level(extra_levels_[level - 1].load(std::memory_order_acquire));
   }
 
-  size_t levels() const { return extra_levels_.size() + 1; }
+  size_t levels() const
+  {
+    return extra_level_count_.load(std::memory_order_acquire) + 1;
+  }
+
+  static constexpr size_t entries_per_chunk(size_t level)
+  {
+    return std::min(entries_for_level(level), kChunkEntries);
+  }
+  static constexpr size_t chunks_for_level(size_t level)
+  {
+    return entries_for_level(level) / entries_per_chunk(level);
+  }
+
+  std::atomic<T> **allocate_level(size_t level)
+  {
+    ChunkTableAllocator table_alloc(alloc_);
+    size_t n_chunks = chunks_for_level(level);
+    auto **chunks = table_alloc.allocate(n_chunks);
+    for (size_t c = 0; c < n_chunks; c++) {
+      chunks[c] = alloc_.allocate(entries_per_chunk(level));
+      std::uninitialized_value_construct_n(chunks[c], entries_per_chunk(level));
+    }
+    return chunks;
+  }
 
   // If the number of inserts hasn't exceeded the load factor of the set,
   // do nothing, otherwise, add a new level to the set.
@@ -345,9 +402,12 @@ private:
         }
 
         size_t n_levels = levels();
+        CHECK_LE(n_levels, kMaxExtraLevels);
         size_t added_cap = entries_for_level(n_levels);
-        extra_levels_.emplace_back(
-            std::make_unique<std::atomic<T>[]>(added_cap));
+        // Publish the level before the count that makes it visible.
+        extra_levels_[n_levels - 1].store(allocate_level(n_levels),
+                                          std::memory_order_release);
+        extra_level_count_.store(n_levels, std::memory_order_release);
         capacity_.store(cap + added_cap, std::memory_order_release);
         break;
       }
@@ -379,7 +439,7 @@ private:
 
       for (size_t i = 0; i < level_capacity; i++) {
         size_t index = (hash + i) & (level_capacity - 1);
-        auto *l = get_level(level);
+        auto l = get_level(level);
 
         T v = l[index].load(std::memory_order_acquire);
         if (v == value) {
@@ -441,11 +501,21 @@ private:
   // to get very slow.
   static constexpr double kResizeLoadFactor = 0.5;
 
+  static constexpr size_t kChunkEntries = (32 * 1024) / sizeof(std::atomic<T>);
+  // Far more than any set reaches: level 32 alone would hold 2^35 entries.
+  static constexpr size_t kMaxExtraLevels = 32;
+
+  using ChunkTableAllocator = typename std::allocator_traits<
+      Allocator>::template rebind_alloc<std::atomic<T> *>;
+
   std::atomic<T> initial_level_[kInitialCapacity];
+  std::array<std::atomic<T> *, 1> initial_chunks_{initial_level_};
+  Allocator alloc_;
   // Each level is an array of entries_for_level(level) entries. Once more than
   // kResizeLoadFactor of the entries are filled for the whole structure, a new
   // level is added which is twice as large as the previous level.
-  x23::NMVec<std::unique_ptr<std::atomic<T>[]>> extra_levels_;
+  std::array<std::atomic<std::atomic<T> **>, kMaxExtraLevels> extra_levels_{};
+  std::atomic<size_t> extra_level_count_{0};
 
   // Number of insertions over all time to the structure. Used to give back
   // approximate size for the structure and to decide on resizing.
