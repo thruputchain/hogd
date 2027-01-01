@@ -161,18 +161,18 @@ try {
           using contents_t = std::decay_t<decltype(contents)>;
           if constexpr (publishes_on_commit<contents_t>) {
             if (lock_state_.load(std::memory_order_acquire) == kUncommitted) {
-              auto const *inner =
-                  change.get_inner<typename contents_t::change_type>();
-              CHECK_PTR(inner);
-              auto committed = contents_t::copy_for_publication(*inner, ctx);
-              // Freed after lock_ is released.
-              decltype(contents.publish(committed)) released;
               std::unique_lock<x23::TestLock> ul(lock_);
               if (lock_state_.load(std::memory_order_relaxed) == kUncommitted) {
-                released = contents.publish(committed);
+                auto const *inner =
+                    change.get_inner<typename contents_t::change_type>();
+                CHECK_PTR(inner);
+                auto released = contents.publish(
+                    contents_t::copy_for_publication(*inner, ctx));
+                auto before =
+                    lock_state_.exchange(kFinalized, std::memory_order_acq_rel);
+                ul.unlock(); // released is freed after this
+                return before;
               }
-              return lock_state_.exchange(kFinalized,
-                                          std::memory_order_acq_rel);
             }
           }
           return lock_state_.exchange(kFinalized, std::memory_order_acq_rel);
