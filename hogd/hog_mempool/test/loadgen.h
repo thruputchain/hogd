@@ -11,6 +11,7 @@
 #include "db_sched.hh"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
+#include "hogd/base/test_support/parallel_batch.h"
 #include "hogd/base/time.h"
 #include "hogd/base/types.h"
 #include "hogd/genesis/genesis_block.h"

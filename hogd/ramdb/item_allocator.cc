@@ -3,12 +3,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
-#include <exception>
 #include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
-#include <new>
 #include <utility>
 #include <vector>
 
@@ -24,15 +22,11 @@ namespace hogd {
 
 namespace detail {
 
+// NOLINTNEXTLINE(bugprone-exception-escape)
 ItemHead::~ItemHead()
 {
-  try {
-    if (head_)
-      allocator_->give_to_compactor(std::move(head_));
-  } catch (const std::exception &e) {
-    // must panic because if give_to_compactor throws, head_ will be freed.
-    panic("Couldn't free ItemHead: {}", e.what());
-  }
+  if (head_)
+    allocator_->give_to_compactor(std::move(head_));
 }
 
 inline Loglet *
@@ -103,63 +97,28 @@ ItemAllocator::compact(float utilization_thresh)
     });
   }
 
-  // Hand each claimed loglet to a worker. We hold our own shared_ptr in
-  // `in_flight` so that if pool_.submit() throws bad_alloc (inside
-  // WorkerPool's promise / UniqueFunction / std::queue allocations) after
-  // its inner lambda is constructed, the loglet survives the lambda's
-  // destruction and we can put it back into compactable_loglets_.
+  // Hand each claimed loglet to a worker.
   std::vector<std::shared_ptr<UniqueLoglet>> in_flight;
   std::vector<std::future<CompactionStats>> completions;
   CompactionStats stats{};
 
-  try {
-    in_flight.reserve(claimed.size());
-    completions.reserve(claimed.size());
+  in_flight.reserve(claimed.size());
+  completions.reserve(claimed.size());
 
-    for (auto &ll : claimed) {
-      in_flight.push_back(std::make_shared<UniqueLoglet>(std::move(ll)));
-      completions.emplace_back(pool_.submit([this, l = in_flight.back()] {
-        CompactionStats s = compact_one(std::move(*l));
-        // Free the source now; later loglets compact into its memory
-        // (#4891). in_flight shares ownership, so dropping `l` would not.
-        (*l).reset();
-        return s;
-      }));
-    }
-
-    // wait for the compactions to finish.
-    for (std::future<CompactionStats> &f : completions)
-      stats += f.get();
-  } catch (const std::bad_alloc &) {
-    // Drain any submitted workers so their std::move(*l) settles before
-    // we inspect in_flight. compactable_loglets_'s emplace_back below
-    // cannot throw because the ItemAllocator constructor reserved capacity
-    // to LogletAllocator::loglet_count(), the maximum possible occupancy.
-    for (std::future<CompactionStats> &f : completions) {
-      try {
-        // We call get() only to drain the worker and let its std::move(*l)
-        // settle before we inspect in_flight; the [[nodiscard]] stats are
-        // intentionally unused here.
-        [[maybe_unused]] auto stats = f.get();
-      } catch (...) { // NOLINT(bugprone-empty-catch)
-        // Drain only: a worker exception here is suppressed because we are
-        // already unwinding compact() on bad_alloc and have no useful path
-        // to surface it. compact_one is allocation-free post the ctor's
-        // reserve, so this catch is not expected to fire in practice.
-      }
-    }
-    std::scoped_lock guard(lock_);
-    for (std::shared_ptr<UniqueLoglet> &l : in_flight) {
-      if (l && *l)
-        compactable_loglets_.emplace_back(std::move(*l));
-    }
-    for (UniqueLoglet &ll : claimed) {
-      if (ll)
-        compactable_loglets_.emplace_back(std::move(ll));
-    }
-    warn("compact: deferred {} loglets after bad_alloc", claimed.size());
-    return 0;
+  for (auto &ll : claimed) {
+    in_flight.push_back(std::make_shared<UniqueLoglet>(std::move(ll)));
+    completions.emplace_back(pool_.submit([this, l = in_flight.back()] {
+      CompactionStats s = compact_one(std::move(*l));
+      // Free the source now; later loglets compact into its memory
+      // (#4891). in_flight shares ownership, so dropping `l` would not.
+      (*l).reset();
+      return s;
+    }));
   }
+
+  // wait for the compactions to finish.
+  for (std::future<CompactionStats> &f : completions)
+    stats += f.get();
 
   // print the compaction rate.
   auto seconds = timer.elapsed();

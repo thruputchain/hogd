@@ -60,7 +60,7 @@ public:
   x23::Async<EventStatus<void>> open_block(BlockID block_id);
 
   // Closes a block.
-  // Returns the roots of the block's events trie and outbound tree if
+  // Returns the block's events hash and outbound root if
   // successful.
   // Returns an error if the block is not open.
   x23::Async<EventStatus<EventBlockRoots>>
@@ -130,6 +130,8 @@ public:
     outbox_sync_test_hook_ = std::move(hook);
   }
   static constexpr size_t kMaxTxFailureNotices = 256;
+  static_assert(kMaxTxFailureNotices <=
+                IndexerTxFailureNoticeBatch::max_size());
 
 private:
   enum class BlockOperation { kOpening, kClosing, kCommitting, kAbandoning };

@@ -1,7 +1,6 @@
 #include "hogd/base/log.h"
 
 #include <format>
-#include <new>
 #include <source_location>
 #include <string>
 
@@ -26,7 +25,7 @@ TEST(LogTest, ConsoleLoggerWritesWithoutAllocating)
     logger.vlog(LogLevel::kInfo, "value={}", std::source_location::current(),
                 std::make_format_args(value));
     // Still armed, so the log allocated nothing.
-    EXPECT_THROW(::operator delete(::operator new(1)), std::bad_alloc);
+    EXPECT_TRUE(fail_next_allocation.is_armed());
   }
   EXPECT_TRUE(testing::internal::GetCapturedStderr().ends_with("value=42\n"));
 #endif

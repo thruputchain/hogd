@@ -411,8 +411,8 @@ TEST_F(RcqDoctoredProposalDataTest,
   // Block close: insert_count=2, consume_count=1, observe_count=max(2,1)=2.
   // Current independent checks both pass: 1<=2, 2<=2.
   // A naive sum check would fail: 1+2=3>2.
-  ASSERT_NO_THROW(
-      advance_block(BlockExecutionMode::kBlockExecutionModeValidation));
+  ASSERT_TRUE(
+      try_advance_block(BlockExecutionMode::kBlockExecutionModeValidation));
 }
 
 // ===================================================================
@@ -538,8 +538,8 @@ TEST_F(RcqDoctoredProposalDataTest, PermExclusiveWriteBlocksConcurrentRCQInsert)
     ASSERT_EQ(h.try_commit_transaction()(), ExecResult::ExecResultOK);
   }
 
-  ASSERT_NO_THROW(
-      advance_block(BlockExecutionMode::kBlockExecutionModeValidation));
+  ASSERT_TRUE(
+      try_advance_block(BlockExecutionMode::kBlockExecutionModeValidation));
 }
 
 // Variant of (1): the child frame only peeks (no insert), so it has no
@@ -640,9 +640,8 @@ TEST_F(RcqDoctoredProposalDataTest,
   // replay below reuses the same tx_excl/tx_obs, so committing the honest block
   // would persist their replay nonces and make the doctored re-run fail as a
   // duplicate instead of for the intended (forged-observation) reason. Closing
-  // it still verifies the honest case closes cleanly without throwing.
-  ASSERT_NO_THROW(
-      discard_block(BlockExecutionMode::kBlockExecutionModeValidation));
+  // it still verifies the honest case closes cleanly.
+  discard_block(BlockExecutionMode::kBlockExecutionModeValidation);
 
   // Doctor the proposal: claim peek found {10} (both bits true).
   // The delta at root commit is observation-only (no insert) on a

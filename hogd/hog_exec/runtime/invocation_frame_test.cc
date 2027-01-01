@@ -151,8 +151,7 @@ protected:
 TEST_F(InvocationFrameTest, MintAuthToken)
 {
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
   AuthToken auth_token{.mint_address = make_test_address(0),
                        .expiry_height = 100,
                        .root_node = {.consumer_address = make_test_address(1),
@@ -166,8 +165,7 @@ TEST_F(InvocationFrameTest, MintAuthToken)
   ASSERT_TRUE(
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
 
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0, {});
   ASSERT_FALSE(
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
 }
@@ -175,8 +173,7 @@ TEST_F(InvocationFrameTest, MintAuthToken)
 TEST_F(InvocationFrameTest, ForwardAuthToken)
 {
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
   AuthToken auth_token{.mint_address = make_test_address(0),
                        .expiry_height = 100,
                        .root_node = {.consumer_address = make_test_address(1),
@@ -190,10 +187,8 @@ TEST_F(InvocationFrameTest, ForwardAuthToken)
   ASSERT_TRUE(
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
 
-  ASSERT_TRUE(stack
-                  .start_frame(make_test_address(1), Calldata{}, 0,
-                               forward(token_id.value()))
-                  .has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0,
+                    forward(token_id.value()));
   ASSERT_TRUE(
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
 
@@ -213,8 +208,7 @@ TEST_F(InvocationFrameTest, ForwardAuthToken)
 TEST_F(InvocationFrameTest, RevertsRestoreToken)
 {
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
   AuthToken auth_token{.mint_address = make_test_address(0),
                        .expiry_height = 100,
                        .root_node = {.consumer_address = make_test_address(1),
@@ -228,10 +222,8 @@ TEST_F(InvocationFrameTest, RevertsRestoreToken)
   ASSERT_TRUE(
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
 
-  ASSERT_TRUE(stack
-                  .start_frame(make_test_address(1), Calldata{}, 0,
-                               forward(token_id.value()))
-                  .has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0,
+                    forward(token_id.value()));
   ASSERT_TRUE(
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
 
@@ -272,8 +264,7 @@ TEST_F(InvocationFrameTest, RevertsRestoreToken)
 TEST_F(InvocationFrameTest, ManualRevertReclaims)
 {
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
 
   AuthToken auth_token{.mint_address = make_test_address(0),
                        .expiry_height = 100,
@@ -288,10 +279,8 @@ TEST_F(InvocationFrameTest, ManualRevertReclaims)
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
 
   // forward token to child
-  ASSERT_TRUE(stack
-                  .start_frame(make_test_address(1), Calldata{}, 0,
-                               forward(token_id.value()))
-                  .has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0,
+                    forward(token_id.value()));
   ASSERT_TRUE(
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
 
@@ -310,16 +299,11 @@ TEST_F(InvocationFrameTest, ManualRevertReclaims)
   ASSERT_NE(stack.lookup_auth_token(token_id.value()), nullptr);
 }
 
-TEST_F(InvocationFrameTest, StartFrameReportsSuccess)
+TEST_F(InvocationFrameTest, StartFrameForwardsTokens)
 {
-  // Frame admission is status-returning so that an allocation failure surfaces
-  // as an Unrecoverable SystemError instead of terminating the executor across
-  // SystemCallHandler::start_frame()'s noexcept boundary (#3058). On the normal
-  // path it reports success, including when a token is forwarded into the
-  // child.
+  // A child receives the tokens forwarded by its parent.
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
 
   AuthToken auth_token{.mint_address = make_test_address(0),
                        .expiry_height = 100,
@@ -329,10 +313,8 @@ TEST_F(InvocationFrameTest, StartFrameReportsSuccess)
   auto token_id = mint(stack, auth_token);
   ASSERT_TRUE(token_id.has_value());
 
-  ASSERT_TRUE(stack
-                  .start_frame(make_test_address(1), Calldata{}, 0,
-                               forward(token_id.value()))
-                  .has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0,
+                    forward(token_id.value()));
   ASSERT_TRUE(
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
 }
@@ -340,8 +322,7 @@ TEST_F(InvocationFrameTest, StartFrameReportsSuccess)
 TEST_F(InvocationFrameTest, ManualRevertReclaimsThenReforward)
 {
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
 
   AuthToken auth_token{.mint_address = make_test_address(0),
                        .expiry_height = 100,
@@ -353,10 +334,8 @@ TEST_F(InvocationFrameTest, ManualRevertReclaimsThenReforward)
   ASSERT_TRUE(token_id.has_value());
 
   // forward token to child, which manually reverts
-  ASSERT_TRUE(stack
-                  .start_frame(make_test_address(1), Calldata{}, 0,
-                               forward(token_id.value()))
-                  .has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0,
+                    forward(token_id.value()));
   stack.set_active_frame_return(
       InvocationFrameOutput(InvocationFrameStatusCode::Fault));
   auto result1 =
@@ -369,10 +348,8 @@ TEST_F(InvocationFrameTest, ManualRevertReclaimsThenReforward)
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
 
   // re-forward the same token to a new child that succeeds
-  ASSERT_TRUE(stack
-                  .start_frame(make_test_address(2), Calldata{}, 0,
-                               forward(token_id.value()))
-                  .has_value());
+  stack.start_frame(make_test_address(2), Calldata{}, 0,
+                    forward(token_id.value()));
   ASSERT_TRUE(
       stack.check_auth_tokens_owned(std::span<uint32_t>{&token_id.value(), 1}));
 
@@ -395,8 +372,7 @@ TEST_F(InvocationFrameTest, ChildFramesShareParentBytestring)
   Bytestring const payload(32'768, 0x5a);
 
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
 
   auto finish_child = [&](InvokeStatus<void> status, bool expect_revert) {
     auto result = stack.finish_frame(std::move(status), execution_mode_data_)();
@@ -404,31 +380,29 @@ TEST_F(InvocationFrameTest, ChildFramesShareParentBytestring)
     ASSERT_EQ(result.value().second, expect_revert);
   };
 
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0, {});
   ASSERT_TRUE(stack.get_item_view(addrkey)->set(BytestringItem(payload)));
-  finish_child(InvokeStatus<void>{}, false);
+  finish_child(InvokeStatus<void>{}, /*expect_revert=*/false);
 
   auto const *root_data =
       stack.get_item_view(addrkey)->get<BytestringItem>()->bytes().data();
 
   for (int i = 0; i < 3; ++i) {
-    ASSERT_TRUE(
-        stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+    stack.start_frame(make_test_address(1), Calldata{}, 0, {});
     auto *view = stack.get_item_view(addrkey);
     view->clear_flags();
     EXPECT_EQ(view->get<BytestringItem>()->bytes().data(), root_data);
-    finish_child(InvokeStatus<void>{}, false);
+    finish_child(InvokeStatus<void>{}, /*expect_revert=*/false);
   }
 
   // A sibling that overwrites the key and then reverts leaves the root's
   // bytestring as it was.
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0, {});
   ASSERT_TRUE(stack.get_item_view(addrkey)->set(BytestringItem(Bytestring{1})));
   stack.set_active_frame_return(
       InvocationFrameOutput(InvocationFrameStatusCode::Fault));
-  finish_child(InvokeError{InvokeErrorCode::Deterministic}, true);
+  finish_child(InvokeError{InvokeErrorCode::Deterministic},
+               /*expect_revert=*/true);
 
   auto const &root_item = *stack.get_item_view(addrkey)->get<BytestringItem>();
   EXPECT_EQ(root_item.bytes().data(), root_data);
@@ -440,8 +414,7 @@ TEST_F(InvocationFrameTest, ChildFramesShareParentBytestring)
 TEST_F(InvocationFrameTest, ForwardedTokensAreTheChildsFirstIds)
 {
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
   for (uint8_t consumer : {5, 6, 7}) {
     ASSERT_TRUE(mint(stack, make_token(consumer)).has_value());
   }
@@ -449,9 +422,7 @@ TEST_F(InvocationFrameTest, ForwardedTokensAreTheChildsFirstIds)
   auto const *b = node(stack, 1);
   auto const *c = node(stack, 2);
 
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(1), Calldata{}, 0, forward({2, 0}))
-          .has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0, forward({2, 0}));
   EXPECT_EQ(stack.get_current_frame_parent_supplied_auth_token_count(), 2U);
   EXPECT_EQ(node(stack, 0), c);
   EXPECT_EQ(node(stack, 1), a);
@@ -476,15 +447,13 @@ TEST_F(InvocationFrameTest, ForwardedTokensAreTheChildsFirstIds)
 TEST_F(InvocationFrameTest, ReturnedTokensTakeTheParentsNextIds)
 {
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
   ASSERT_TRUE(mint(stack, make_token(5)).has_value());
   ASSERT_TRUE(mint(stack, make_token(6)).has_value());
   auto const *a = node(stack, 0);
   auto const *b = node(stack, 1);
 
-  ASSERT_TRUE(stack.start_frame(make_test_address(1), Calldata{}, 0, forward(1))
-                  .has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0, forward(1));
   auto minted = mint(stack, make_token(7));
   ASSERT_TRUE(minted.has_value());
   ASSERT_EQ(minted.value(), 1U);
@@ -509,14 +478,12 @@ TEST_F(InvocationFrameTest, ReturnedTokensTakeTheParentsNextIds)
 TEST_F(InvocationFrameTest, ConsumeGivesChildrenTheFramesNextIds)
 {
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
   ASSERT_TRUE(mint(stack, make_token(5)).has_value());
   ASSERT_TRUE(mint(stack, make_token(1, {1, 1})).has_value());
   auto const *t = node(stack, 1);
 
-  ASSERT_TRUE(stack.start_frame(make_test_address(1), Calldata{}, 0, forward(1))
-                  .has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0, forward(1));
   auto consumed = stack.consume_auth_token(0);
   ASSERT_TRUE(consumed.has_value());
   EXPECT_EQ(consumed->token.root_node.get(), t);
@@ -539,8 +506,7 @@ TEST_F(InvocationFrameTest, ConsumeGivesChildrenTheFramesNextIds)
 TEST_F(InvocationFrameTest, ConsumeResultHoldsTheConsumedToken)
 {
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
   ASSERT_TRUE(mint(stack, make_token(0)).has_value());
 
   auto consumed = stack.consume_auth_token(0);
@@ -556,15 +522,12 @@ TEST_F(InvocationFrameTest, ConsumeResultHoldsTheConsumedToken)
 TEST_F(InvocationFrameTest, RevertedConsumeLeavesNoTrace)
 {
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
   ASSERT_TRUE(mint(stack, make_token(1, {1, 1})).has_value());
   auto const *t = node(stack, 0);
 
   for (bool revert : {true, false}) {
-    ASSERT_TRUE(
-        stack.start_frame(make_test_address(1), Calldata{}, 0, forward(0))
-            .has_value());
+    stack.start_frame(make_test_address(1), Calldata{}, 0, forward(0));
     auto consumed = stack.consume_auth_token(0);
     ASSERT_TRUE(consumed.has_value());
     EXPECT_EQ(consumed->new_token_id_start, 1U);
@@ -596,8 +559,7 @@ TEST_F(InvocationFrameTest, RootFrameLeavesItsResult)
           result = std::make_unique<RootFrameResult>(std::move(r));
         },
         *per_tx_db_proxy_, kConfigParams);
-    ASSERT_TRUE(
-        stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+    stack.start_frame(make_test_address(0), Calldata{}, 0, {});
     stack.log_event(TxEmittedEvent{.contract_address = make_test_address(0),
                                    .num_topics = 0,
                                    .serialized_event = {7}});
@@ -626,12 +588,10 @@ TEST_F(InvocationFrameTest, RootFrameLeavesItsResult)
 TEST_F(InvocationFrameTest, CommittedChildEventsStayInLoggingOrder)
 {
   InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
   log_tagged_event(stack, 1);
 
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0, {});
   log_tagged_event(stack, 2);
   log_tagged_event(stack, 3);
   // A frame's own events are the ones logged since it started, but the limit
@@ -655,15 +615,12 @@ TEST_F(InvocationFrameTest, FailedOrRevertedFrameDropsItsEvents)
 {
   for (bool fail : {true, false}) {
     InvocationFrameStack stack(nullptr, *per_tx_db_proxy_, kConfigParams);
-    ASSERT_TRUE(
-        stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+    stack.start_frame(make_test_address(0), Calldata{}, 0, {});
     log_tagged_event(stack, 1);
 
-    ASSERT_TRUE(
-        stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+    stack.start_frame(make_test_address(1), Calldata{}, 0, {});
     log_tagged_event(stack, 2);
-    ASSERT_TRUE(
-        stack.start_frame(make_test_address(2), Calldata{}, 0, {}).has_value());
+    stack.start_frame(make_test_address(2), Calldata{}, 0, {});
     log_tagged_event(stack, 3);
     finish_child(stack);
     log_tagged_event(stack, 4);
@@ -695,17 +652,14 @@ TEST_F(InvocationFrameTest, RootFrameResultHoldsTheTransactionsEvents)
         result = std::make_unique<RootFrameResult>(std::move(r));
       },
       *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
   log_tagged_event(stack, 1);
 
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0, {});
   log_tagged_event(stack, 2);
   finish_child(stack);
 
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(1), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(1), Calldata{}, 0, {});
   log_tagged_event(stack, 3);
   fail_frame(stack);
 
@@ -723,8 +677,7 @@ TEST_F(InvocationFrameTest, FailedRootFrameLeavesNoResult)
   bool left_result = false;
   InvocationFrameStack stack([&](RootFrameResult &&) { left_result = true; },
                              *per_tx_db_proxy_, kConfigParams);
-  ASSERT_TRUE(
-      stack.start_frame(make_test_address(0), Calldata{}, 0, {}).has_value());
+  stack.start_frame(make_test_address(0), Calldata{}, 0, {});
   stack.set_active_frame_return(
       InvocationFrameOutput(InvocationFrameStatusCode::Fault));
   auto result = stack.finish_frame(InvokeError{InvokeErrorCode::Deterministic},

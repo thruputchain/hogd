@@ -1,13 +1,14 @@
 #include <benchmark/benchmark.h>
 
 #include <memory>
-#include <stdexcept>
 
 #include "exec_result.hh"
+#include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_exec/precompiles/context.h"
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/runtime.h"
+#include "hogd/hog_exec/shared.h"
 #include "hogd/init.h"
 #include "hogd/loadgen/erc20_experiment.h"
 #include "loadgen.hh"
@@ -37,60 +38,44 @@ public:
     // A pool of distinct work txs to cycle through; abort keeps them reusable.
     constexpr uint64_t kPoolTxs = 1000;
 
-    try {
-      framework_ = std::make_unique<NativeContractTestFramework>(
-          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
-          /*empty_genesis=*/false);
-      context_ = make_hog_exec_context();
+    framework_ = std::make_unique<NativeContractTestFramework>(
+        /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+        /*empty_genesis=*/false);
+    context_ = make_hog_exec_context();
 
-      ERC20ExperimentState exp(ERC20PaymentsConfig{
-          .num_addresses = num_accounts,
-      });
+    ERC20ExperimentState exp(ERC20PaymentsConfig{
+        .num_addresses = num_accounts,
+    });
 
-      auto init_result = exp.generate_experiment();
-      if (!init_result.has_value()) {
-        throw std::runtime_error("failed to generate erc20 experiment");
+    auto init_result = exp.generate_experiment();
+    CHECK(init_result.has_value());
+    framework_->run_genesis_initialization(
+        init_result.value().genesis_configuration);
+    auto run_initialization_block = [&](auto const &init_block) {
+      for (auto const &tx : init_block) {
+        auto handler =
+            framework_->make_new_system_call_handler(tx.tx, *context_);
+        CHECK(handler.root_invoke()().is_root_success());
+        CHECK_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
+        // mint/initialize emit events; drain them so the committed handler
+        // isn't destroyed with events still pending.
+        CHECK(handler
+                  .emit_events(ExecResult::ExecResultOK,
+                               ProposedTransaction{.signed_tx = tx})()
+                  .has_value());
       }
-      framework_->run_genesis_initialization(
-          init_result.value().genesis_configuration);
-      auto run_initialization_block = [&](auto const &init_block) {
-        for (auto const &tx : init_block) {
-          auto handler =
-              framework_->make_new_system_call_handler(tx.tx, *context_);
-          if (!handler.root_invoke()().is_root_success()) {
-            throw std::runtime_error("initialization transaction failed");
-          }
-          if (handler.try_commit_transaction()() != ExecResult::ExecResultOK) {
-            throw std::runtime_error("failed to commit init transaction");
-          }
-          // mint/initialize emit events; drain them so the committed handler
-          // isn't destroyed with events still pending.
-          if (!handler
-                   .emit_events(ExecResult::ExecResultOK,
-                                ProposedTransaction{.signed_tx = tx})()
-                   .has_value()) {
-            throw std::runtime_error("failed to emit init events");
-          }
-        }
-        framework_->advance_block();
-      };
-      run_initialization_block(init_result.value().genesis_ceremony_txs);
-      for (auto const &init_block : init_result.value().initialization_txs) {
-        run_initialization_block(init_block);
-      }
-
-      auto extend_result = exp.extend_experiment(kPoolTxs, 1'000'000)();
-      if (!extend_result.has_value()) {
-        throw std::runtime_error("failed to extend erc20 experiment");
-      }
-      parallel_batch_to_t(extend_result.value().work_txs, work_txs_,
-                          kNoBatchSizeLimit)();
-      if (work_txs_.empty()) {
-        throw std::runtime_error("no work transactions generated");
-      }
-    } catch (std::exception const &e) {
-      state.SkipWithError(e.what());
+      framework_->advance_block();
+    };
+    run_initialization_block(init_result.value().genesis_ceremony_txs);
+    for (auto const &init_block : init_result.value().initialization_txs) {
+      run_initialization_block(init_block);
     }
+
+    auto extend_result = exp.extend_experiment(kPoolTxs, 1'000'000)();
+    CHECK(extend_result.has_value());
+    parallel_batch_to_t(extend_result.value().work_txs, work_txs_,
+                        kNoBatchSizeLimit)();
+    CHECK(!work_txs_.empty());
   }
 
   void TearDown(benchmark::State & /*state*/) override
@@ -108,10 +93,6 @@ protected:
 
 BENCHMARK_DEFINE_F(PaymentsExecBench, transfer)(benchmark::State &state)
 {
-  if (work_txs_.empty()) {
-    return; // SetUp already called SkipWithError.
-  }
-
   uint64_t gas_per_tx = 0;
   size_t i = 0;
   for (auto _ : state) {
@@ -151,6 +132,7 @@ main(int argc, char *argv[])
   if (ret) {
     return ret;
   }
+  hogd::init_hog_exec_metrics();
   benchmark::Initialize(&argc, argv);
   benchmark::RunSpecifiedBenchmarks();
   benchmark::Shutdown();

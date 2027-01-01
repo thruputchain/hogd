@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <exception>
 #include <format>
 #include <limits>
 #include <mutex>
@@ -117,8 +116,8 @@ ItemLock::try_atomic_change_lock(const ItemChange *before,
 }
 
 HogDbStatus<int128_t>
-ItemLock::commit_change(ItemChange change, const LockContext &ctx) noexcept
-try {
+ItemLock::commit_change(ItemChange change, const LockContext &ctx)
+{
   bool did_finalize = false;
   std::unique_lock<x23::TestLock> lock(lock_, std::defer_lock);
 
@@ -207,32 +206,6 @@ try {
     CHECK_EQ(old_state, kUncommitted);
   }
   return cost;
-} catch (const std::exception &e) {
-  // An allocation failure (bad_alloc / length_error / bad_array_new_length,
-  // all derived from std::exception) can throw partway through commit, leaving
-  // the lock partially mutated -- e.g. an RCQ consume marker published without
-  // the matching balance entry that block close uses to reject it (issue
-  // #2266).  We cannot safely roll the in-memory state back, so surface
-  // kInternal: the RPC layer maps it to an unrecoverable error and halts the
-  // node, rather than leaving a half-committed lock to be staged later.  The
-  // noexcept specifier guarantees that even an exception outside this family
-  // terminates here instead of being downgraded to a recoverable SYSTEM_ERR by
-  // the SRPC dispatcher.
-  //
-  // The log emission itself formats via std::format and can allocate, so under
-  // the same OOM it may throw again.  Fall back to a static, unformatted
-  // message (far less likely to allocate) so the failure is never silent.  If
-  // even that throws, the noexcept boundary terminates -- an acceptable last
-  // resort.
-  try {
-    error("ItemLock::commit_change: unrecoverable allocation/internal failure: "
-          "{}",
-          e.what());
-  } catch (...) {
-    error("ItemLock::commit_change: unrecoverable allocation/internal failure "
-          "(detail unavailable under memory pressure)");
-  }
-  return HogDbError{HogDbCode::kInternal};
 }
 
 HogDbStatus<void>
@@ -352,8 +325,9 @@ ItemLock::handle_try_atomic_from_pending(
     CHECK_PTR(after);
 
     if (after->is_exclusive()) {
-      auto res = std::get<ExclusiveLock>(lock_contents_)
-                     .try_atomic_change_lock(before, after, ctx);
+      auto res =
+          std::get<ExclusiveLock>(lock_contents_)
+              .try_atomic_change_lock(before, after, snapshot_auth_row(), ctx);
       if (!res.has_value()) {
         return res;
       }
@@ -429,7 +403,8 @@ ItemLock::handle_try_atomic_from_pending(
                   "ExclusiveLock must stay stateless for the failure-atomic "
                   "exclusive upgrade to validate on a temporary; see #3152");
     ExclusiveLock exclusive_lock;
-    auto res = exclusive_lock.try_atomic_change_lock(before, after, ctx);
+    auto res = exclusive_lock.try_atomic_change_lock(before, after,
+                                                     snapshot_auth_row(), ctx);
     if (!res.has_value()) {
       return res;
     }
@@ -602,12 +577,7 @@ ItemLock::prepare_lock_contents(const ItemChange *after, const LockContext &ctx,
   }
 
   if (after->is_auth_data()) {
-    // Read the change in place: to_auth_data() would copy the whole auth
-    // table into an optional before AuthLock copies its base again.
-    auto const *auth_data = after->get_inner<PointerItem<AuthDataItem>>();
-    CHECK_PTR(auth_data);
-    lock_contents_.emplace<PointerLock<AuthLock>>(
-        (*auth_data)->base_auth_data(), (*auth_data)->row_exists());
+    lock_contents_.emplace<PointerLock<AuthLock>>(snapshot_auth_row());
     return;
   }
 

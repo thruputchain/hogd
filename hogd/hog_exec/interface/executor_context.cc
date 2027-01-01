@@ -3,7 +3,6 @@
 #include <atomic>
 #include <cassert>
 #include <mutex>
-#include <new>
 #include <optional>
 #include <utility>
 
@@ -130,12 +129,6 @@ ExecutorContext::run_propose_transaction(SignedTransaction signed_tx,
   }
 
   auto proxy = make_per_tx_db_proxy(tx_id);
-  // SystemCallHandler's ctor re-serializes the tx for sha256 (#1905), which
-  // allocates proportional to attacker-influenced input. An exception
-  // escaping an x23 coroutine body is fatal (trace_unhandled_exception is
-  // [[noreturn]]), so contain bad_alloc here; anything else is a genuine bug
-  // and should still terminate.
-  //
   // The handler borrows signed_tx.tx.contracts_to_deploy rather than deep-
   // copying it (the #1538 copy was dropped deliberately): it holds pointers
   // into the vector's elements until try_commit_transaction() returns. The
@@ -143,25 +136,12 @@ ExecutorContext::run_propose_transaction(SignedTransaction signed_tx,
   // x23::Vec's move steals the heap buffer, so the elements stay alive (at
   // stable addresses) in the event coroutine's body for as long as the
   // handler does.
-  std::optional<SystemCallHandler> syscall_handler;
-  try {
-    syscall_handler.emplace(signed_tx.tx, *snapshot_cache_, std::move(proxy),
-                            make_per_tx_event_server_proxy(tx_id),
-                            ProposalModeCtor{}, *context);
-  } catch (std::bad_alloc const &e) {
-    // The diagnostic itself allocates while formatting and can throw again
-    // under the same memory pressure, so guard it and fall back to the
-    // no-allocation reporter (cf. database_proxy.cc commit_transaction).
-    try {
-      error("Unrecoverable: SystemCallHandler construction failed: {}",
-            e.what());
-    } catch (...) {
-      report_dropped_log("SystemCallHandler ctor failure diagnostic");
-    }
-    co_return ExecProposeResult(ExecResult::ExecResultUnrecoverable);
-  }
-  co_await syscall_handler->root_invoke();
-  auto exec_res = co_await syscall_handler->try_commit_transaction();
+  SystemCallHandler syscall_handler(signed_tx.tx, *snapshot_cache_,
+                                    std::move(proxy),
+                                    make_per_tx_event_server_proxy(tx_id),
+                                    ProposalModeCtor{}, *context);
+  co_await syscall_handler.root_invoke();
+  auto exec_res = co_await syscall_handler.try_commit_transaction();
 
   auto out = ExecProposeResult(exec_res);
 
@@ -171,10 +151,10 @@ ExecutorContext::run_propose_transaction(SignedTransaction signed_tx,
   case ExecResult::ExecResultTxRootFrameReverted:
     // Committed, so the handler is done with its proposal data: move it into
     // the reply. The event emission still needs its own copy.
-    out.proposal_data() = syscall_handler->extract_proposal_data();
+    out.proposal_data() = syscall_handler.extract_proposal_data();
     // Move signed_tx (unused after this) so the attacker-influenced tx is not
     // deep-copied into the event coroutine's body.
-    spawn_event_emission(*syscall_handler, exec_res,
+    spawn_event_emission(syscall_handler, exec_res,
                          ProposedTransaction{
                              .signed_tx = std::move(signed_tx),
                              .nondeterministic_proposal_data =
@@ -206,33 +186,21 @@ ExecutorContext::run_validate_transaction(ProposedTransaction tx,
     co_return ExecResult::ExecResultTxValidationFailure;
   }
   auto proxy = make_per_tx_db_proxy(tx_id);
-  // Same bad_alloc containment and contracts_to_deploy borrow as
-  // run_propose_transaction; std::move(tx) below is safe for the same reason.
-  std::optional<SystemCallHandler> syscall_handler;
-  try {
-    syscall_handler.emplace(tx.signed_tx.tx, *snapshot_cache_, std::move(proxy),
-                            make_per_tx_event_server_proxy(tx_id),
-                            ValidationModeCtor{
-                                tx.nondeterministic_proposal_data},
-                            *context);
-  } catch (std::bad_alloc const &e) {
-    try {
-      error("Unrecoverable: SystemCallHandler construction failed: {}",
-            e.what());
-    } catch (...) {
-      report_dropped_log("SystemCallHandler ctor failure diagnostic");
-    }
-    co_return ExecResult::ExecResultUnrecoverable;
-  }
-  co_await syscall_handler->root_invoke();
-  auto exec_res = co_await syscall_handler->try_commit_transaction();
+  // Same contracts_to_deploy borrow as run_propose_transaction; std::move(tx)
+  // below is safe for the same reason.
+  SystemCallHandler syscall_handler(
+      tx.signed_tx.tx, *snapshot_cache_, std::move(proxy),
+      make_per_tx_event_server_proxy(tx_id),
+      ValidationModeCtor{tx.nondeterministic_proposal_data}, *context);
+  co_await syscall_handler.root_invoke();
+  auto exec_res = co_await syscall_handler.try_commit_transaction();
 
   if (exec_res == ExecResult::ExecResultOK ||
       exec_res == ExecResult::ExecResultTxDeterministicError ||
       exec_res == ExecResult::ExecResultTxRootFrameReverted) {
     // [tx] is unused after this; move it so the attacker-influenced proposal
     // body is never deep-copied into the event coroutine.
-    spawn_event_emission(*syscall_handler, exec_res, std::move(tx));
+    spawn_event_emission(syscall_handler, exec_res, std::move(tx));
   }
   co_return exec_res;
 }
@@ -242,20 +210,8 @@ ExecutorContext::emit_and_release(SystemCallHandler &handler,
                                   ExecResult exec_res,
                                   ProposedTransaction proposed_tx)
 {
-  // co_await keeps the event coroutine owned here, so a later allocation can't
-  // destroy it mid-flight. The emit_events and event-proxy ramps allocate their
-  // frames inside this detached body, where an escaping bad_alloc would
-  // terminate the executor; contain it so the failure is recorded as a block
-  // event error instead. A caught bad_alloc only ever fires before the RPC
-  // starts or after it has completed, never while one is in flight.
-  // log_event_return releases the ledger on every path.
-  try {
-    log_event_return(
-        co_await handler.emit_events(exec_res, std::move(proposed_tx)));
-  } catch (std::bad_alloc const &) {
-    log_event_return(
-        SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}});
-  }
+  log_event_return(
+      co_await handler.emit_events(exec_res, std::move(proposed_tx)));
 }
 
 void
@@ -266,15 +222,7 @@ ExecutorContext::spawn_event_emission(SystemCallHandler &handler,
   // Release: the bump must be visible before other threads see it; finish_block
   // drains the ledger at shutdown once acquire_reference() starts failing.
   pending_event_calls_.fetch_add(1, std::memory_order_release);
-  // emit_and_release's own ramp frame allocates here, before its body runs; on
-  // bad_alloc record a block event error and release the ledger. Allocations
-  // inside the body are contained there, so no path strands the ledger.
-  try {
-    emit_and_release(handler, exec_res, std::move(proposed_tx));
-  } catch (std::bad_alloc const &) {
-    log_event_return(
-        SystemStatus<void>{SystemError{SystemErrorCode::Unrecoverable}});
-  }
+  emit_and_release(handler, exec_res, std::move(proposed_tx));
 }
 
 void
@@ -283,15 +231,7 @@ ExecutorContext::log_event_return(SystemStatus<void> err)
   if (!err.has_value()) {
     std::unique_lock lock(event_accumulate_mutex_);
     event_error_ = err.error().code();
-    // This runs in an x23::Detached callback, where an escaping exception is
-    // fatal, and formatting the diagnostic can throw under memory pressure.
-    // Guard it and fall back to the no-allocation reporter, same as the
-    // SystemCallHandler ctor paths above; the decrement below still runs.
-    try {
-      error("event error: {}", std::to_underlying(event_error_.value()));
-    } catch (...) {
-      report_dropped_log("event error diagnostic");
-    }
+    error("event error: {}", std::to_underlying(event_error_.value()));
   }
   // Use release ordering to ensure all event RPC operations (including
   // server-side add_event/write_event) are visible before the decrement.
@@ -312,6 +252,9 @@ ExecutorContext::await_event_return()
       co_await default_threadpool().bg();
     }
   }
+  // A late validation can register a new event call after the count reads
+  // zero, so its callback may still write event_error_ concurrently.
+  std::scoped_lock lock(event_accumulate_mutex_);
   co_return event_error_;
 }
 

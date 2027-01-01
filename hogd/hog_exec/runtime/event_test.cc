@@ -1656,5 +1656,25 @@ TEST(EventServerProxyMapping, BadBlockIdIsAbandonAndDoubleEmitIsUnrecoverable)
   EXPECT_EQ(second.error().code(), SystemErrorCode::Unrecoverable);
 }
 
+TEST(EventServerProxyMapping, LostConnectionIsUnrecoverable)
+{
+  auto event_server = std::make_unique<EventServerWrapper>();
+  EventServerProxy proxy(x23::HostPort{"localhost", event_server->exec_port()});
+  event_server.reset();
+
+  auto open = proxy.open_block(1)();
+  ASSERT_FALSE(open.has_value());
+  EXPECT_EQ(open.error().code(), SystemErrorCode::Unrecoverable);
+
+  auto emit = proxy.emit_event(1, 0, TxEventLog{}, ProposedTransaction{},
+                               OutboundMessageBatch{})();
+  ASSERT_FALSE(emit.has_value());
+  EXPECT_EQ(emit.error().code(), SystemErrorCode::Unrecoverable);
+
+  auto close = proxy.close_block(1)();
+  ASSERT_FALSE(close.has_value());
+  EXPECT_EQ(close.error().code(), SystemErrorCode::Unrecoverable);
+}
+
 // NOLINTEND(bugprone-exception-escape)
 } // namespace hogd

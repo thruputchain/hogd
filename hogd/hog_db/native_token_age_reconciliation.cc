@@ -230,8 +230,9 @@ reconcile_startup_native_token_ages(HogDbDAO &db,
   // ([char] is an arbitrary placeholder value; we only use the keys.)
   ConcurrentMap<Address, char> addresses;
   db.get_ramdb().get_each_parallel(
+      // NOLINTNEXTLINE(bugprone-exception-escape)
       [&addresses](std::span<const std::byte> key, uint8_t /*type*/,
-                   std::span<const std::byte> /*value*/) {
+                   std::span<const std::byte> /*value*/) noexcept {
         if (is_prefixed_address_key(key, Prefix::kBalance) ||
             is_prefixed_address_key(key, Prefix::kNativeTokenAge)) {
           addresses.insert_or_get(address_from_prefixed_key(key));

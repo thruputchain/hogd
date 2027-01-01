@@ -92,14 +92,8 @@ public:
     while (value_bucket != nullptr) {
       auto *next_bucket =
           value_bucket->next_ptr_.load(std::memory_order_acquire);
-      try {
-        f(std::make_pair(std::cref(value_bucket->key_),
-                         std::ref(value_bucket->value_)));
-      } catch (...) {
-        value_bucket->~value_bucket_t();
-        clear(next_bucket);
-        throw;
-      }
+      f(std::make_pair(std::cref(value_bucket->key_),
+                       std::ref(value_bucket->value_)));
       value_bucket->~value_bucket_t();
       value_bucket = next_bucket;
     }

@@ -16,7 +16,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
-#include <exception>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -29,6 +28,7 @@
 #include "hogd/base/bits.h"
 #include "hogd/base/log.h"
 #include "hogd/base/span.h"
+#include "hogd/base/status.h"
 #include "hogd/base/types.h"
 #include "hogd/ramdb/constants.h"
 
@@ -364,7 +364,11 @@ struct LogletUsageStats {
 // LogletAllocator manages the allocation of loglets.
 class LogletAllocator {
 public:
-  // create is a factory method to construct a log allocator.
+  // probe reports whether create can map len bytes.
+  static ErrnoStatus<void> probe(size_t len);
+
+  // create is a factory method to construct a log allocator. It panics if it
+  // cannot map len bytes.
   static std::unique_ptr<LogletAllocator>
   create(size_t len, size_t reserved_count,
          std::function<void()> low_mem_observer);
@@ -498,32 +502,20 @@ public:
   UniqueLoglet(LogletAllocator &allocator, Loglet *ll)
     : allocator_(&allocator), ll_(ll)
   {}
-  ~UniqueLoglet()
-  {
-    try {
-      reset();
-    } catch (const std::exception &e) {
-      error("Couldn't free UniqueLoglet: {}", e.what());
-    }
-  }
+  // NOLINTNEXTLINE(bugprone-exception-escape)
+  ~UniqueLoglet() { reset(); }
 
   // Enable move and disable copy.
   UniqueLoglet(UniqueLoglet &&ul) noexcept
     : allocator_(ul.allocator_), ll_(std::exchange(ul.ll_, nullptr))
   {}
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   UniqueLoglet &operator=(UniqueLoglet &&ul) noexcept
   {
     if (this == &ul)
       return *this;
     allocator_ = ul.allocator_;
-    if (ll_) {
-      try {
-        allocator_->free(ll_);
-      } catch (const std::exception &e) {
-        error("Couldn't free UniqueLoglet: {}", e.what());
-      }
-    }
-    ll_ = std::exchange(ul.ll_, nullptr);
+    reset(std::exchange(ul.ll_, nullptr));
     return *this;
   }
   UniqueLoglet(const UniqueLoglet &ul) = delete;

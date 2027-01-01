@@ -2,7 +2,6 @@
 
 #include <format>
 #include <mutex>
-#include <stdexcept>
 #include <string_view>
 
 #include "hogd/base/log.h"
@@ -17,8 +16,8 @@ log_error(std::string_view message, Args &&...args)
 {
   auto str = std::vformat(message, std::make_format_args(args...));
   error("{}", str);
-  if (BlockIDStateManager::throw_on_error_) {
-    throw std::runtime_error(str);
+  if (BlockIDStateManager::panic_on_error_) {
+    panic("{}", str);
   }
 }
 } // namespace

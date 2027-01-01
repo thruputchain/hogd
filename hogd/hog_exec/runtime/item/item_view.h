@@ -1,13 +1,14 @@
 #pragma once
 
+#include <array>
 #include <cassert>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
-#include <unordered_map>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "address_auth.hh"
 #include "auth_claim.hh"
@@ -222,11 +223,19 @@ private:
 
   void construct_consume_delta();
 
+  // Frame copies share the entries (#5312). Safe: an entry never changes once
+  // added.
+  using SharedEntries = std::vector<Rc<const QueueEntry>>;
+  struct ConsumeDelta {
+    RetrocausalQueuePastBlockConsumeDelta past_block_consume;
+    SharedEntries current_block_consumed;
+  };
+
   // The delta under construction. get_delta() encodes consume and replace as
   // the wire's RetrocausalQueueConsume.
   struct QueueDelta {
-    x23::Ptr<RetrocausalQueueConsumeDelta> consume;
-    RetrocausalQueueInsertDelta insert;
+    x23::Ptr<ConsumeDelta> consume;
+    SharedEntries added_entries;
     // Set for a key this transaction deleted or overwrote; consume then holds
     // only current-block entries.
     bool replace = false;
@@ -292,6 +301,7 @@ public:
   void change_public_key(uint32_t key_index, PublicKeyConfigOpt new_key)
   {
     assert(internal_auth_data_);
+    assert(key_index < kMaxSigners);
     internal_auth_data_->pk_changes_[key_index] =
         make_rc<const PublicKeyConfigOpt>(std::move(new_key));
   }
@@ -300,9 +310,8 @@ public:
   PublicKeyConfigOpt const *public_key_change(uint32_t key_index) const
   {
     assert(internal_auth_data_);
-    auto it = internal_auth_data_->pk_changes_.find(key_index);
-    return it == internal_auth_data_->pk_changes_.end() ? nullptr
-                                                        : it->second.get();
+    assert(key_index < kMaxSigners);
+    return internal_auth_data_->pk_changes_[key_index].get();
   }
 
   void set_required_weight(Weight w)
@@ -313,9 +322,9 @@ public:
 
 private:
   struct InternalAuthData {
-    // Frame copies share the keys (#5111). Safe: they are never changed in
-    // place.
-    std::unordered_map<uint32_t, Rc<const PublicKeyConfigOpt>> pk_changes_;
+    // Indexed by signer; null for no change. Frame copies share the keys
+    // (#5111), which are never changed in place.
+    std::array<Rc<const PublicKeyConfigOpt>, kMaxSigners> pk_changes_;
     std::optional<Weight> required_weight_;
   };
   std::unique_ptr<InternalAuthData> internal_auth_data_;
