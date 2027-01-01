@@ -54,6 +54,8 @@ concept publishes_on_commit =
       contents.publish(Contents::copy_for_publication(change, ctx));
     };
 
+static_assert(publishes_on_commit<BytestringLock>);
+
 } // namespace
 
 HogDbStatus<int128_t>
