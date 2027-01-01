@@ -38,9 +38,8 @@ class Scheduler {
 public:
   static constexpr BlockHeight kTransactionOutcomeBlockLifetime = 50;
   static constexpr size_t kMaxTransactionOutcomes = 50'000'000;
-  // The most native-token ages one DbSched1 record carries, requested or
-  // written. A NativeTokenAge is 104 bytes on the wire, so a record stays near
-  // 7 MiB, under x23's 16 MiB default record cap, whichever way it travels.
+  // Read up to 6.5 MiB of ages per reply. Writes use a smaller limit
+  // on the shared connection.
   static constexpr size_t kMaxNativeTokenAgesPerRecord = size_t{1} << 16;
   // How often the background writer sends changed native-token ages to
   // hog_db. Each write carries only the accounts whose cached [NativeTokenAge]
