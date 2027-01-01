@@ -33,6 +33,7 @@
 #include "hogd/container/merkle/merkle_trie.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/genesis/genesis_constants.h"
 #include "hogd/hog_mempool/config_hash.h"
 #include "hogd/hog_mempool/registration.h"
 #include "hogd/hog_mempool/rpc_from_auth.h"
@@ -297,6 +298,9 @@ public:
           EventCanonicalTip{.block_id = last_committed_block_.id,
                             .consensus_value = last_committed_block_.value});
       scheduler_->set_current_block(0);
+      DbBalancePage root{};
+      root.balances.push_back({.address = kGenesisRootContractAddress});
+      scheduler_->restore_balances(root);
       co_await Health::instance().set_current_block_height(0);
       MempoolMetrics::instance().current_block_height.record(0);
       MempoolMetrics::instance().scheduler_pending_tx_count.record(
@@ -691,14 +695,32 @@ private:
          show_byte_array(
              last_committed_block_.value.proposal_header.events_hash),
          show_byte_array(last_committed_block_.storage_long_hash));
+
+    const BlockHeight height =
+        last_committed_block_.value.proposal_header.block_height;
+    auto scheduler = std::make_shared<Scheduler>(height);
+    if (height >= 0) {
+      uint64_t remaining = 0;
+      do {
+        auto result =
+            co_await db_sched_client_->dbsched_get_balance_page(height,
+                                                                remaining);
+        if (result.result() != DbSchedResult::DbSchedResultOK) {
+          X23_THROW_OR_ABORT(std::runtime_error(
+              std::format("balance recovery failed at height {}: {}", height,
+                          std::to_underlying(result.result()))));
+        }
+        const auto &page = result.page();
+        CHECK(remaining == 0 || page.remaining == remaining - 1);
+        scheduler->restore_balances(page);
+        remaining = page.remaining;
+      } while (remaining != 0);
+    }
+    scheduler_ = std::move(scheduler);
     Registration::registration().publish_event_canonical_tip(
         EventCanonicalTip{.block_id = last_committed_block_.id,
                           .consensus_value = last_committed_block_.value});
 
-    scheduler_ = std::make_shared<Scheduler>(
-        /*current_block=*/last_committed_block_.value.proposal_header
-            .block_height,
-        db_sched_client_);
     co_await Health::instance().set_current_block_height(
         last_committed_block_.value.proposal_header.block_height);
     MempoolMetrics::instance().current_block_height.record(

@@ -127,6 +127,11 @@ MempoolTestInfra::start(const Options &options)
   register_db_with_mempool();
   register_auth_with_mempool();
   register_coordinator_with_mempool()();
+  if (!ctx_->has_committed_tip()) {
+    for (const auto &address : kAccountAddresses) {
+      grant_initial_tokens_for_account(address);
+    }
+  }
 
   if (!options.skip_genesis_block) {
     const StorageCostModel cost_model = StorageCostModel::default_cost_model();
@@ -161,7 +166,6 @@ MempoolTestInfra::prepare_for_failed_construction() noexcept
       mempool_coord_server_.impl()->scheduler();
   if (scheduler != nullptr) {
     sched_db_server_.impl()->reset_scheduler()();
-    scheduler->shut_down();
   }
   executor_.shut_down();
 }

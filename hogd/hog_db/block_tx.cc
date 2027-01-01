@@ -385,7 +385,8 @@ BlockTX::commit(WorkerPool &pool) noexcept
         auto value = inner->get_committed_delta(
             lock_context(make_address_balance_item_key(v.first)));
 
-        if (value == 0) {
+        // Report creation even when storage consumed the entire credit.
+        if (value == 0 && !inner->creates_balance()) {
           return;
         }
 

@@ -3011,10 +3011,8 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         co_return;
       });
 
-  // HogDb commit publishes transfer deltas, and MempoolDbRpc writes average
-  // native-token ages to DB after processing those deltas. Keep this lock held
-  // until the scheduler has applied pending native-token ages and DB commit is
-  // complete, matching the synchronization the pre-DAG code relied on.
+  // Wait for the pending age update and the DB commit before allowing
+  // the scheduler to apply the published transfer deltas.
   auto release_native_token_age_node =
       commit_dag.async<void>("release pending native-token age update",
                              commit_dag.after(scheduler_update_node,

@@ -10,7 +10,6 @@
 #include <tuple>
 #include <utility>
 
-#include "db_sched.hh"
 #include "sched_db.hh"
 #include "types.hh"
 
@@ -138,8 +137,6 @@ TEST_F(ShardOwnershipTest, ConservationCheckRunsOnSingleShardOnly)
 {
   auto mint = [this](Address const &addr) {
     ASSERT_TRUE(db_.write_address_balance(addr, 1000));
-    ASSERT_TRUE(db_.write_address_average_native_token_age(
-        NativeTokenAge{.address = addr.get_raw()}));
   };
 
   db_.enable_debug_invariants(StorageCostModel::default_cost_model(),

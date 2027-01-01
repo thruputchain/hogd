@@ -14,7 +14,6 @@
 #include "consensus.hh"
 #include "contract.hh"
 #include "db_conflict.hh"
-#include "db_sched.hh"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
@@ -45,21 +44,6 @@
 #include "x23/tests/death_test.h"
 
 namespace hogd {
-
-namespace {
-
-NativeTokenAge
-make_native_token_age(uint128_t num_native_tokens, BlockHeight average_age)
-{
-  auto num_native_tokens_xdr = to_xdr(num_native_tokens);
-  return NativeTokenAge{
-      .address = ContractAddress{},
-      .num_native_tokens = {{num_native_tokens_xdr, num_native_tokens_xdr,
-                             num_native_tokens_xdr}},
-      .average_ages = {{average_age, average_age, average_age}}};
-}
-
-} // namespace
 
 TEST(RecoveryTests, RPCContextAcceptsMissingDbTipAsFresh)
 {
@@ -208,12 +192,13 @@ TEST(RecoveryTests, RecoveryVaryingItems)
     auto dao = HogDbDAO(RAMDB(std::move(*db)));
     EXPECT_EQ(dao.compute_full_db_hash(), StorageLongHash{});
 
-    // add some items to the database
-    // some items that are not in the db hash
-    CHECK(
-        dao.write_address_average_native_token_age(make_native_token_age(0U, 4))
-            .has_value());
-    // some items that are in the db hash
+    // Ignore retired scheduler rows in an existing database.
+    auto age_key =
+        make_address_key(Address(ContractAddress{}), Prefix::kNativeTokenAge);
+    constexpr std::array<std::byte, 1> stale{};
+    ASSERT_TRUE(
+        dao.get_ramdb().put(std::as_bytes(std::span(age_key)), 0, stale));
+    EXPECT_EQ(dao.compute_full_db_hash(), StorageLongHash{});
 
     RPCContext ctx(std::move(dao), nullptr);
     ctx.initialize_cost_model(StorageCostModel(StorageCostModelXdr{

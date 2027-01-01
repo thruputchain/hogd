@@ -115,7 +115,7 @@ DeployedContractHash native_default_wallet_hash();
 NetworkConfig stock_network_config();
 
 // Visit the contract code, deployments and auth data installed at height 0.
-// The database also initializes the root's zero balance and native-token age.
+// The database also initializes the root's zero balance.
 void visit_genesis_execution_prerequisites(
     GenesisConfiguration const &config,
     std::function<void(std::shared_ptr<const Contract>)> const &visit_contract,

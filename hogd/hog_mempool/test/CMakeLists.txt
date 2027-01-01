@@ -17,6 +17,7 @@ add_dependencies(mempool_test_infra
 add_library(mempool_test_objects OBJECT
   mempool_test.cc
   scheduler_test.cc
+  native_token_age_test.cc
   config_hash_test.cc
 )
 target_compile_definitions(mempool_test_objects PRIVATE

@@ -2465,10 +2465,7 @@ TEST(Mempool, NewlyDeployedContractNativeTokenCount)
             static_cast<uint128_t>(*deployed_address_balance));
 }
 
-// An age write becomes durable only with the next commit's sync, so a node that
-// stops right after first funding an account recovers an all-zero age row.
-// Reconciliation must credit the tokens as received at the recovered height.
-TEST(Mempool, RestartReconcilesUnwrittenNativeTokenAgeAsReceivedAtTip)
+TEST(Mempool, RestartSeedsBalanceAsReceivedAtTip)
 {
   TmpDir db_dir;
   const auto [tx, deployed_address] =
@@ -2522,29 +2519,12 @@ TEST(Mempool, RestartReconcilesUnwrittenNativeTokenAgeAsReceivedAtTip)
       restarted.read_address_balance(deployed_address);
   ASSERT_TRUE(balance.has_value());
   EXPECT_GT(*balance, 0);
-  HogDbStatus<NativeTokenAge> recovered_age =
-      restarted.read_address_average_native_token_age(deployed_address);
-  ASSERT_TRUE(recovered_age.has_value());
-  for (size_t group = 0; group < kNativeTokenAgeNumGroups; ++group) {
-    ASSERT_EQ(from_xdr(recovered_age->num_native_tokens[group]), 0UL)
-        << "the age write survived the restart, so reconciliation has nothing "
-           "to recover";
-  }
-
-  // What hog-db's main and hog-devnode run before the scheduler reads a row.
-  ASSERT_TRUE(restarted.reconcile_native_token_ages_at_recovered_tip());
-
-  recovered_age =
-      restarted.read_address_average_native_token_age(deployed_address);
-  ASSERT_TRUE(recovered_age.has_value());
+  auto [recovered_age, lock] =
+      restarted.mempool_coord_rpc().scheduler()->get_cached_native_token_age(
+          deployed_address);
   EXPECT_EQ(from_xdr(
                 recovered_age->num_native_tokens[kNativeTokenAgeGroupReceived]),
             static_cast<uint128_t>(*balance));
-  EXPECT_EQ(from_xdr(recovered_age
-                         ->num_native_tokens[kNativeTokenAgeGroupToSchedule]),
-            0UL);
-  // The restart is invisible: the account recovers exactly the age the
-  // scheduler had cached before it.
   EXPECT_EQ(*recovered_age, age_before_restart);
 }
 
@@ -5893,19 +5873,17 @@ TEST(Mempool, GenesisValidationIsAtomicAndRequiresCommit)
       server.read_address_balance(kGenesisRootContractAddress);
   ASSERT_TRUE(root_balance.has_value());
   EXPECT_EQ(*root_balance, 0);
-  const auto root_age =
-      server.read_address_average_native_token_age(kGenesisRootContractAddress);
-  ASSERT_TRUE(root_age.has_value());
-  NativeTokenAge expected_age{};
-  expected_age.address = kGenesisRootContractAddress;
-  EXPECT_EQ(*root_age, expected_age);
+  {
+    const auto [age, lock] =
+        server.mempool_coord_rpc().scheduler()->get_cached_native_token_age(
+            kGenesisRootContractAddress);
+    NativeTokenAge expected_age{.address = kGenesisRootContractAddress};
+    EXPECT_EQ(*age, expected_age);
+  }
   for (const auto &address : {kNativeTokenContractAddress, *native_account}) {
     const auto balance = server.read_address_balance(address);
     ASSERT_FALSE(balance.has_value());
     EXPECT_EQ(balance.error(), HogDbCode::kNotFound);
-    const auto age = server.read_address_average_native_token_age(address);
-    ASSERT_FALSE(age.has_value());
-    EXPECT_EQ(age.error(), HogDbCode::kNotFound);
   }
   auto replay_meta =
       server.read_address_replay_cache_meta(kGenesisRootContractAddress);

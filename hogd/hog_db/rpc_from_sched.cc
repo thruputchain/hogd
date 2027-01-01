@@ -3,12 +3,14 @@
 #include "hogd/hog_db/rpc_from_sched.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <utility>
+#include <vector>
 
 // generated x23 headers
 #include "address_auth.hh"
@@ -20,6 +22,7 @@
 
 #include "hogd/base/compiler.h"
 #include "hogd/base/network_config_params.h"
+#include "hogd/base/perthread.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/base/string.h"
@@ -33,7 +36,6 @@
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
-#include "hogd/container/merkle/hex_array.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/genesis/genesis_constants.h"
@@ -67,49 +69,69 @@ to_db_result(HogDbStatus<T> ret)
 
 } // namespace
 
-NativeTokenAgeResults
-HogDbSchedRpc::dbsched_get_native_token_ages(
-    const ContractAddressBatch &addresses)
+DbBalancePageResult
+HogDbSchedRpc::dbsched_get_balance_page(BlockHeight height, uint64_t remaining)
 {
-  HogDbDAO &db = ctx_.get_db();
-  NativeTokenAgeResults ret;
-  ret.reserve(addresses.size());
-
-  for (const ContractAddress &address : addresses) {
-    HogDbStatus<NativeTokenAge> status =
-        db.read_address_average_native_token_age(address);
-    if (status) {
-      ret.emplace_back(DbSchedResult::DbSchedResultOK);
-      ret.back().native_token_age() = status.value();
-      continue;
-    }
-
-    // Each balance has a matching age record. Startup reconciliation checks
-    // that both records exist before serving reads.
-    if (status.error() == HogDbCode::kNotFound) {
-      ret.emplace_back(DbSchedResult::DbSchedResultUnfunded);
-      continue;
-    }
-    warn("Failed to read native-token age for address {}: {}",
-         HexArray(address).str(), status.error());
-    ret.emplace_back(DbSchedResult::DbSchedResultError);
+  std::scoped_lock pass(ctx_.ramdb_write_pass_lock());
+  if (height < 0 || height != ctx_.get_height_threadsafe()) {
+    return DbBalancePageResult(DbSchedResult::DbSchedResultInvalidParentId);
   }
-  return ret;
-}
-
-DbSchedResult
-HogDbSchedRpc::dbsched_write_native_token_ages(const NativeTokenAgeBatch &ages)
-{
-  // A ramdb write pass: must not overlap commit_block()'s sync (#3397).
-  std::scoped_lock write_pass(ctx_.ramdb_write_pass_lock());
-
-  HogDbDAO &db = ctx_.get_db();
-  for (const NativeTokenAge &age : ages) {
-    if (!db.write_address_average_native_token_age(age)) {
-      return DbSchedResult::DbSchedResultError;
+  if (remaining == 0) {
+    balance_pages_.clear();
+    scan_height_ = height;
+    PerThread<std::vector<DbBalancePage>> pages;
+    std::atomic<bool> corrupt = false;
+    ctx_.get_db().get_ramdb().get_each_parallel(
+        [&](std::span<const std::byte> key, uint8_t type,
+            std::span<const std::byte> value) noexcept {
+          if (key.empty() ||
+              static_cast<Prefix>(key.front()) != Prefix::kBalance) {
+            return;
+          }
+          if (key.size() != kAddressSize + 1 || type != kNNInt128 ||
+              value.size() != sizeof(int128_xdr)) {
+            corrupt = true;
+            return;
+          }
+          const auto balance =
+              int128_from_xdr_bytes(value.first<sizeof(int128_xdr)>());
+          if (balance < 0) {
+            corrupt = true;
+            return;
+          }
+          auto &local = *pages;
+          if (local.empty() ||
+              local.back().balances.size() == kMaxBalancesPerPage) {
+            local.emplace_back();
+          }
+          auto &row = local.back().balances.emplace_back();
+          std::ranges::copy(
+              key.subspan(1),
+              std::as_writable_bytes(std::span(row.address)).begin());
+          row.amount = to_xdr(static_cast<uint128_t>(balance));
+        });
+    if (corrupt) {
+      error("invalid balance row at height {}", height);
+      return DbBalancePageResult(DbSchedResult::DbSchedResultError);
     }
+    auto lock = pages.lock_threads();
+    pages.for_each(lock, [this](auto &local) {
+      for (auto &page : local) {
+        balance_pages_.push_back(std::move(page));
+      }
+    });
   }
-  return DbSchedResult::DbSchedResultOK;
+  else if (height != scan_height_ || remaining != balance_pages_.size()) {
+    return DbBalancePageResult(DbSchedResult::DbSchedResultError);
+  }
+
+  DbBalancePageResult result(DbSchedResult::DbSchedResultOK);
+  if (!balance_pages_.empty()) {
+    result.page() = std::move(balance_pages_.back());
+    balance_pages_.pop_back();
+  }
+  result.page().remaining = balance_pages_.size();
+  return result;
 }
 
 DbAddressAuthDataBatchResult
@@ -154,14 +176,9 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
                             PerThreadARC<BlockTX> *btx,
                             const StorageLongHash &db_hash)
 {
-  // This whole function is one ramdb write pass ending in sync(): the
-  // changeset apply, the dbtip update, and the commit/snapshot. Holding
-  // the pass lock throughout keeps other write passes (the native-token-age
-  // batch) from overlapping the sync (#3397). No co_await may run inside this
-  // scope: commit_block must stay synchronous.
+  // Keep commits and startup balance scans disjoint through sync.
   std::scoped_lock write_pass(ctx_.ramdb_write_pass_lock());
 
-  // Install/clear inside the write pass: other write passes read invariants_.
   if constexpr (is_debug_build()) {
     ctx_.get_db().enable_debug_invariants(ctx_.get_cost_model(),
                                           ctx_.get_shard_identity());
@@ -519,22 +536,14 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
   }
 
   // The root must pass ordinary transaction admission before its first
-  // invocation can mint tokens. Install the balance and its matching age
-  // together, as BalanceLock does for accounts created by transactions.
+  // invocation can mint tokens. A zero balance distinguishes it from an
+  // unfunded address.
   if (auto r =
           ctx_.get_db().write_address_balance(kGenesisRootContractAddress, 0);
       !r) {
     error("failed to write genesis root balance: {}", r.error());
     co_return DbSchedResult::DbSchedResultError;
   }
-  NativeTokenAge root_age{};
-  root_age.address = kGenesisRootContractAddress;
-  if (auto r = ctx_.get_db().write_address_average_native_token_age(root_age);
-      !r) {
-    error("failed to write genesis root native-token age: {}", r.error());
-    co_return DbSchedResult::DbSchedResultError;
-  }
-
   if constexpr (is_debug_build()) {
     block_id_state_manager_.log_block_id_tip(kGenesisBlockID);
   }

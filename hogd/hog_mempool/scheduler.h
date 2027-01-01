@@ -2,15 +2,11 @@
 
 #include <array>
 #include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
-#include <stop_token>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -38,33 +34,12 @@ class Scheduler {
 public:
   static constexpr BlockHeight kTransactionOutcomeBlockLifetime = 50;
   static constexpr size_t kMaxTransactionOutcomes = 50'000'000;
-  // The most native-token ages one DbSched1 record carries, requested or
-  // written. A NativeTokenAge is 104 bytes on the wire, so a record stays near
-  // 7 MiB, under x23's 16 MiB default record cap, whichever way it travels.
-  static constexpr size_t kMaxNativeTokenAgesPerRecord = size_t{1} << 16;
-  // How often the background writer sends changed native-token ages to
-  // hog_db. Each write carries only the accounts whose cached [NativeTokenAge]
-  // changed since the last one, so repeated updates to a busy account coalesce
-  // into one row write. The rows are not consensus state and hog_db reconciles
-  // them against balances at startup, so a row may lag the cache (#4384).
-  static constexpr std::chrono::milliseconds
-      kDefaultNativeTokenAgeWriteInterval{1000};
 
-  Scheduler(BlockHeight current_block,
-            std::shared_ptr<db_sched_client_t> db_sched_client,
-            std::chrono::milliseconds native_token_age_write_interval =
-                kDefaultNativeTokenAgeWriteInterval)
-    : current_block_(current_block),
-      db_sched_client_(std::move(db_sched_client))
-  {
-    CHECK_GT(native_token_age_write_interval.count(), 0);
-    native_token_age_writer_ = std::jthread(
-        [this, native_token_age_write_interval](const std::stop_token &stop) {
-          native_token_age_writer_loop(stop, native_token_age_write_interval);
-        });
-  }
+  explicit Scheduler(BlockHeight current_block) : current_block_(current_block)
+  {}
 
-  ~Scheduler() { shut_down(); }
+  // Restore the committed balance set before admitting any transactions.
+  void restore_balances(const DbBalancePage &page);
 
   // Which submission path a batch for [add_txs()] came from, which decides
   // what happens to a submission whose body is already cached under a
@@ -78,13 +53,6 @@ public:
     // so the cache holds what the block under validation executes.
     kSubmitVetted,
   };
-
-  void shut_down()
-  {
-    // The writer sends RPCs to hog_db, so stop it before hog_db goes away.
-    stop_native_token_age_writer();
-    wait_for_pending_detached_coroutines();
-  }
 
   // Adds txs to the scheduler and returns one admission outcome per tx, in
   // input order. Adding the same tx multiple times is okay; a duplicate that
@@ -248,43 +216,6 @@ public:
   std::pair<NativeTokenAge *, std::unique_lock<std::mutex>>
   get_cached_native_token_age(const ContractAddress &address);
 
-  // Writes the native-token ages of the accounts marked dirty since the last
-  // write and clears those marks. Sends nothing when no account is dirty. The
-  // background writer calls this; tests may call it directly.
-  x23::Async<void> write_dirty_native_token_ages_to_db();
-
-  // Stops the background writer and waits for a write in progress to finish.
-  // Idempotent. Tests call it to drive writes themselves.
-  void stop_native_token_age_writer()
-  {
-    if (native_token_age_writer_.joinable()) {
-      native_token_age_writer_.request_stop();
-      native_token_age_writer_.join();
-    }
-  }
-
-  size_t num_dirty_native_token_ages();
-
-  // Bounds the native-token ages per DbSched1 record read or written;
-  // production keeps the default.
-  void
-  set_max_native_token_ages_per_record(size_t max_native_token_ages_per_record)
-  {
-    CHECK_GT(max_native_token_ages_per_record, size_t{0});
-    max_native_token_ages_per_record_ = max_native_token_ages_per_record;
-  }
-
-  struct ReadAverageNativeTokenAgesResult {
-    std::unordered_set<ContractAddress, SipHash24Hasher> found;
-    std::unordered_map<ContractAddress, DbSchedResult, SipHash24Hasher> missing;
-  };
-  x23::Async<ReadAverageNativeTokenAgesResult>
-  read_average_native_token_ages(const x23::XdrVec<ContractAddress> &accounts);
-  x23::Async<ReadAverageNativeTokenAgesResult>
-  read_average_native_token_ages(const x23::XdrVec<SignedTransaction> &txs);
-  x23::Async<ReadAverageNativeTokenAgesResult>
-  read_average_native_token_ages(const BlockTransfers &transfers);
-
   // Moves the native tokens between groups as specified by the scheduling
   // protocol. Specifically:
   // 1. Native tokens in the [kNativeTokenAgeGroupAlreadyScheduled] group are
@@ -335,6 +266,7 @@ public:
   x23::CoroLock global_lock_;
 
 private:
+  friend class MempoolTestInfra;
   friend class Scheduler_BatchCommittedOutcomesCrossChunks_Test;
   friend class Scheduler_SignedVariantsShareHashSetLifetime_Test;
 
@@ -427,9 +359,6 @@ private:
 
   struct AccountState {
     NativeTokenAge native_token_age{};
-    // Set, under the account lock, whenever [native_token_age] changes; the
-    // background writer clears it when it copies the age out for hog_db.
-    bool native_token_age_dirty = false;
     std::map<TxKey, std::shared_ptr<TxValue>> txs;
   };
 
@@ -494,12 +423,8 @@ private:
   std::pair<AccountState *, std::unique_lock<std::mutex>>
   get_account_state(const ContractAddress &address);
 
-  void wait_for_pending_detached_coroutines()
-  {
-    while (pending_detached_coroutines_.load(std::memory_order_acquire) > 0) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-  }
+  std::unordered_set<ContractAddress, SipHash24Hasher>
+  funded_senders(const x23::XdrVec<SignedTransaction> &txs);
 
   // This method will cycle the groups for [account] if doing so gives the
   // account an advantage in scheduling. This happens when (1) cycling increases
@@ -569,29 +494,6 @@ private:
   // outcomes at that limit. Keyed hashing distributes transaction hashes.
   std::array<TransactionOutcomeShard, kTransactionOutcomeShards>
       transaction_outcome_shards_;
-
-  // The RPC client that the scheduler uses to talk to the database. The
-  // scheduler uses this to read/write the number of native tokens and
-  // native-token ages for accounts.
-  std::shared_ptr<db_sched_client_t> db_sched_client_;
-  size_t max_native_token_ages_per_record_ = kMaxNativeTokenAgesPerRecord;
-
-  std::atomic<ssize_t> pending_detached_coroutines_ = 0;
-
-  void native_token_age_writer_loop(const std::stop_token &stop,
-                                    std::chrono::milliseconds interval);
-
-  // Reads hog_db's ages for those of [accounts] not yet cached. Takes
-  // [accounts] by value so that callers can return the coroutine directly.
-  x23::Async<ReadAverageNativeTokenAgesResult> read_uncached_native_token_ages(
-      std::unordered_set<ContractAddress, SipHash24Hasher> accounts);
-
-  // Wakes every write interval to send changed ages to hog_db, off every
-  // scheduling path. Declared last so that it stops before any member it uses
-  // is destroyed.
-  std::mutex native_token_age_writer_mutex_;
-  std::condition_variable_any native_token_age_writer_cv_;
-  std::jthread native_token_age_writer_;
 };
 
 } // namespace hogd

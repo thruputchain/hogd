@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <iterator>
 #include <limits>
 #include <list>
@@ -12,8 +11,6 @@
 #include <memory>
 #include <mutex>
 #include <set>
-#include <span>
-#include <stop_token>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -22,13 +19,9 @@
 #include "db_sched.hh"
 #include "hogd/base/async_join.h"
 #include "hogd/base/average_age.h"
-#include "hogd/base/chunk_items.h"
-#include "hogd/base/chunk_position.h"
-#include "hogd/base/chunk_run_sender.h"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
-#include "hogd/base/perthread.h"
 #include "hogd/base/time.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
@@ -108,96 +101,20 @@ try_move_native_tokens_to_already_scheduled_group(
   return true;
 }
 
-// Writes one record of a run of native-token ages to the database. The position
-// goes unused: the database applies each record as its own write pass.
-struct WriteNativeTokenAgeRecord {
-  db_sched_client_t *client;
-
-  [[nodiscard]] x23::Async<x23::XdrStatus<void>>
-  operator()(ChunkPosition /*position*/, ChunkItems<NativeTokenAge> ages) const
-  {
-    auto result = co_await DbSched1::try_client{client->__send_call}
-                      .dbsched_write_native_token_ages(ages);
-    if (!result) {
-      co_return result.error();
-    }
-    CHECK_EQ(*result, DbSchedResult::DbSchedResultOK);
-    co_return x23::XdrStatus<void>{};
-  }
-};
-
 } // namespace
 
-size_t
-Scheduler::num_dirty_native_token_ages()
-{
-  size_t count = 0;
-  accounts_.for_each([&count](const auto &p) {
-    if (p.second.native_token_age_dirty) {
-      count++;
-    }
-  });
-  return count;
-}
-
-x23::Async<void>
-Scheduler::write_dirty_native_token_ages_to_db()
-{
-  co_await default_coropoll().pool_.bg();
-
-  // Each bucket of [accounts_] is locked only while its dirty ages are copied
-  // out and their marks cleared. An age that changes again after its copy is
-  // marked again and goes out with the next write.
-  PerThread<NativeTokenAgeBatch> ages_by_thread;
-  accounts_.for_each_parallel([&](auto &p) {
-    AccountState &account_state = p.second;
-    if (!account_state.native_token_age_dirty) {
-      return;
-    }
-    CHECK_EQ(p.first, account_state.native_token_age.address);
-    account_state.native_token_age_dirty = false;
-    ages_by_thread->push_back(account_state.native_token_age);
-  });
-
-  // Each thread's batch is a part of the run; the records are serialized
-  // straight from the parts, so no batch is joined into one.
-  std::vector<NativeTokenAgeBatch> parts;
-  {
-    auto ul = ages_by_thread.lock_threads();
-    ages_by_thread.for_each(ul, [&parts](NativeTokenAgeBatch &per_thread_ages) {
-      if (!per_thread_ages.empty()) {
-        parts.push_back(std::move(per_thread_ages));
-      }
-    });
-  }
-  if (parts.empty()) {
-    co_return;
-  }
-  // A failed write is fatal, so the marks cleared above are never silently
-  // lost.
-  ChunkRunSender sender(parts, max_native_token_ages_per_record_,
-                        WriteNativeTokenAgeRecord{.client =
-                                                      db_sched_client_.get()});
-  if (auto status = co_await sender.try_send(); !status) {
-    panic("writing native-token ages to the database failed: {}",
-          status.error());
-  }
-}
-
 void
-Scheduler::native_token_age_writer_loop(const std::stop_token &stop,
-                                        std::chrono::milliseconds interval)
+Scheduler::restore_balances(const DbBalancePage &page)
 {
-  while (true) {
-    {
-      std::unique_lock lock(native_token_age_writer_mutex_);
-      native_token_age_writer_cv_.wait_for(lock, stop, interval,
-                                           [] { return false; });
-    }
-    if (stop.stop_requested()) {
-      return;
-    }
-    write_dirty_native_token_ages_to_db()();
+  const BlockHeight height = current_block();
+  CHECK_GE(height, 0);
+  for (const auto &row : page.balances) {
+    NativeTokenAge age{.address = row.address};
+    age.num_native_tokens[kNativeTokenAgeGroupReceived] = row.amount;
+    age.average_ages[kNativeTokenAgeGroupReceived] = height;
+    auto [state, lock] =
+        accounts_.insert(row.address, AccountState{.native_token_age = age});
+    CHECK_PTR(state);
   }
 }
 
@@ -233,12 +150,7 @@ Scheduler::commit_pending_nomination(BlockID block_id)
   for (const auto &[account, native_token_age] :
        pending_nomination_.native_token_ages) {
     auto [account_state, lock] = get_account_state(account);
-    // The age can come back unchanged, e.g. when every queued tx of the
-    // account expired; there is nothing new to write then.
-    if (account_state->native_token_age != native_token_age) {
-      account_state->native_token_age = native_token_age;
-      account_state->native_token_age_dirty = true;
-    }
+    account_state->native_token_age = native_token_age;
   }
   refresh_ready_accounts(pending_nomination_.touched_accounts);
   refresh_accounts_excluded_from_block();
@@ -273,8 +185,7 @@ x23::Async<void>
 Scheduler::apply_committed_block_native_token_ages(
     const x23::XdrVec<SignedTransaction> &txs, BlockHeight block_height)
 {
-  ReadAverageNativeTokenAgesResult read_result =
-      co_await read_average_native_token_ages(txs);
+  auto eligible_accounts = funded_senders(txs);
 
   InstrumentedCoroGuard cg(
       MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
@@ -285,7 +196,6 @@ Scheduler::apply_committed_block_native_token_ages(
       native_token_ages_by_account;
   std::unordered_map<ContractAddress, uint128_t, SipHash24Hasher>
       native_tokens_spent_by_account;
-  auto &eligible_accounts = read_result.found;
   std::unordered_set<ContractAddress, SipHash24Hasher> touched_accounts;
   native_token_ages_by_account.reserve(txs.size());
   native_tokens_spent_by_account.reserve(txs.size());
@@ -342,102 +252,23 @@ Scheduler::apply_committed_block_native_token_ages(
     }
 
     auto [account_state, lock] = get_account_state(account);
-    // The age can come back unchanged, e.g. when every queued tx of the
-    // account expired; there is nothing new to write then.
-    if (account_state->native_token_age != native_token_age) {
-      account_state->native_token_age = native_token_age;
-      account_state->native_token_age_dirty = true;
-    }
+    account_state->native_token_age = native_token_age;
     touched_accounts.insert(account);
   }
   refresh_ready_accounts(touched_accounts);
 }
 
-x23::Async<Scheduler::ReadAverageNativeTokenAgesResult>
-Scheduler::read_average_native_token_ages(
-    const x23::XdrVec<ContractAddress> &accounts)
+std::unordered_set<ContractAddress, SipHash24Hasher>
+Scheduler::funded_senders(const x23::XdrVec<SignedTransaction> &txs)
 {
-  ReadAverageNativeTokenAgesResult ret;
-  ret.found.reserve(accounts.size());
-
-  // The addresses go to the database a bounded record at a time, which
-  // bounds each reply the same way.
-  const std::span<const ContractAddress> all(accounts.data(), accounts.size());
-  for (size_t begin = 0; begin < all.size();
-       begin += max_native_token_ages_per_record_) {
-    const std::span<const ContractAddress> batch =
-        all.subspan(begin, std::min(max_native_token_ages_per_record_,
-                                    all.size() - begin));
-    const std::array<std::span<const ContractAddress>, 1> pieces{batch};
-    NativeTokenAgeResults results =
-        co_await db_sched_client_->dbsched_get_native_token_ages(
-            ChunkItems<ContractAddress>(pieces));
-    CHECK_EQ(results.size(), batch.size());
-    for (size_t i = 0; i < results.size(); i++) {
-      const NativeTokenAgeResult &res = results[i];
-      if (res.result() != DbSchedResult::DbSchedResultOK) {
-        ret.missing.emplace(batch[i], res.result());
-        continue;
-      }
-
-      const NativeTokenAge &age = res.native_token_age();
-      CHECK_EQ(age.address, batch[i]);
-      ret.found.insert(age.address);
-      // hog_db can lag the cache, never lead it; keep an age cached meanwhile.
-      accounts_.insert(age.address, AccountState{.native_token_age = age});
-    }
+  std::unordered_set<ContractAddress, SipHash24Hasher> senders;
+  for (const auto &tx : txs) {
+    senders.insert(tx.tx.invocation.invoked_address);
   }
-  co_return ret;
-}
-
-x23::Async<Scheduler::ReadAverageNativeTokenAgesResult>
-Scheduler::read_average_native_token_ages(
-    const x23::XdrVec<SignedTransaction> &txs)
-{
-  std::unordered_set<ContractAddress, SipHash24Hasher> accounts;
-  for (const SignedTransaction &tx : txs) {
-    accounts.insert(tx.tx.invocation.invoked_address);
-  }
-  return read_uncached_native_token_ages(std::move(accounts));
-}
-
-x23::Async<Scheduler::ReadAverageNativeTokenAgesResult>
-Scheduler::read_average_native_token_ages(const BlockTransfers &transfers)
-{
-  std::unordered_set<ContractAddress, SipHash24Hasher> accounts;
-  for (const Delta &delta : transfers.deltas) {
-    accounts.insert(delta.address);
-  }
-  return read_uncached_native_token_ages(std::move(accounts));
-}
-
-x23::Async<Scheduler::ReadAverageNativeTokenAgesResult>
-Scheduler::read_uncached_native_token_ages(
-    std::unordered_set<ContractAddress, SipHash24Hasher> accounts)
-{
-  // [global_lock_] is intentionally not held: nomination needs it and these
-  // database reads are slow.
-  x23::XdrVec<ContractAddress> uncached;
-  std::unordered_set<ContractAddress, SipHash24Hasher> cached;
-  for (const ContractAddress &account : accounts) {
-    bool contains = false;
-    {
-      auto [value_ptr, lock] = accounts_.find(account);
-      contains = (value_ptr != nullptr);
-    }
-    if (contains) {
-      cached.insert(account);
-    }
-    else {
-      uncached.push_back(account);
-    }
-  }
-  ReadAverageNativeTokenAgesResult ret;
-  if (!uncached.empty()) {
-    ret = co_await read_average_native_token_ages(uncached);
-  }
-  ret.found.merge(cached);
-  co_return ret;
+  std::erase_if(senders, [this](const ContractAddress &address) {
+    return accounts_.find(address).first == nullptr;
+  });
+  return senders;
 }
 
 Scheduler::AccountKey
@@ -476,9 +307,6 @@ Scheduler::get_native_token_age_from_pending_nomination_create_if_needed(
     AccountState &account_state, const ContractAddress &account)
 {
   if (!pending_nomination_.block_id) {
-    // The caller may change the cached age directly, e.g. by cycling groups in
-    // [add_txs()], so it must be written back to hog_db.
-    account_state.native_token_age_dirty = true;
     return &account_state.native_token_age;
   }
 
@@ -861,12 +689,7 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
   SchedGatewaySubmitOutcomeBatch outcomes(
       txs.size(), SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
 
-  // Careful! [read_average_native_token_ages] itself calls [co_await], so we
-  // cannot hide its overhead by removing the [co_await] below, doing other
-  // work, and then calling [co_await] on the handle. We instead need to execute
-  // [read_average_native_token_ages] on a separate thread.
-  const auto ages = co_await read_average_native_token_ages(txs);
-
+  const auto senders = funded_senders(txs);
   const std::vector<ChunkRange> chunks =
       make_chunks(txs.size(), available_parallelism());
   std::vector<x23::Async<void>> handles;
@@ -876,8 +699,7 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
                          const x23::XdrVec<hogd::SignedTransaction> &txs,
                          const x23::XdrVec<TransactionHash> &tx_hashes,
                          const SignedTransactionHashBatch &signed_tx_hashes,
-                         CachedVariant on_variant,
-                         const ReadAverageNativeTokenAgesResult &ages,
+                         CachedVariant on_variant, const auto &senders,
                          SchedGatewaySubmitOutcomeBatch &outcomes,
                          Scheduler &scheduler) noexcept -> x23::Async<void> {
       co_await default_coropoll().pool_.bg();
@@ -885,27 +707,17 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
       size_t num_added = 0;
       for (size_t tx_idx = chunk->start; tx_idx < chunk->end; tx_idx++) {
         const auto &sender = txs[tx_idx].tx.invocation.invoked_address;
-        if (const auto it = ages.missing.find(sender);
-            it != ages.missing.end()) {
-          const bool unfunded =
-              it->second == DbSchedResult::DbSchedResultUnfunded;
+        if (!senders.contains(sender)) {
           outcomes[tx_idx] =
-              unfunded
-                  ? SchedGatewaySubmitOutcome::SchedGatewaySubmitUnfunded
-                  : SchedGatewaySubmitOutcome::SchedGatewaySubmitInternalError;
-          const auto code =
-              unfunded
-                  ? SchedulerErrorCode::SchedulerErrorInsufficientNativeTokens
-                  : SchedulerErrorCode::SchedulerErrorNativeTokenAgeUnavailable;
+              SchedGatewaySubmitOutcome::SchedGatewaySubmitUnfunded;
           scheduler.record_transaction_outcome(
               tx_hashes[tx_idx],
-              unfunded ? SchedulerTransactionStatus::SchedulerTransactionDropped
-                       : SchedulerTransactionStatus::SchedulerTransactionRetry,
+              SchedulerTransactionStatus::SchedulerTransactionDropped,
               scheduler.current_block(),
-              /*error_source=*/
               SchedulerTransactionErrorSource::
                   SchedulerTransactionErrorScheduler,
-              static_cast<int32_t>(code));
+              static_cast<int32_t>(
+                  SchedulerErrorCode::SchedulerErrorInsufficientNativeTokens));
           continue;
         }
         const TransactionHash &tx_hash = tx_hashes[tx_idx];
@@ -917,20 +729,18 @@ Scheduler::add_txs(const x23::XdrVec<SignedTransaction> &txs,
       }
       scheduler.size_.fetch_add(num_added, std::memory_order_relaxed);
       co_return;
-    }(&chunk, txs, tx_hashes, signed_tx_hashes, on_variant, ages, outcomes,
+    }(&chunk, txs, tx_hashes, signed_tx_hashes, on_variant, senders, outcomes,
                                                         *this));
   }
   co_await AsyncJoin::all(handles);
 
-  std::vector<AccountKey> account_keys;
-  account_keys.reserve(ages.found.size());
   // [get_account_key()] accesses [ready_accounts_], so we need to protect it
   // with the lock.
   InstrumentedCoroGuard cg(
       MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
       MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
   co_await cg(global_lock_);
-  for (const ContractAddress &account : ages.found) {
+  for (const ContractAddress &account : senders) {
     if (account_excluded_from_block(account)) {
       continue;
     }
@@ -1067,14 +877,19 @@ void
 Scheduler::process_transfers_helper(const Delta &delta,
                                     BlockHeight block_height) noexcept
 {
-  int128_t num_received = from_xdr(delta.native_token_delta);
-  CHECK_NE(num_received, static_cast<int128_t>(0));
-
+  const int128_t num_received = from_xdr(delta.native_token_delta);
   const ContractAddress &account = delta.address;
-  auto [account_state, lock] = get_account_state(account);
+  auto [account_state, lock] = accounts_.find(account);
+  if (!account_state) {
+    CHECK_GE(num_received, 0);
+    account_state = accounts_.emplace(account, lock);
+    account_state->native_token_age.address = account;
+    if (num_received == 0) {
+      return;
+    }
+  }
+  CHECK_NE(num_received, 0);
   CHECK_EQ(account_state->native_token_age.address, account);
-  // Every delta is nonzero (CHECKed above), so it changes the account's age.
-  account_state->native_token_age_dirty = true;
   const NativeTokenAge *averages = &account_state->native_token_age;
   NativeTokenAge new_averages = *averages;
 
@@ -1206,15 +1021,6 @@ Scheduler::process_transfers(const BlockTransfers &transfers)
   // tokens.
   x23::CoroGuard native_token_age_cg;
   co_await native_token_age_cg(pending_native_token_age_update_lock_);
-
-  // Careful! [read_average_native_token_ages] itself calls [co_await], so we
-  // cannot hide its overhead by removing the [co_await] below, doing other
-  // work, and then calling [co_await] on the handle. We instead need to execute
-  // [read_average_native_token_ages] on a separate thread.
-  const auto ages = co_await read_average_native_token_ages(transfers);
-  // BalanceLock creates the age with the first balance. BlockTX commits
-  // both before sending deltas, even for genesis allocations.
-  CHECK(ages.missing.empty());
 
   const std::vector<ChunkRange> chunks =
       make_chunks(transfers.deltas.size(), available_parallelism());

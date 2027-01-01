@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <vector>
 
 // generated x23 headers
 #include "db_sched.hh"
@@ -40,12 +42,26 @@ public:
 
   static void dbsched_null() {}
 
-  // RPC methods
-  NativeTokenAgeResults
-  dbsched_get_native_token_ages(const ContractAddressBatch &addresses);
+  // The retired wire methods fail closed without touching RAMDB.
+  static NativeTokenAgeResults
+  dbsched_get_native_token_ages(const ContractAddressBatch &addresses)
+  {
+    NativeTokenAgeResults errors;
+    errors.reserve(addresses.size());
+    for (size_t i = 0; i < addresses.size(); ++i) {
+      errors.emplace_back(DbSchedResult::DbSchedResultError);
+    }
+    return errors;
+  }
 
-  DbSchedResult
-  dbsched_write_native_token_ages(const NativeTokenAgeBatch &ages);
+  static DbSchedResult
+  dbsched_write_native_token_ages(const NativeTokenAgeBatch &)
+  {
+    return DbSchedResult::DbSchedResultError;
+  }
+
+  DbBalancePageResult dbsched_get_balance_page(BlockHeight height,
+                                               uint64_t remaining);
 
   DbAddressAuthDataBatchResult
   dbsched_get_address_auth_data(BlockID block_id,
@@ -79,6 +95,9 @@ public:
 
 private:
   RPCContext &ctx_;
+  // One startup scan at a time, guarded by ctx_.ramdb_write_pass_lock().
+  std::vector<DbBalancePage> balance_pages_;
+  BlockHeight scan_height_ = -1;
 
   std::conditional_t<is_debug_build(), BlockIDStateManager,
                      UncheckedBlockIDStateManager>
