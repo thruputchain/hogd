@@ -165,7 +165,7 @@ TEST(SchedulerAgeStoreTest, ParallelCheckpointKeepsLastUpdateForEachAccount)
     account[1] = static_cast<unsigned char>(i >> 8);
     deltas.push_back(
         {.address = account,
-         .native_token_delta = to_xdr(static_cast<int128_t>(i + 1))});
+         .native_token_delta = to_xdr(static_cast<int128_t>(i) + 1)});
   }
   {
     auto store = SchedulerAgeStore::open(config, tip);
