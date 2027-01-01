@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "auth_rpc.hh"
 #include "hogd/base/chunk_items.h"
 #include "hogd/base/chunk_position.h"
 #include "hogd/base/chunk_run_sender.h"
