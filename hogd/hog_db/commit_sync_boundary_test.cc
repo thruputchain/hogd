@@ -50,6 +50,7 @@
 #include "hogd/hog_db/invoke_tx.h"
 #include "hogd/hog_db/materialized_change.h"
 #include "hogd/hog_db/mock_authdb_rpc.h"
+#include "hogd/hog_db/native_token_age_batch.h"
 #include "hogd/hog_db/recover_to_height.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_auth.h"
@@ -686,8 +687,8 @@ TEST_P(CommitSyncBoundaryTest, CommitOvertakesQueuedAgeWrites)
   // and the second must still win for a shared address.
   NativeTokenAgeBatch ages;
   auto updated = *initial;
-  for (BlockHeight i = 1; i <= 513; ++i) {
-    updated.average_ages[kNativeTokenAgeGroupToSchedule] = i;
+  for (size_t i = 0; i < kNativeTokenAgesPerWrite; ++i) {
+    ++updated.average_ages[kNativeTokenAgeGroupToSchedule];
     ages.push_back(updated);
   }
   auto treasury = h.ctx->get_db().read_address_average_native_token_age(
@@ -701,7 +702,6 @@ TEST_P(CommitSyncBoundaryTest, CommitOvertakesQueuedAgeWrites)
   h.ctx->acquire_commit_pass(held)();
   auto first = h.sched->dbsched_write_native_token_ages(std::move(ages));
   auto second = h.sched->dbsched_write_native_token_ages({updated});
-  default_threadpool().drain();
   auto commit =
       h.sched->dbsched_commit_snapshot(block, make_consensus_value(1));
   held.reset_no_yield(&default_threadpool());
