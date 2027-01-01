@@ -41,6 +41,11 @@ TEST(RpcMulticlient, Constructor)
   auto result = client->template client<blank_rpc_v1>().echo(Data{1, 2, 3})();
   auto expect = Data{1, 2, 3};
   EXPECT_TRUE(result == expect);
+  auto checked = client->template try_client<blank_rpc_v1>();
+  EXPECT_TRUE(checked.null()());
+  auto checked_result = checked.echo(Data{4, 5, 6})();
+  ASSERT_TRUE(checked_result);
+  EXPECT_EQ(*checked_result, (Data{4, 5, 6}));
   cp.poison(fd);
   di.destroy_wait();
 }

@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <format>
 #include <future>
 #include <gtest/gtest.h>
@@ -48,6 +47,7 @@
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/string.h"
 #include "hogd/base/test.h"
+#include "hogd/base/test_support/parallel_batch.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
@@ -99,7 +99,7 @@
 #include "x23/async.h"
 #include "x23/cleanup.h"
 #include "x23/corosync.h"
-#include "x23/rpc_common.h"
+#include "x23/rpc_common.h" // NOLINT(misc-include-cleaner)
 #include "x23/serialize.h"
 #include "x23/tests/death_test.h"
 #include "x23/vec.h"
@@ -394,7 +394,8 @@ TEST(Mempool, SubmitUnvettedWithOutcomesBeforeReadyPreservesCardinality)
   txs.resize(2);
 
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(txs)())();
+      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(txs)())()
+          .outcomes();
 
   ASSERT_EQ(outcomes.size(), txs.size());
   EXPECT_EQ(outcomes[0],
@@ -414,8 +415,8 @@ TEST(Mempool, SubmitUnvettedWithOutcomesRejectsMalformedBatch)
   ASSERT_EQ(batch.segment_tokens.size(), 1UL);
   batch.segment_tokens[0]++;
 
-  EXPECT_THROW(gateway.schedgateway_submit_tx_batch(std::move(batch))(),
-               std::runtime_error);
+  EXPECT_EQ(gateway.schedgateway_submit_tx_batch(std::move(batch))().outcome(),
+            SchedGatewaySubmitBatchOutcome::SchedGatewaySubmitBatchMalformed);
 }
 
 TEST(Mempool, RejectsUnfundedPubkeyAccountAfterAuthentication)
@@ -449,8 +450,9 @@ TEST(Mempool, RejectsUnfundedPubkeyAccountAfterAuthentication)
       MempoolMetrics::instance().auth_failed_tx_count.value();
 
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(std::move(txs))())();
+      gateway
+          .schedgateway_submit_tx_batch(t_to_parallel_batch(std::move(txs))())()
+          .outcomes();
 
   ASSERT_EQ(outcomes.size(), 1UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitUnfunded);
@@ -972,6 +974,7 @@ TEST(MempoolAuthRpc, UnregisterDrainsAdmittedCallbacks)
   unregister_thread.join();
 }
 
+#ifdef __cpp_exceptions
 TEST(MempoolAuthRpc, UnregisterDrainsThrowingCallback)
 {
   MempoolAuthRpc auth_rpc;
@@ -997,6 +1000,7 @@ TEST(MempoolAuthRpc, UnregisterDrainsThrowingCallback)
             std::future_status::ready);
   unregister_thread.join();
 }
+#endif // __cpp_exceptions
 
 // The auth server forwards consecutive heights concurrently, so a height can
 // reach the coordinator before the previous one has been applied. It waits
@@ -1077,49 +1081,6 @@ TEST(Mempool, DisconnectReleasesAuthDataCallbackWaitingForEarlierHeight)
   later_thread.join();
   EXPECT_EQ(coord.auth_data_height(), tip);
   coord.set_auth_data_wait_test_hook({});
-}
-
-TEST(Mempool, ExecutorCleanupRethrowsFinishException)
-{
-  MempoolTestInfra server;
-  constexpr BlockID kBlock = std::numeric_limits<BlockID>::max() - 6;
-  std::atomic_size_t started{0};
-  server.mempool_coord_rpc().set_finish_executor_started_test_hook(
-      [&](BlockID block_id, size_t /*executor_idx*/) {
-        EXPECT_EQ(block_id, kBlock);
-        started.fetch_add(1, std::memory_order_relaxed);
-        throw std::runtime_error("executor cleanup failure");
-      });
-
-  // Run the cleanup on an explicit thread rather than std::async: libc++
-  // detaches the std::async worker, so future::get() can return while the
-  // worker is still tearing down coroutine frames that hold references to the
-  // rethrown exception. That teardown frees the exception's what() buffer via
-  // libc++abi's (TSAN-uninstrumented) refcounting, which TSAN reports as a
-  // race against the EXPECT_STREQ below. Joining the thread before inspecting
-  // the exception makes the ordering explicit.
-  std::promise<void> cleanup_result;
-  std::future<void> cleanup = cleanup_result.get_future();
-  std::thread cleanup_thread([&] {
-    try {
-      server.mempool_coord_rpc().test_finish_all_executors(kBlock)();
-      cleanup_result.set_value();
-    } catch (...) {
-      cleanup_result.set_exception(std::current_exception());
-    }
-  });
-  cleanup_thread.join();
-  bool caught_exception = false;
-  try {
-    cleanup.get();
-  } catch (const std::runtime_error &e) {
-    caught_exception = true;
-    EXPECT_STREQ(e.what(), "executor cleanup failure");
-  }
-  EXPECT_TRUE(caught_exception);
-  // One finish per executor, and this stack registers one executor.
-  EXPECT_EQ(started.load(std::memory_order_relaxed), 1U);
-  server.mempool_coord_rpc().set_finish_executor_started_test_hook({});
 }
 
 // TODO(jhumphri): Update this test once we implement authentication and
@@ -1254,7 +1215,7 @@ TEST(Mempool, SubmitUnvettedMempoolMaxCapacityLimit)
       t_to_parallel_batch(SignedTransactionBatch{txs})();
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(std::move(batch))();
+      gateway.schedgateway_submit_tx_batch(std::move(batch))().outcomes();
   ASSERT_EQ(outcomes.size(), txs.size());
   for (size_t i = 0; i < mempool_tx_size_limit; i++) {
     EXPECT_EQ(outcomes[i],
@@ -1286,8 +1247,10 @@ TEST(Mempool, SubmitUnvettedMempoolMaxCapacityLimit)
   // A valid duplicate is zero-growth and remains idempotently admitted even
   // when no capacity slots remain.
   const SchedGatewaySubmitOutcomeBatch duplicate =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+      gateway
+          .schedgateway_submit_tx_batch(
+              t_to_parallel_batch(SignedTransactionBatch{txs[0]})())()
+          .outcomes();
   ASSERT_EQ(duplicate.size(), 1UL);
   EXPECT_EQ(duplicate[0],
             SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
@@ -1304,14 +1267,18 @@ TEST(Mempool, SubmitUnvettedCapacityCountsOnlyDistinctNewBodies)
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
 
   const SchedGatewaySubmitOutcomeBatch first =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+      gateway
+          .schedgateway_submit_tx_batch(
+              t_to_parallel_batch(SignedTransactionBatch{txs[0]})())()
+          .outcomes();
   ASSERT_EQ(first.size(), 1UL);
   EXPECT_EQ(first[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
 
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(
-          SignedTransactionBatch{txs[0], txs[1], txs[2]})())();
+      gateway
+          .schedgateway_submit_tx_batch(t_to_parallel_batch(
+              SignedTransactionBatch{txs[0], txs[1], txs[2]})())()
+          .outcomes();
   ASSERT_EQ(outcomes.size(), 3UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   EXPECT_EQ(outcomes[1], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
@@ -1329,8 +1296,10 @@ TEST(Mempool, SubmitUnvettedCapacityCountsSameRequestDuplicateOnce)
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
 
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(SignedTransactionBatch{txs[0], txs[0]})())();
+      gateway
+          .schedgateway_submit_tx_batch(
+              t_to_parallel_batch(SignedTransactionBatch{txs[0], txs[0]})())()
+          .outcomes();
   ASSERT_EQ(outcomes.size(), 2UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   EXPECT_EQ(outcomes[1], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
@@ -1353,8 +1322,10 @@ TEST(Mempool, SubmitUnvettedCapacityAdmitsNominatedDuplicate)
 
   // Nominate txs[0]: scheduling takes it off the runqueue but keeps it cached.
   SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+      gateway
+          .schedgateway_submit_tx_batch(
+              t_to_parallel_batch(SignedTransactionBatch{txs[0]})())()
+          .outcomes();
   ASSERT_EQ(outcomes.size(), 1UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   SchedulerGetTipResult get_tip =
@@ -1368,16 +1339,20 @@ TEST(Mempool, SubmitUnvettedCapacityAdmitsNominatedDuplicate)
   EXPECT_EQ(scheduler->tx_cache_size(), 1UL);
 
   // Fill the runqueue slot that the nomination freed.
-  outcomes = gateway.schedgateway_submit_tx_batch(
-      t_to_parallel_batch(SignedTransactionBatch{txs[1]})())();
+  outcomes = gateway
+                 .schedgateway_submit_tx_batch(
+                     t_to_parallel_batch(SignedTransactionBatch{txs[1]})())()
+                 .outcomes();
   ASSERT_EQ(outcomes.size(), 1UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   EXPECT_EQ(scheduler->size(), 1UL);
 
   // No slots remain. The nominated duplicate is still pending, so it is
   // admitted without being requeued; the new tx is retryable.
-  outcomes = gateway.schedgateway_submit_tx_batch(
-      t_to_parallel_batch(SignedTransactionBatch{txs[0], txs[2]})())();
+  outcomes = gateway
+                 .schedgateway_submit_tx_batch(t_to_parallel_batch(
+                     SignedTransactionBatch{txs[0], txs[2]})())()
+                 .outcomes();
   ASSERT_EQ(outcomes.size(), 2UL);
   EXPECT_EQ(outcomes[0], SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   EXPECT_EQ(outcomes[1],
@@ -1626,6 +1601,63 @@ TEST(Mempool, Propose)
   }
 }
 
+TEST(Mempool, ReproposeReturnsPendingBlock)
+{
+  MempoolTestInfra server;
+  auto &coord = server.mempool_coord_rpc();
+  fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
+  // Enough transactions that the reply's batches have several segments.
+  const SignedTransactionBatch txs = generate_unsigned_txs(fib_client, kNumTxs);
+  coord.schedulercoord_submit_vetted({}, t_to_parallel_batch(txs)())();
+  const DbTip parent = coord.schedcoord_get_tip()().db_tip();
+  ProposalContext context{.block_timepoint =
+                              parent.value.proposal_header.block_timepoint + 1};
+  const auto first = propose_block(server, parent, context);
+  ASSERT_EQ(first.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  ASSERT_GT(first.proposed_block().txs.segment_tokens.size(), 1UL);
+
+  // The next event open must still be pending after all of the retries.
+  server.event_aggregator().fail_next_open_block();
+  EXPECT_EQ(propose_block(server, parent, context), first);
+  // Only the identical request is replayed: a new timepoint is rejected.
+  ProposalContext later = context;
+  ++later.block_timepoint;
+  EXPECT_EQ(coord.schedulercoord_propose_block(parent.id, later)().outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
+  EXPECT_EQ(coord
+                .schedulercoord_propose_block(first.proposed_block().block_id,
+                                              context)()
+                .outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
+  context.protocol = 1;
+  EXPECT_EQ(coord.schedulercoord_propose_block(parent.id, context)().outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
+  context.protocol = 0;
+  // Peers fetch missing block data from the header's proposer, so a retry
+  // naming another proposer must not get this block.
+  ProposalContext other_proposer = context;
+  other_proposer.proposer[0] ^= 1;
+  ASSERT_NE(other_proposer.proposer, context.proposer);
+  EXPECT_EQ(
+      coord.schedulercoord_propose_block(parent.id, other_proposer)().outcome(),
+      SchedulerProposalOutcome::SchedulerProposalError);
+  const auto retry = propose_block(server, parent, context);
+  ASSERT_EQ(retry, first);
+  ASSERT_EQ(commit_block(server, parent, retry.proposed_block()),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+
+  const DbTip next_parent = coord.schedcoord_get_tip()().db_tip();
+  ASSERT_EQ(next_parent.id, first.proposed_block().block_id);
+  EXPECT_EQ(propose_block(server, next_parent, context).outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
+  const auto fresh = propose_block(server, next_parent, context);
+  ASSERT_EQ(fresh.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_NE(fresh.proposed_block().block_id, first.proposed_block().block_id);
+  EXPECT_EQ(fresh.proposed_block().proposal.header.block_timepoint,
+            context.block_timepoint);
+  EXPECT_TRUE(fresh.proposed_block().txs.xdr.empty());
+}
+
 TEST(Mempool, NominateBatch)
 {
   fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
@@ -1670,6 +1702,7 @@ TEST(Mempool, NominateBatch)
   }
 }
 
+#ifdef __cpp_exceptions
 TEST(Mempool, ProposalExceptionRollsBackPendingNomination)
 {
   fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
@@ -1698,6 +1731,7 @@ TEST(Mempool, ProposalExceptionRollsBackPendingNomination)
                                   kNoBatchSizeLimit)());
   EXPECT_EQ(proposed_txs, txs);
 }
+#endif // __cpp_exceptions
 
 TEST(Mempool, ProposalRecoversAfterInitializeBlockFailure)
 {
@@ -3639,6 +3673,10 @@ TEST(Mempool, RejectsABlockWhoseTimepointPrecedesTheTip)
                     ProposalContext{.block_timepoint = kTipTimepoint});
   ASSERT_EQ(equal_timepoint.outcome(),
             SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_EQ(propose_block(server, tip,
+                          ProposalContext{.block_timepoint = kTipTimepoint - 1})
+                .outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
   // Commit the nomination.
   ASSERT_EQ(commit_block(server, tip, equal_timepoint.proposed_block()),
             SchedulerCommitOutcome::SchedulerCommitOK);
@@ -4103,8 +4141,9 @@ protected:
                                                                   batch))();
       return {};
     }
-    return server.mempool_coord_rpc().submit_unvetted_with_outcomes(
-        std::move(batch))();
+    return server.mempool_coord_rpc()
+        .submit_unvetted_with_outcomes(std::move(batch))()
+        .outcomes();
   }
 
   static x23::Async<void> commit_empty_block(MempoolTestInfra &server)
@@ -4456,7 +4495,8 @@ TEST(Mempool, SubmissionAcrossSeveralAuthCallsKeepsEachVerdict)
 
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(txs)())();
+      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(txs)())()
+          .outcomes();
   ASSERT_EQ(outcomes.size(), kMultiCallTxs);
   for (size_t i = 0; i < kMultiCallTxs; i++) {
     EXPECT_EQ(outcomes[i],
@@ -4771,8 +4811,9 @@ TEST(Mempool, AuthenticationFailureIsNotRecorded)
   const TransactionHash tx_hash = sha256(txs[0].tx);
 
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      server.mempool_coord_rpc().submit_unvetted_with_outcomes(
-          t_to_parallel_batch(txs)())();
+      server.mempool_coord_rpc()
+          .submit_unvetted_with_outcomes(t_to_parallel_batch(txs)())()
+          .outcomes();
   ASSERT_EQ(outcomes.size(), 1UL);
   EXPECT_EQ(
       outcomes[0],
@@ -5232,8 +5273,10 @@ TEST(Mempool, RejectedSigningDoesNotBlockValidSigning)
   // exact signed encodings even though both entries share a transaction hash.
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
   const SchedGatewaySubmitOutcomeBatch mixed_outcomes =
-      gateway.schedgateway_submit_tx_batch(t_to_parallel_batch(
-          SignedTransactionBatch{poisoned_tx, good_tx})())();
+      gateway
+          .schedgateway_submit_tx_batch(t_to_parallel_batch(
+              SignedTransactionBatch{poisoned_tx, good_tx})())()
+          .outcomes();
   ASSERT_EQ(mixed_outcomes.size(), 2UL);
   EXPECT_EQ(
       mixed_outcomes[0],
@@ -5244,8 +5287,10 @@ TEST(Mempool, RejectedSigningDoesNotBlockValidSigning)
 
   // Rejection is request-scoped rather than retained under the shared hash.
   const SchedGatewaySubmitOutcomeBatch rejected_again =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(SignedTransactionBatch{poisoned_tx})())();
+      gateway
+          .schedgateway_submit_tx_batch(
+              t_to_parallel_batch(SignedTransactionBatch{poisoned_tx})())()
+          .outcomes();
   ASSERT_EQ(rejected_again.size(), 1UL);
   EXPECT_EQ(
       rejected_again[0],
@@ -5278,6 +5323,7 @@ TEST(Mempool, RestartRejectsDatabaseFromAnotherNetwork)
               MempoolTestInfra::kNetworkHash);
   }
 
+#ifdef __cpp_exceptions
   // Restart over the same database as another network. The mempool rejects
   // the coordinator intro that recovers the tip, which fails startup.
   const MempoolTestInfra::Options other_network_options{
@@ -5287,6 +5333,7 @@ TEST(Mempool, RestartRejectsDatabaseFromAnotherNetwork)
   EXPECT_THROW(
       { MempoolTestInfra rejected(other_network_options); },
       x23::XdrCallFailed);
+#endif // __cpp_exceptions
 
   // Restarting as the network that produced the database recovers its tip.
   MempoolTestInfra restarted(
@@ -5320,7 +5367,7 @@ public:
       co_await released_.wait(false);
     }
     if (fail_next_.exchange(false)) {
-      throw std::runtime_error("injected tip recovery failure");
+      X23_THROW_OR_ABORT(std::runtime_error("injected tip recovery failure"));
     }
     co_return HogDbSchedRpc::dbsched_get_tip();
   }
@@ -5513,6 +5560,7 @@ TEST(Mempool, DuplicateIntroReportsNoGenesisBlockForEmptyDatabase)
             SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
 }
 
+#ifdef __cpp_exceptions
 TEST(Mempool, DuplicateIntroTakesOverAfterFailedRecovery)
 {
   MempoolTestInfra server(/*skip_genesis_block=*/true);
@@ -5523,6 +5571,7 @@ TEST(Mempool, DuplicateIntroTakesOverAfterFailedRecovery)
   EXPECT_EQ(retry.get(),
             CoordinatorRegistrationOutcome::CoordinatorRegistrationOK);
 }
+#endif // __cpp_exceptions
 
 TEST(Mempool, GetTipDuringIntroWaitsForRecoveredTip)
 {
@@ -5545,6 +5594,7 @@ TEST(Mempool, GetTipDuringIntroWaitsForRecoveredTip)
   EXPECT_EQ(tip.db_tip().value.proposal_header.block_height, 0);
 }
 
+#ifdef __cpp_exceptions
 TEST(Mempool, GetTipDuringIntroIsAnsweredWhenRecoveryFails)
 {
   MempoolTestInfra server(/*skip_genesis_block=*/true);
@@ -5555,6 +5605,7 @@ TEST(Mempool, GetTipDuringIntroIsAnsweredWhenRecoveryFails)
   EXPECT_EQ(tip.get().outcome(),
             SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
 }
+#endif // __cpp_exceptions
 
 TEST(Mempool, GenesisLoadGatewayGetTipDataRace)
 {
@@ -5637,12 +5688,13 @@ TEST(Mempool, OperatorStatusBeforeDatabaseRegistration)
                             format_network_hash(network_hash),
                             "--num-db-shards", "1", "--num-exec-shards", "1",
                             "--operator-port", "0"});
-  daemon.wait_until_log_contains("PORT mempool.db=");
-  const auto metrics = daemon.require_port("mempool.metrics");
-  auto client =
-      create_client<Operator1>("127.0.0.1",
-                               daemon.require_port("mempool.operator"))()
-          .value();
+  ASSERT_TRUE(daemon) << daemon.error();
+  ASSERT_TRUE(daemon->wait_until_log_contains("PORT mempool.db="));
+  const auto metrics = daemon->require_port("mempool.metrics");
+  ASSERT_TRUE(metrics) << metrics.error();
+  const auto operator_port = daemon->require_port("mempool.operator");
+  ASSERT_TRUE(operator_port) << operator_port.error();
+  auto client = create_client<Operator1>("127.0.0.1", *operator_port)().value();
   const auto status = client.operator_status()();
   EXPECT_EQ(std::string_view(status.role), "scheduler");
   EXPECT_EQ(status.readiness, OperatorReadiness::OPERATOR_STARTING);
@@ -5651,7 +5703,7 @@ TEST(Mempool, OperatorStatusBeforeDatabaseRegistration)
   EXPECT_TRUE(status.positions.empty());
 
   const auto health =
-      request(metrics, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+      request(*metrics, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
   EXPECT_NE(health.find("\"role\":\"scheduler\""), std::string::npos);
   EXPECT_NE(health.find("\"readiness\":\"starting\""), std::string::npos);
   const auto hex_hash = encode_hex(std::as_bytes(std::span(network_hash)));
@@ -6186,8 +6238,10 @@ submit_through_gateway(MempoolTestInfra &server, const SignedTransaction &stx)
 {
   MempoolGatewayRpc gateway(&server.mempool_coord_rpc());
   const SchedGatewaySubmitOutcomeBatch outcomes =
-      gateway.schedgateway_submit_tx_batch(
-          t_to_parallel_batch(SignedTransactionBatch{stx})())();
+      gateway
+          .schedgateway_submit_tx_batch(
+              t_to_parallel_batch(SignedTransactionBatch{stx})())()
+          .outcomes();
   CHECK_EQ(outcomes.size(), 1UL);
   return outcomes[0];
 }

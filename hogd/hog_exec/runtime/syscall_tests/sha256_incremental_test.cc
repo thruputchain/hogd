@@ -45,7 +45,8 @@ class Sha256IncrementalTest : public ::testing::Test,
 public:
   Sha256IncrementalTest()
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal, true)
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+          /*empty_genesis=*/true)
   {}
 };
 
@@ -54,15 +55,13 @@ TEST_F(Sha256IncrementalTest, OneShotChecksGasBeforeHashing)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
-  ASSERT_TRUE(
-      handler
-          .start_frame(Invocation{.invoked_address = make_contract_address(0),
-                                  .entrypoint = {},
-                                  .gas_limit = kDefaultMaxTxGas,
-                                  .calldata = {}},
-                       std::to_underlying(InvokeFlag::None),
-                       ValidatedAuthTokens{})
-          .has_value());
+  (void)handler.start_frame(Invocation{.invoked_address =
+                                           make_contract_address(0),
+                                       .entrypoint = {},
+                                       .gas_limit = kDefaultMaxTxGas,
+                                       .calldata = {}},
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
   handler.enable_transaction_stats();
   for (uint32_t size : {0U, 55U, 56U, 63U, 64U, 65U, 4097U}) {
     // The body itself leaves its output untouched, including when hashing an
@@ -123,15 +122,13 @@ TEST_F(Sha256IncrementalTest, UpdateChecksGasBeforeCreatingResettingOrAppending)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
-  ASSERT_TRUE(
-      handler
-          .start_frame(Invocation{.invoked_address = make_contract_address(0),
-                                  .entrypoint = {},
-                                  .gas_limit = kDefaultMaxTxGas,
-                                  .calldata = {}},
-                       std::to_underlying(InvokeFlag::None),
-                       ValidatedAuthTokens{})
-          .has_value());
+  (void)handler.start_frame(Invocation{.invoked_address =
+                                           make_contract_address(0),
+                                       .entrypoint = {},
+                                       .gas_limit = kDefaultMaxTxGas,
+                                       .calldata = {}},
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
   handler.enable_transaction_stats();
   const std::array<std::byte, 3> prefix{std::byte{1}, std::byte{2},
                                         std::byte{3}};
@@ -145,7 +142,8 @@ TEST_F(Sha256IncrementalTest, UpdateChecksGasBeforeCreatingResettingOrAppending)
                        << "size=" << size << " existing=" << existing
                        << " reset=" << reset << " budget=" << budget);
           if (existing) {
-            ASSERT_TRUE(handler.sha256_update(0, prefix, true).has_value());
+            ASSERT_TRUE(handler.sha256_update(0, prefix, /*input_reset=*/true)
+                            .has_value());
           }
           handler.get_transaction_stats()->sha256_total_bytes_processed = 0;
           std::vector<std::byte> memory(size, std::byte{0xab});
@@ -207,19 +205,19 @@ TEST_F(Sha256IncrementalTest, FailedStreamLookupsPayTheStreamCost)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
-  ASSERT_TRUE(
-      handler
-          .start_frame(Invocation{.invoked_address = make_contract_address(0),
-                                  .entrypoint = {},
-                                  .gas_limit = kDefaultMaxTxGas,
-                                  .calldata = {}},
-                       std::to_underlying(InvokeFlag::None),
-                       ValidatedAuthTokens{})
-          .has_value());
+  (void)handler.start_frame(Invocation{.invoked_address =
+                                           make_contract_address(0),
+                                       .entrypoint = {},
+                                       .gas_limit = kDefaultMaxTxGas,
+                                       .calldata = {}},
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   // One live stream, so a miss below has a populated table to probe.
   ASSERT_TRUE(
-      handler.sha256_update(7, std::span<const std::byte>{}, true).has_value());
+      handler
+          .sha256_update(7, std::span<const std::byte>{}, /*input_reset=*/true)
+          .has_value());
 
   const GasAmount kMissCost = kSyscallBaseCost + kSHA256StreamCost;
   std::vector<std::byte> memory(sizeof(SHA256Hash));
@@ -265,8 +263,9 @@ class Sha256SingleBufferTest : public ::testing::Test,
 public:
   Sha256SingleBufferTest()
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal, true,
-          std::nullopt, single_buffer_config())
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+          /*empty_genesis=*/true, /*genesis_cost_model=*/std::nullopt,
+          single_buffer_config())
   {}
 
 private:
@@ -286,19 +285,19 @@ TEST_F(Sha256SingleBufferTest, FullTableCopyRejectionPaysAndKeepsSource)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
-  ASSERT_TRUE(
-      handler
-          .start_frame(Invocation{.invoked_address = make_contract_address(0),
-                                  .entrypoint = {},
-                                  .gas_limit = kDefaultMaxTxGas,
-                                  .calldata = {}},
-                       std::to_underlying(InvokeFlag::None),
-                       ValidatedAuthTokens{})
-          .has_value());
+  (void)handler.start_frame(Invocation{.invoked_address =
+                                           make_contract_address(0),
+                                       .entrypoint = {},
+                                       .gas_limit = kDefaultMaxTxGas,
+                                       .calldata = {}},
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   // Fill the single slot with a real stream at index 0.
   ASSERT_TRUE(
-      handler.sha256_update(0, std::span<const std::byte>{}, true).has_value());
+      handler
+          .sha256_update(0, std::span<const std::byte>{}, /*input_reset=*/true)
+          .has_value());
 
   std::vector<std::byte> memory(sizeof(SHA256Hash));
   auto [result, charged] = wrap_outer<SyscallMeta<SyscallNo::kSHA256Copy>>(
@@ -331,14 +330,14 @@ TEST_F(Sha256IncrementalTest, BasicUpdateAndFinalize)
         const std::array<uint8_t, 4> second_chunk = {4, 5, 6, 7};
 
         auto r1 = co_await ctx.syscall<SyscallNo::kSHA256Update>(
-            0, std::as_bytes(std::span(first_chunk)), true);
+            0, std::as_bytes(std::span(first_chunk)), /*reset=*/true);
         if (!r1.has_value() ||
             r1.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
 
         auto r2 = co_await ctx.syscall<SyscallNo::kSHA256Update>(
-            0, std::as_bytes(std::span(second_chunk)), false);
+            0, std::as_bytes(std::span(second_chunk)), /*reset=*/false);
         if (!r2.has_value() ||
             r2.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
@@ -402,7 +401,7 @@ TEST_F(Sha256IncrementalTest, FramesKeepIndependentHashBuffers)
         const std::array<uint8_t, 3> parent_suffix = {'e', 'n', 't'};
 
         auto p1 = co_await ctx.syscall<SyscallNo::kSHA256Update>(
-            0, std::as_bytes(std::span(parent_prefix)), true);
+            0, std::as_bytes(std::span(parent_prefix)), /*reset=*/true);
         if (!p1.has_value() ||
             p1.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
@@ -425,7 +424,7 @@ TEST_F(Sha256IncrementalTest, FramesKeepIndependentHashBuffers)
         }
 
         auto p2 = co_await ctx.syscall<SyscallNo::kSHA256Update>(
-            0, std::as_bytes(std::span(parent_suffix)), false);
+            0, std::as_bytes(std::span(parent_suffix)), /*reset=*/false);
         if (!p2.has_value() ||
             p2.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
@@ -453,14 +452,14 @@ TEST_F(Sha256IncrementalTest, FramesKeepIndependentHashBuffers)
         const std::array<uint8_t, 3> child_suffix = {'l', 'd', '1'};
 
         auto c1 = co_await ctx.syscall<SyscallNo::kSHA256Update>(
-            0, std::as_bytes(std::span(child_prefix)), true);
+            0, std::as_bytes(std::span(child_prefix)), /*reset=*/true);
         if (!c1.has_value() ||
             c1.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
         }
 
         auto c2 = co_await ctx.syscall<SyscallNo::kSHA256Update>(
-            0, std::as_bytes(std::span(child_suffix)), false);
+            0, std::as_bytes(std::span(child_suffix)), /*reset=*/false);
         if (!c2.has_value() ||
             c2.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
           co_return InvokeError{InvokeErrorCode::Deterministic};
@@ -523,8 +522,9 @@ public:
 
   Sha256ConfiguredBufferLimitTest()
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal, true,
-          std::nullopt, genesis_network_config())
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+          /*empty_genesis=*/true, /*genesis_cost_model=*/std::nullopt,
+          genesis_network_config())
   {}
 
 private:
@@ -553,7 +553,7 @@ TEST_F(Sha256ConfiguredBufferLimitTest, GenesisValueBoundsOpenBuffers)
         // let this run well past kConfiguredMaxBuffers.
         for (uint32_t i = 0; i < kConfiguredMaxBuffers; i++) {
           auto opened = co_await ctx.syscall<SyscallNo::kSHA256Update>(
-              i, std::as_bytes(std::span(chunk)), true);
+              i, std::as_bytes(std::span(chunk)), /*reset=*/true);
           if (!opened.has_value() ||
               opened.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
             co_return InvokeError{InvokeErrorCode::Deterministic};
@@ -561,7 +561,8 @@ TEST_F(Sha256ConfiguredBufferLimitTest, GenesisValueBoundsOpenBuffers)
         }
 
         auto beyond = co_await ctx.syscall<SyscallNo::kSHA256Update>(
-            kConfiguredMaxBuffers, std::as_bytes(std::span(chunk)), true);
+            kConfiguredMaxBuffers, std::as_bytes(std::span(chunk)),
+            /*reset=*/true);
         if (!beyond.has_value() ||
             beyond.value() !=
                 SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput) {

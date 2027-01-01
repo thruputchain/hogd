@@ -116,54 +116,42 @@ public:
 
   ~MempoolTestInfra()
   {
-    // jhumphri: I have noticed that the shutdown path is particularly prone to
-    // exceptions, so I wrap the entire destructor body in a try-catch block and
-    // I print the exception description followed by a [CHECK(false)]. This will
-    // bring more attention to an exception when it is thrown.
-    try {
-      // [sched_db_server_] sends RPCs to [db_scheduler_server_] (via the
-      // scheduler). We reset the scheduler pointer in [sched_db_server_] before
-      // we destruct [db_scheduler_server_] below so that [sched_db_server_]
-      // does not send an RPC to a stopped server and then throw an exception
-      // when the RPC fails.
-      sched_db_server_.impl()->reset_scheduler()();
-      // The scheduler sends RPCs to [db_scheduler_server_] in a detached
-      // coroutine. It is important to call [Scheduler::shut_down()] before we
-      // destroy [db_scheduler_server_] so that we wait for any detached
-      // coroutines to complete. Otherwise, if we destroy [db_scheduler_server_]
-      // first, the detached coroutines may attempt to send RPCs on an invalid
-      // file descriptor, which will cause an exception to be thrown.
-      mempool_coord_server_.impl()->scheduler()->shut_down();
-      // mempool_coord_server_.shut_down();
+    // [sched_db_server_] sends RPCs to [db_scheduler_server_] (via the
+    // scheduler). We reset the scheduler pointer in [sched_db_server_] before
+    // we destruct [db_scheduler_server_] below so that [sched_db_server_]
+    // does not send an RPC to a stopped server and then throw an exception
+    // when the RPC fails.
+    sched_db_server_.impl()->reset_scheduler()();
+    // The scheduler sends RPCs to [db_scheduler_server_] in a detached
+    // coroutine. It is important to call [Scheduler::shut_down()] before we
+    // destroy [db_scheduler_server_] so that we wait for any detached
+    // coroutines to complete. Otherwise, if we destroy [db_scheduler_server_]
+    // first, the detached coroutines may attempt to send RPCs on an invalid
+    // file descriptor, which will cause an exception to be thrown.
+    mempool_coord_server_.impl()->scheduler()->shut_down();
+    // mempool_coord_server_.shut_down();
 
-      // TODO(jhumphri): Implement clean shutdown for all RPC servers.
-      // We need to call [executor_.shut_down()] so that the [Executor]
-      // destructor does not block.
-      executor_.shut_down();
+    // TODO(jhumphri): Implement clean shutdown for all RPC servers.
+    // We need to call [executor_.shut_down()] so that the [Executor]
+    // destructor does not block.
+    executor_.shut_down();
 
-      // coordinator_sched_server_.shut_down();
+    // coordinator_sched_server_.shut_down();
 
-      // event_exec_server_.shut_down();
-      //  event_sched_server_.shut_down();
+    // event_exec_server_.shut_down();
+    //  event_sched_server_.shut_down();
 
-      db_auth_server_.reset();
-      db_scheduler_server_.reset();
-      db_executor_server_.reset();
-      // [ctx_] holds an instance of [sched_db_client], so we need to destroy it
-      // so that the [sched_db_client] is in turned destroyed and therefore does
-      // not continue using the default coropoll.
-      ctx_.reset();
+    db_auth_server_.reset();
+    db_scheduler_server_.reset();
+    db_executor_server_.reset();
+    // [ctx_] holds an instance of [sched_db_client], so we need to destroy it
+    // so that the [sched_db_client] is in turned destroyed and therefore does
+    // not continue using the default coropoll.
+    ctx_.reset();
 
-      // sched_exec_server_.shut_down();
-      // sched_event_server_.shut_down();
-      // sched_db_server_.shut_down();
-    } catch (const std::exception &e) {
-      error("~MempoolTestInfra received exception: {}", e.what());
-      CHECK(false);
-    } catch (...) {
-      error("~MempoolTestInfra received exception");
-      CHECK(false);
-    }
+    // sched_exec_server_.shut_down();
+    // sched_event_server_.shut_down();
+    // sched_db_server_.shut_down();
   }
 
   void set_native_tokens(const ContractAddress &account, int group,

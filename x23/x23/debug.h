@@ -191,8 +191,9 @@ namespace detail {
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 template<typename... Args> struct panic {
-  panic(std::format_string<Args...> fmt, const Args &...args,
-        std::source_location sloc = std::source_location::current()) noexcept
+  [[noreturn]] panic(
+      std::format_string<Args...> fmt, const Args &...args,
+      std::source_location sloc = std::source_location::current()) noexcept
   {
     detail::do_panic(fmt.get(), std::make_format_args(args...), sloc);
   }

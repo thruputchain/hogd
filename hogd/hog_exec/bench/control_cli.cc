@@ -1,6 +1,5 @@
 #include <chrono>
 #include <cstdlib>
-#include <exception>
 #include <print>
 #include <string>
 #include <string_view>
@@ -45,65 +44,50 @@ usage(char *argv[])
 int
 handle_ready_command(std::string const &host, std::string const &port)
 {
-  try {
-    // No retry: the caller polls, so a host whose server has not come up yet
-    // has to be reported as not-ready promptly rather than block in connect.
-    auto client = hogd::connect_to_control_server(host, port, false);
-    auto status = client.query_work_dir();
-    if (status.error_code() == hogd::CIServerErrorCode::kCIServerErrorCodeOK) {
-      hogd::info("Control server on {}:{} is serving this build", host, port);
-      return 0;
-    }
-    hogd::info("Control server on {}:{} is not ready: {}", host, port,
-               status.error_code());
-    return 1;
-  } catch (std::exception const &e) {
-    hogd::info("Error: {}", e.what());
-    return 1;
+  // No retry: the caller polls, so a host whose server has not come up yet
+  // has to be reported as not-ready promptly rather than block in connect.
+  auto client = hogd::connect_to_control_server(host, port, false);
+  auto status = client.query_work_dir();
+  if (status.error_code() == hogd::CIServerErrorCode::kCIServerErrorCodeOK) {
+    hogd::info("Control server on {}:{} is serving this build", host, port);
+    return 0;
   }
+  hogd::info("Control server on {}:{} is not ready: {}", host, port,
+             status.error_code());
+  return 1;
 }
 
 int
 handle_expect_running_command(std::string const &host, std::string const &port)
 {
-  try {
-    auto client = hogd::connect_to_control_server(host, port);
-    auto status = client.query_proc_status();
-    if (status.error_code() ==
-        hogd::CIServerErrorCode::kCIServerErrorCodeAlreadyRunning) {
-      hogd::info("Process is running");
-      return 0;
-    }
-    if (status.error_code() == hogd::CIServerErrorCode::kCIServerErrorCodeOK) {
-      hogd::info("Process is not running: exit code {}", status.exit_code());
-      return 1;
-    }
-    hogd::info("Error: {}", status.error_code());
-    return 1;
-  } catch (std::exception const &e) {
-    hogd::info("Error: {}", e.what());
+  auto client = hogd::connect_to_control_server(host, port);
+  auto status = client.query_proc_status();
+  if (status.error_code() ==
+      hogd::CIServerErrorCode::kCIServerErrorCodeAlreadyRunning) {
+    hogd::info("Process is running");
+    return 0;
+  }
+  if (status.error_code() == hogd::CIServerErrorCode::kCIServerErrorCodeOK) {
+    hogd::info("Process is not running: exit code {}", status.exit_code());
     return 1;
   }
+  hogd::info("Error: {}", status.error_code());
+  return 1;
 }
 
 int
 handle_shutdown_command(std::string const &host, std::string const &port)
 {
-  try {
-    // This command does not retry on failure to connect;
-    // in that case, the control server is already not running.
-    // This is relevant in case of crash in CI.
-    auto client = hogd::connect_to_control_server(host, port, false);
+  // This command does not retry on failure to connect;
+  // in that case, the control server is already not running.
+  // This is relevant in case of crash in CI.
+  auto client = hogd::connect_to_control_server(host, port, false);
 
-    hogd::info("Sending shutdown command to {}:{}", host, port);
-    client.shutdown_server();
-    hogd::info("Shutdown command sent successfully");
+  hogd::info("Sending shutdown command to {}:{}", host, port);
+  client.shutdown_server();
+  hogd::info("Shutdown command sent successfully");
 
-    return 0;
-  } catch (std::exception const &e) {
-    hogd::info("Error: {}", e.what());
-    return 1;
-  }
+  return 0;
 }
 
 int
@@ -111,87 +95,66 @@ handle_start_command(std::string const &host, std::string const &port,
                      std::string const &cpu_affinity,
                      std::vector<std::string> const &args)
 {
-  try {
-    if (args.empty()) {
-      hogd::info("Error: start requires a program name");
-      return 1;
-    }
-    auto client = hogd::connect_to_control_server(host, port);
-    // gcc14 has vector<string> format problems in CI
-    std::string command;
-    if (!cpu_affinity.empty()) {
-      command += "[cores=" + cpu_affinity + "] ";
-    }
-    for (auto const &arg : args) {
-      command += arg + " ";
-    }
-    hogd::info("Starting server: {}", command);
-    auto status = client.start_server(args[0],
-                                      std::vector<std::string>(args.begin() + 1,
-                                                               args.end()),
-                                      cpu_affinity);
-    hogd::info("Start command sent successfully");
-    std::println("CONTROL_STDOUT_PATH={}",
-                 std::string(status.paths().stdout_path.begin(),
-                             status.paths().stdout_path.end()));
-    std::println("CONTROL_STDERR_PATH={}",
-                 std::string(status.paths().stderr_path.begin(),
-                             status.paths().stderr_path.end()));
-    return 0;
-  } catch (std::exception const &e) {
-    hogd::info("Error: {}", e.what());
+  if (args.empty()) {
+    hogd::info("Error: start requires a program name");
     return 1;
   }
+  auto client = hogd::connect_to_control_server(host, port);
+  // gcc14 has vector<string> format problems in CI
+  std::string command;
+  if (!cpu_affinity.empty()) {
+    command += "[cores=" + cpu_affinity + "] ";
+  }
+  for (auto const &arg : args) {
+    command += arg + " ";
+  }
+  hogd::info("Starting server: {}", command);
+  auto status = client.start_server(args[0],
+                                    std::vector<std::string>(args.begin() + 1,
+                                                             args.end()),
+                                    cpu_affinity);
+  hogd::info("Start command sent successfully");
+  std::println("CONTROL_STDOUT_PATH={}",
+               std::string(status.paths().stdout_path.begin(),
+                           status.paths().stdout_path.end()));
+  std::println("CONTROL_STDERR_PATH={}",
+               std::string(status.paths().stderr_path.begin(),
+                           status.paths().stderr_path.end()));
+  return 0;
 }
 
 int
 handle_stop_command(std::string const &host, std::string const &port)
 {
-  try {
-    auto client = hogd::connect_to_control_server(host, port, false);
-    client.stop_server();
-    return 0;
-  } catch (std::exception const &e) {
-    hogd::info("Error: {}", e.what());
-    return 1;
-  }
+  auto client = hogd::connect_to_control_server(host, port, false);
+  client.stop_server();
+  return 0;
 }
 
 int
 handle_clear_work_dir_command(std::string const &host, std::string const &port)
 {
-  try {
-    auto client = hogd::connect_to_control_server(host, port);
-    client.clear_work_dir();
-    return 0;
-  } catch (std::exception const &e) {
-    hogd::info("Error: {}", e.what());
-    return 1;
-  }
+  auto client = hogd::connect_to_control_server(host, port);
+  client.clear_work_dir();
+  return 0;
 }
 
 int
 handle_wait_command(std::string const &host, std::string const &port)
 {
-  try {
-    auto client = hogd::connect_to_control_server(host, port);
-    while (true) {
-      auto status = client.query_proc_status();
-      if (status.error_code() ==
-          hogd::CIServerErrorCode::kCIServerErrorCodeAlreadyRunning) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        continue;
-      }
-      if (status.error_code() ==
-          hogd::CIServerErrorCode::kCIServerErrorCodeOK) {
-        hogd::info("Process exited with code {}", status.exit_code());
-        return status.exit_code();
-      }
-      hogd::info("Error: {}", status.error_code());
-      return 1;
+  auto client = hogd::connect_to_control_server(host, port);
+  while (true) {
+    auto status = client.query_proc_status();
+    if (status.error_code() ==
+        hogd::CIServerErrorCode::kCIServerErrorCodeAlreadyRunning) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      continue;
     }
-  } catch (std::exception const &e) {
-    hogd::info("Error: {}", e.what());
+    if (status.error_code() == hogd::CIServerErrorCode::kCIServerErrorCodeOK) {
+      hogd::info("Process exited with code {}", status.exit_code());
+      return status.exit_code();
+    }
+    hogd::info("Error: {}", status.error_code());
     return 1;
   }
 }

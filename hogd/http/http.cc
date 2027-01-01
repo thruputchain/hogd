@@ -1,7 +1,7 @@
 #include "hogd/http/http.h"
 
 #include <atomic>
-#include <exception>
+#include <exception> // NOLINT(misc-include-cleaner)
 #include <expected>
 #include <format>
 #include <mutex>
@@ -275,14 +275,18 @@ HttpServer::route(std::string_view method, std::string_view target)
   handler = it->second;
   routes.reset();
 
+#ifdef __cpp_exceptions
   try {
+#endif
     co_return co_await handler();
+#ifdef __cpp_exceptions
   } catch (const std::exception &e) {
     co_return plain_response(500, std::format("Internal Server Error: {}\n",
                                               e.what()));
   } catch (...) {
     co_return plain_response(500, "Internal Server Error\n");
   }
+#endif
 }
 
 void

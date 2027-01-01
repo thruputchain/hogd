@@ -8,7 +8,6 @@
 #include "event.hh"
 #include "indexer.hh"
 #include "types.hh"
-#include "x23/vec.h"
 
 namespace hogd {
 
@@ -22,13 +21,6 @@ struct IndexerPayloadRoots {
   EventsHash events_hash;
   TxsHash txs_hash;
 };
-
-// Serializes the canonical event-trie leaf preimage into buf and returns the
-// byte length of the TxEventLog prefix. The leaf key is the first 32 bytes; its
-// value is the remainder of the event followed by nondeterministic data.
-size_t serialize_event_commitment_leaf(
-    x23::Buf &buf, const TxEventLog &event,
-    const NondeterministicProposalData &nondeterministic_data);
 
 IndexerPayloadStatus<IndexerPayloadRoots>
 compute_indexer_payload_roots(const TxEventLogBatch &event_logs,

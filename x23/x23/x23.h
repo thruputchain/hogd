@@ -231,7 +231,8 @@ template<typename T> struct Ptr : std::unique_ptr<T> {
       emplace();
       break;
     default:
-      [[unlikely]] throw XdrLengthError("Attempt to resize Ptr to more than 1");
+      [[unlikely]] X23_THROW_OR_ABORT(
+          XdrLengthError("Attempt to resize Ptr to more than 1"));
     }
   }
   static void reserve(size_t /*unused*/) {}
@@ -251,8 +252,7 @@ template<typename T> Ptr(T &&) -> Ptr<T>;
 // which is how a lookup into a shared cache hands one back -- that copy buys
 // nothing.  Holding the [std::shared_ptr] in the reply keeps the object alive
 // on its own, and x23 serializes a handler's return value while it is still in
-// scope (the [make_record] calls in x23/rpc.h), so the reference outlives the
-// bytes being written.
+// scope in x23/rpc.h, so the reference outlives the bytes being written.
 //
 // The pointee must not be mutated while a reply holding it is in flight.
 template<typename T> struct XdrSharedPtr : std::shared_ptr<const T> {
@@ -516,15 +516,15 @@ public:
   static constexpr decltype(auto) get(U &&u)
   {
     if (int n = index(u); n < 0)
-      throw XdrBadUnionAccess(
+      X23_THROW_OR_ABORT(XdrBadUnionAccess(
           "attempt to access field {} in {} with invalid discriminant {}",
           I > 0 ? meta::field_names[I] : "void", meta::type_name,
-          get_discriminant(u));
+          get_discriminant(u)));
     else if (n != I)
-      throw XdrBadUnionAccess(
+      X23_THROW_OR_ABORT(XdrBadUnionAccess(
           "attempt to access field {} in {} when {} is selected",
           I > 0 ? meta::field_names[I] : "void", meta::type_name,
-          n > 0 ? meta::field_names[n] : "void");
+          n > 0 ? meta::field_names[n] : "void"));
     return unsafe_get<I>(std::forward<U>(u));
   }
 
@@ -563,10 +563,18 @@ public:
   }
 
 private:
-  template<size_t I, references<union_type> U> requires (I < union_size)
+  // Visitors have already selected the active arm from the discriminant.
+  template<typename F, is_xdr_union U>
+  friend constexpr void union_visit_arm(F &&f, U &&u);
+  template<typename R, typename F, is_xdr_union U>
+  friend constexpr R union_visit_arm(F &&f, U &&u, R void_result);
+
+  template<size_t I, is_xdr_union U> requires (I < union_size)
   static constexpr decltype(auto) unsafe_get(U &&u)
   {
-    if constexpr (I != 0)
+    if constexpr (!std::same_as<std::remove_cvref_t<U>, union_type>)
+      return unsafe_get<I>(std::forward_like<U>(*u));
+    else if constexpr (I != 0)
       return std::forward_like<U>(u.*fieldptr<I>());
   }
 
@@ -588,18 +596,18 @@ private:
   {
     if (int n = index(d); n <= 0) {
       if constexpr (sizeof...(Args) > 0)
-        throw XdrBadUnionAccess(
+        X23_THROW_OR_ABORT(XdrBadUnionAccess(
             "constructor arguments supplied for {} discriminant {} in {}",
-            n == 0 ? "void" : "invalid", d, meta::type_name);
+            n == 0 ? "void" : "invalid", d, meta::type_name));
     }
     else
       with_n<union_size, 1>(n, [&u, &args...](auto n) {
         if constexpr (std::constructible_from<union_element_t<n>, Args...>)
           do_construct<n>(u, std::forward<Args>(args)...);
         else
-          throw XdrBadUnionAccess(
+          X23_THROW_OR_ABORT(XdrBadUnionAccess(
               "{} invalid constructor arguments for field {} in {}",
-              sizeof...(Args), meta::field_names[n], meta::type_name);
+              sizeof...(Args), meta::field_names[n], meta::type_name));
       });
     u.*fieldptr<0>() = d;
   }
@@ -634,8 +642,11 @@ private:
     int n = index(d);
     if (n != index(u)) {
       destroy(u);
+#ifdef __cpp_exceptions
       try {
+#endif
         construct(u, std::forward<U>(other));
+#ifdef __cpp_exceptions
       } catch (...) {
         // We have to leave the object in a state where it can safely
         // be destroyed, which won't be the case after destroy(u).
@@ -645,6 +656,7 @@ private:
         construct(u, discriminant_type(0x80000000));
         throw;
       }
+#endif
       return;
     }
     u.*fieldptr<0>() = d;
@@ -705,7 +717,7 @@ union_visit_arm(F &&f, U &&u)
   using ops = union_ops<std::remove_cvref_t<U>>;
   if (int n = ops::index(u); n > 0)
     with_n<ops::union_size, 1>(n, [&](auto i) {
-      f(std::forward_like<U>(get<i>(u)));
+      f(ops::template unsafe_get<i>(std::forward<U>(u)));
     });
 }
 
@@ -718,7 +730,7 @@ union_visit_arm(F &&f, U &&u, R void_result)
   using ops = union_ops<std::remove_cvref_t<U>>;
   if (int n = ops::index(u); n > 0)
     return with_n<ops::union_size, 1, R>(n, [&](auto i) -> R {
-      return f(std::forward_like<U>(get<i>(u)));
+      return f(ops::template unsafe_get<i>(std::forward<U>(u)));
     });
   return void_result;
 }
@@ -809,10 +821,7 @@ enum EmptyEnum {};
 // Used to check version concepts
 struct VacuousSendCall {
   template<typename ProcMeta>
-  typename ProcMeta::return_type send_call(auto &&.../*unused*/)
-  {
-    throw;
-  }
+  typename ProcMeta::return_type send_call(auto &&.../*unused*/);
 };
 
 // The code generator doesn't necessarily know what is and is not an
@@ -870,6 +879,9 @@ concept serializes_like = serialize_equiv<X, std::remove_cvref_t<T>>::value;
 template<typename X, size_t NX, serializes_like<X> T, size_t TX>
 requires (NX >= std::min(TX, kMaxXdrSize))
 struct serialize_equiv<Vec<X, NX>, Vec<T, TX>> : std::true_type {};
+
+template<size_t NX, size_t TX> requires (NX >= std::min(TX, kMaxXdrSize))
+struct serialize_equiv<BoundedStr<NX>, BoundedStr<TX>> : std::true_type {};
 
 template<typename X, size_t N, serializes_like<X> T>
 struct serialize_equiv<std::array<X, N>, std::array<T, N>> : std::true_type {};

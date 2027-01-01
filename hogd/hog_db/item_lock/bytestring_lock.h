@@ -63,7 +63,7 @@ public:
                          Bytes & /*unused*/, const LockContext &ctx) const
   {
     if (did_finalize) {
-      return ctx.cost_model->get_bytestring_cost(bytestring_.size()) -
+      return get_storage_cost_of_committed_value(ctx.cost_model) -
              snapshot_cost;
     }
     return 0;

@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <format>
 #include <limits>
-#include <new>
+#include <new> // NOLINT(misc-include-cleaner)
 #include <optional>
 #include <span>
 #include <string>
@@ -38,7 +38,7 @@
 #include "hogd/ramdb/db.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "retrocausal_queue.hh"
-#include "transaction.hh"
+#include "transaction.hh" // NOLINT(misc-include-cleaner)
 #include "types.hh"
 #include "x23/cleanup.h"
 #include "x23/vec.h"
@@ -109,11 +109,12 @@ make_base_auth_data(
   return base_auth_data;
 }
 
-AuthDataItem
-make_auth_data_change(
-    std::unordered_map<uint32_t, PublicKeyConfigOpt> const &public_keys)
+// An ItemLock snapshot of an auth row holding public_keys.
+std::pair<int128_t, ItemLockCacheData>
+make_auth_snapshot(std::unordered_map<uint32_t, PublicKeyConfigOpt> public_keys)
 {
-  return AuthDataItem(make_base_auth_data(public_keys));
+  return {0, ItemLockCacheData::from_auth_row(
+                 make_base_auth_data(std::move(public_keys)))};
 }
 
 // Helper to create a PublicKey
@@ -201,7 +202,7 @@ make_rcq_context()
   return LockContext(test_dao(), 0, dummy_key, &kTestCostModel, nullptr);
 }
 
-inline LockContext
+[[maybe_unused]] inline LockContext
 make_replay_cache_context()
 {
   static ItemKey replay_key = make_replay_cache_item_key(make_address(0));
@@ -583,36 +584,11 @@ TEST(ItemLockTest, DeletionChangePermamentExclusiveRelease)
   EXPECT_EQ(lock.commit_change(first, make_dummy_context()), -100);
 }
 
-TEST(ItemLockTest, BaseDataConflict)
-{
-  // In practice, auth data will always have the base data be from the previous
-  // snapshot, so it will always be the same. Still, worth checking to make sure
-  // we don't have some bizarre errors there.
-  ItemLock lock(0);
-  auto first = ItemChange(make_auth_data_change({{0, make_test_pk_config(1)}}));
-  auto second =
-      ItemChange(make_auth_data_change({{1, make_test_pk_config(2)}}));
-
-  auto r1 = lock.try_atomic_change_lock(nullptr, &first, make_dummy_context());
-  ASSERT_TRUE(r1.has_value());
-  EXPECT_EQ(r1.value(), kTestCostModel.get_auth_data_cost(1));
-
-  auto r2 = lock.try_atomic_change_lock(nullptr, &second, make_dummy_context());
-  ASSERT_FALSE(r2.has_value());
-
-  ASSERT_FALSE(
-      lock.try_atomic_change_lock(&first, &second, make_dummy_context())
-          .has_value());
-
-  EXPECT_EQ(lock.commit_change(first, make_dummy_context()),
-            kTestCostModel.get_auth_data_cost(1));
-}
-
 TEST(ItemLockTest, AuthAddKey)
 {
-  ItemLock lock(0);
   // start with 1 initial key
-  auto first = make_auth_data_change({{0, make_test_pk_config(1)}});
+  ItemLock lock(make_auth_snapshot({{0, make_test_pk_config(1)}}));
+  AuthDataItem first;
   first.set_new_pk(1, make_test_pk_config(2));
   ItemChange first_change(std::move(first));
 
@@ -627,8 +603,8 @@ TEST(ItemLockTest, AuthAddKey)
 
 TEST(ItemLockTest, ChangeKey)
 {
-  ItemLock lock(0);
-  auto first = make_auth_data_change({{0, make_test_pk_config(1)}});
+  ItemLock lock(make_auth_snapshot({{0, make_test_pk_config(1)}}));
+  AuthDataItem first;
   first.set_new_pk(0, make_test_pk_config(2));
   ItemChange first_change(std::move(first));
 
@@ -643,8 +619,8 @@ TEST(ItemLockTest, ChangeKey)
 
 TEST(ItemLockTest, DISABLED_AuthAddKeyMultiple)
 {
-  ItemLock lock(0);
-  auto first = make_auth_data_change({{0, make_test_pk_config(1)}});
+  ItemLock lock(make_auth_snapshot({{0, make_test_pk_config(1)}}));
+  AuthDataItem first;
   first.set_new_pk(1, make_test_pk_config(2));
   ItemChange first_change(std::move(first));
 
@@ -679,10 +655,10 @@ TEST(ItemLockTest, DISABLED_MoveKeys)
   // This test starts with 1 initial key.  Each transaction deletes that key and
   // creates another key elsewhere.
   auto pk = make_test_pk_config(1);
-  ItemLock lock(0);
-  auto first = make_auth_data_change({{0, pk}});
-  auto second = make_auth_data_change({{0, pk}});
-  auto third = make_auth_data_change({{0, pk}});
+  ItemLock lock(make_auth_snapshot({{0, pk}}));
+  AuthDataItem first;
+  AuthDataItem second;
+  AuthDataItem third;
 
   first.set_new_pk(0, nullptr);
   second.set_new_pk(0, nullptr);
@@ -1989,7 +1965,7 @@ TEST(ItemLockTest, ExclusiveDeployContractReportsRefundAgainstSnapshotCost)
   EXPECT_EQ(committed.value(), -5000);
 }
 
-#if !HOGD_SANITIZER_OWNS_OPERATOR_NEW
+#if !HOGD_SANITIZER_OWNS_OPERATOR_NEW && defined(__cpp_exceptions)
 
 namespace {
 
@@ -2046,7 +2022,7 @@ sweep_first_admission_allocation_faults(MakeChange make_change,
 // Regression test for issue #3000.
 TEST(ItemLockTest, FirstAdmissionAllocationFailureLeavesLockReusable)
 {
-#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
+#if HOGD_SANITIZER_OWNS_OPERATOR_NEW || !defined(__cpp_exceptions)
   GTEST_SKIP() << "faulting an allocation means replacing the global operator "
                   "new, which the sanitizer runtime already defines";
 #else
@@ -2065,7 +2041,7 @@ TEST(ItemLockTest, FirstAdmissionAllocationFailureLeavesLockReusable)
 // Regression test for issue #4444.
 TEST(ItemLockTest, RCQConsumeAllocationFailureWithSiblingLeavesConsumerFree)
 {
-#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
+#if HOGD_SANITIZER_OWNS_OPERATOR_NEW || !defined(__cpp_exceptions)
   GTEST_SKIP() << "faulting an allocation means replacing the global operator "
                   "new, which the sanitizer runtime already defines";
 #else
@@ -2229,7 +2205,7 @@ TEST(ItemLockTest, ExclusiveCommitIsFirstOnTheTypedLock)
 // entry, so a commit that publishes first fails here in every run.
 TEST(ItemLockTest, ExclusiveCommitAllocationFailureLeavesLockUnpublished)
 {
-#if HOGD_SANITIZER_OWNS_OPERATOR_NEW
+#if HOGD_SANITIZER_OWNS_OPERATOR_NEW || !defined(__cpp_exceptions)
   GTEST_SKIP() << "faulting an allocation means replacing the global operator "
                   "new, which the sanitizer runtime already defines";
 #else
@@ -2254,21 +2230,18 @@ TEST(ItemLockTest, ExclusiveCommitAllocationFailureLeavesLockUnpublished)
     ASSERT_TRUE(
         lock.try_atomic_change_lock(&deletion, &inserted, ctx).has_value());
 
-    HogDbStatus<int128_t> charged = HogDbError{HogDbCode::kInternal};
-    {
+    try {
       test::ScopedAllocationFailure fail_nth_allocation(nth);
-      charged = lock.commit_change(std::move(inserted), ctx);
-    }
-    if (charged.has_value()) {
+      auto charged = lock.commit_change(std::move(inserted), ctx);
       // The commit made fewer than nth+1 allocations: each has now failed
       // once.
+      ASSERT_TRUE(charged.has_value());
       EXPECT_TRUE(lock.is_finalized());
       EXPECT_EQ(charged.value(), kExclusiveCharge);
       break;
+    } catch (const std::bad_alloc &) {
+      faulted++;
     }
-    faulted++;
-    EXPECT_TRUE(charged.error() == HogDbError{HogDbCode::kInternal})
-        << "allocation " << nth << ": " << charged.error();
     ASSERT_FALSE(lock.is_finalized()) << "the commit failed at allocation "
                                       << nth << " and left the lock published";
   }

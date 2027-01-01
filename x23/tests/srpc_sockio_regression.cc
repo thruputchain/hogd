@@ -186,11 +186,11 @@ write_all(int fd, BufView bytes)
 } // namespace
 
 // Regression test for issue #3091: a SUCCESS reply whose bounded-vector result
-// declares more elements than the type permits throws XdrLengthError during
-// decode.  The SRPC client callback must catch the XdrException base (not just
-// XdrBadInput) so the exception does not escape SRpcFd::input(BufView) noexcept
-// and call std::terminate.  Expected behaviour: the blocked caller is released
-// with a translated XdrBadInput and the process survives.
+// declares more elements than the type permits throws during decode.  The SRPC
+// client callback must catch the XdrException base (not just XdrBadInput) so
+// the exception does not escape SRpcFd::input(BufView) noexcept and call
+// std::terminate.  Expected behaviour: the blocked caller is released with a
+// translated XdrBadInput and the process survives.
 TEST(SrpcRegression, OversizedBoundedVecReplyIsDecodeError)
 {
   auto bind_addr = HostPort{"127.0.0.1", 0}.to_addr();
@@ -231,10 +231,12 @@ TEST(SrpcRegression, OversizedBoundedVecReplyIsDecodeError)
   rpc_msg reply{};
   reply.xid = getbe<std::uint32_t>(request.data());
   msg_set_reply_stat(&reply, accept_stat::SUCCESS);
-  Buf response = make_record(reply, std::uint32_t{9}, std::int32_t{0},
-                             std::int32_t{1}, std::int32_t{2}, std::int32_t{3},
-                             std::int32_t{4}, std::int32_t{5}, std::int32_t{6},
-                             std::int32_t{7}, std::int32_t{8});
+  Buf response;
+  ASSERT_TRUE(
+      try_make_record_to(&response, reply, std::uint32_t{9}, std::int32_t{0},
+                         std::int32_t{1}, std::int32_t{2}, std::int32_t{3},
+                         std::int32_t{4}, std::int32_t{5}, std::int32_t{6},
+                         std::int32_t{7}, std::int32_t{8}));
   ASSERT_TRUE(write_all(peer_fd.get(), response));
 
   caller.join();
@@ -250,8 +252,7 @@ TEST(RpcRegression, InFlightDisconnectIsTransportException)
   UniqueFd peer_fd{fds[1]};
   ThreadPool thread_pool(2);
   CoroPoll poll(thread_pool);
-  RefPtr<RpcStream<>> client_stream{
-      *new RpcStream<>(poll, UniqueFd{fds[0]}, RpcNoLogger{})};
+  auto client_stream = RpcStream<>::make(poll, UniqueFd{fds[0]});
   auto client = client_stream->client(blank_rpc_v1{});
 
   std::atomic<bool> request_read{false};
@@ -346,12 +347,13 @@ TEST(SrpcRegression, StopCompletesQueuedClientCallback)
   std::atomic<bool> reported_failure{false};
   std::binary_semaphore callback_done{0};
 
-  stream.write_call(make_record(call_msg<queued_callback_proc>()),
-                    [&](rpc_msg *msg, BufView) {
-                      reported_failure = msg == nullptr;
-                      ++callback_count;
-                      callback_done.release();
-                    });
+  Buf record;
+  ASSERT_TRUE(try_make_record_to(&record, call_msg<queued_callback_proc>()));
+  stream.write_call(std::move(record), [&](rpc_msg *msg, BufView) {
+    reported_failure = msg == nullptr;
+    ++callback_count;
+    callback_done.release();
+  });
 
   stream.stop();
 

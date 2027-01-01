@@ -2,6 +2,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstring>
+#include <exception>
 #include <expected>
 #include <fcntl.h>
 #include <mutex>
@@ -90,27 +91,63 @@ WriteBuffer::Service::worker(Service self)
 
 } // namespace detail
 
-CoroPoll::CoroPoll(ThreadPool &pool) : CoroPoll(pool, no_loop_thread{})
+void
+detail::CoroPollImpl::check(int timeout)
 {
+  if (auto err = try_check(timeout))
+    err.raise("CoroPoll::check");
+}
+
+CoroPoll::CoroPoll(ThreadPool &pool) : CoroPoll(pool, Unstarted{})
+{
+  if (auto err = try_init())
+    err.raise("CoroPoll");
   pollthread_ = std::thread(&CoroPoll::loop, this);
+  initialized_ = true;
 }
 
 CoroPoll::CoroPoll(ThreadPool &pool, no_loop_thread /*unused*/)
   : CoroPollImpl(pool)
 {
+  if (auto err = try_init())
+    err.raise("CoroPoll");
+  initialized_ = true;
+}
+
+Errno
+CoroPoll::try_init()
+{
+  if (auto err = CoroPollImpl::try_init())
+    return err;
   if (ignore_sigpipe.exchange(false, std::memory_order_relaxed)) {
     std::signal(SIGPIPE, SIG_IGN);
   }
+  return 0;
+}
+
+std::expected<std::unique_ptr<CoroPoll>, Errno>
+CoroPoll::try_make(ThreadPool &pool)
+{
+  auto cp = std::unique_ptr<CoroPoll>(new CoroPoll(pool, Unstarted{}));
+  if (auto err = cp->try_init())
+    return err;
+  cp->pollthread_ = std::thread(&CoroPoll::loop, cp.get());
+  cp->initialized_ = true;
+  return cp;
 }
 
 CoroPoll::~CoroPoll()
 {
+  // Failed setup has not submitted poller work to the pool.
+  if (!initialized_)
+    return;
   request_stop();
   for (int i = 0, e = get_max_fd(); i < e; ++i)
     reset(i);
-  wake();
-  if (pollthread_.joinable())
+  if (pollthread_.joinable()) {
+    wake();
     pollthread_.join();
+  }
   destroy_wait();
   // It could be that some coroutines were woken up by the reset
   // calls, which cause read_wait/write_wait to return EBADF.  If
@@ -127,7 +164,14 @@ void
 CoroPoll::loop()
 {
   while (!time_to_stop())
+#ifdef __cpp_exceptions
     check();
+#else
+    if (auto err = try_check()) [[unlikely]] {
+      debug.err("CoroPoll::check: {}", err);
+      std::terminate();
+    }
+#endif
 }
 
 Async<std::expected<size_t, Errno>>
@@ -276,8 +320,10 @@ CoroPoll::connect(BorrowedFd fd, const sockaddr *sa, socklen_t len SLOC_ARG)
 {
   if (stop_requested())
     co_return Errno{EBADF};
-  set_nonblock(fd);
-  set_nodelay(fd);
+  if (auto err = try_set_nonblock(fd))
+    co_return err;
+  if (auto err = try_set_nodelay(fd))
+    co_return err;
 
   int err = 0;
   reset(fd);
@@ -300,15 +346,13 @@ CoroPoll::connect(BorrowedFd fd, const sockaddr *sa, socklen_t len SLOC_ARG)
 
     len = sizeof(err);
     if (getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &err, &len) == -1)
-      Errno{}.raise("SO_ERROR");
+      err = errno;
     if (!err) {
       sockaddr_storage peer;
       len = sizeof(peer);
       if (getpeername(fd.get(), reinterpret_cast<sockaddr *>(&peer), &len) ==
           -1) {
-        if (errno != ENOTCONN)
-          Errno{}.raise("getpeername({}): after SO_ERROR 0", fd.get());
-        err = EINPROGRESS;
+        err = errno == ENOTCONN ? EINPROGRESS : errno;
       }
     }
   }

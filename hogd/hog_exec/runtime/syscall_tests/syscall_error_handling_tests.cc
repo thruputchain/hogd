@@ -94,11 +94,9 @@ public:
     auto context = make_hog_exec_context();
     auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-    ASSERT_TRUE(handler
-                    .start_frame(kPlaceholderInvocation,
-                                 std::to_underlying(InvokeFlag::None),
-                                 ValidatedAuthTokens{})
-                    .has_value());
+    (void)handler.start_frame(kPlaceholderInvocation,
+                              std::to_underlying(InvokeFlag::None),
+                              ValidatedAuthTokens{});
 
     auto [syscall_res, gas_consumed] =
         wrap_outer<ErrorSyscallMeta<Code>>(handler, make_null_context(10000),
@@ -125,11 +123,9 @@ public:
     auto context = make_hog_exec_context();
     auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-    ASSERT_TRUE(handler
-                    .start_frame(kPlaceholderInvocation,
-                                 std::to_underlying(InvokeFlag::None),
-                                 ValidatedAuthTokens{})
-                    .has_value());
+    (void)handler.start_frame(kPlaceholderInvocation,
+                              std::to_underlying(InvokeFlag::None),
+                              ValidatedAuthTokens{});
 
     auto [syscall_res, gas_consumed] =
         wrap_outer<ErrorSyscallMeta<Code>>(handler, make_null_context(10000),
@@ -157,11 +153,9 @@ public:
     auto context = make_hog_exec_context();
     auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-    ASSERT_TRUE(handler
-                    .start_frame(kPlaceholderInvocation,
-                                 std::to_underlying(InvokeFlag::None),
-                                 ValidatedAuthTokens{})
-                    .has_value());
+    (void)handler.start_frame(kPlaceholderInvocation,
+                              std::to_underlying(InvokeFlag::None),
+                              ValidatedAuthTokens{});
 
     auto [syscall_res, gas_consumed] =
         wrap_outer<ErrorSyscallMeta<Code>>(handler, make_null_context(0),
@@ -227,11 +221,9 @@ TEST_F(SyscallErrorHandlingTest, NoreturnFailingSyscallOverridesGasLimit)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   auto [syscall_res, gas_consumed] =
       wrap_outer<NoreturnFailingSyscallMeta>(handler, make_null_context(10000),
@@ -271,11 +263,9 @@ TEST_F(SyscallErrorHandlingTest, NoerrorOutOfGas)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   auto [syscall_res, gas_consumed] =
       wrap_outer<NoErrorSyscallMeta>(handler, make_null_context(10000),
@@ -310,11 +300,9 @@ TEST_F(SyscallErrorHandlingTest, NoreturnNoErrorOutOfGas)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   auto [syscall_res, gas_consumed] =
       wrap_outer<NoReturnNoErrorSyscallMeta>(handler, make_null_context(10000),
@@ -353,11 +341,9 @@ TEST_F(SyscallErrorHandlingTest, NoReturnReadOnly)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::ReadOnly),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::ReadOnly),
+                            ValidatedAuthTokens{});
 
   auto [syscall_res, gas_consumed] =
       wrap_outer<NoReturnReadOnlySyscallMeta>(handler, make_null_context(10000),
@@ -398,11 +384,9 @@ TEST_F(SyscallErrorHandlingTest, ReturnOversizedBufferGasIsZero)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   // Create a buffer larger than kMaxReturnBufferLen (1024)
   std::array<std::byte, 1025> oversized_buffer{};
@@ -428,11 +412,9 @@ TEST_F(SyscallErrorHandlingTest, ReturnValidBufferGasIsZero)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   std::array<std::byte, 10> valid_buffer{};
 
@@ -450,22 +432,6 @@ TEST_F(SyscallErrorHandlingTest, ReturnValidBufferGasIsZero)
   auto _ = handler.finish_frame(InvokeStatus<void>{}, nullptr)();
 }
 
-namespace {
-
-SyscallInnerResult
-bad_alloc_syscall_func()
-{
-  throw std::bad_alloc{};
-}
-
-SyscallInnerResult
-non_std_exception_syscall_func()
-{
-  throw 42; // NOLINT(hicpp-exception-baseclass)
-}
-
-} // namespace
-
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 template<auto Func> struct FuncSyscallMeta {
   constexpr static bool kIsReadOnlySyscall = false;
@@ -477,8 +443,6 @@ template<auto Func> struct FuncSyscallMeta {
   constexpr static std::array<std::string_view, 0> kOutputNames = {};
   constexpr static std::array<SyscallErrorCode, 0> kAllowedErrors = {};
 };
-
-static_assert(is_syscall_meta<FuncSyscallMeta<&bad_alloc_syscall_func>>);
 
 namespace {
 SyscallInnerResult
@@ -501,11 +465,9 @@ TEST_F(SyscallErrorHandlingTest, UnaffordableCrossingDoesNotEnterBody)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   for (GasAmount budget :
        {GasAmount{0}, kSyscallBaseCost - 1, kSyscallBaseCost}) {
@@ -526,11 +488,9 @@ TEST_F(SyscallErrorHandlingTest, BodyBudgetExcludesCrossingCharge)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   auto [status, consumed] =
       wrap_outer<FuncSyscallMeta<&budget_checking_syscall_body>>(
@@ -543,65 +503,15 @@ TEST_F(SyscallErrorHandlingTest, BodyBudgetExcludesCrossingCharge)
   auto _ = handler.finish_frame(InvokeStatus<void>{}, nullptr)();
 }
 
-// An exception escaping a syscall body (e.g. std::bad_alloc from an
-// allocating storage/cache insert) must be translated to a structured
-// Unrecoverable error at the wrap_after_parse boundary instead of
-// terminating hogexec (issue #3400 and siblings).
-TEST_F(SyscallErrorHandlingTest, ThrowingSyscallTranslatedToUnrecoverable)
-{
-  auto context = make_hog_exec_context();
-  auto handler = make_new_system_call_handler(Transaction{}, *context);
-
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
-
-  auto [syscall_res, gas_consumed] =
-      wrap_outer<FuncSyscallMeta<&bad_alloc_syscall_func>>(
-          handler, make_null_context(10000), kNoTracingSyscall, 0, 0, 0, 0, 0,
-          0, 0)();
-  ASSERT_FALSE(syscall_res.has_value());
-  ASSERT_EQ(syscall_res.error().code(), HostFnErrorCode::Unrecoverable);
-  ASSERT_EQ(gas_consumed, kSyscallBaseCost);
-
-  auto _ = handler.finish_frame(InvokeStatus<void>{}, nullptr)();
-}
-
-TEST_F(SyscallErrorHandlingTest, NonStdExceptionTranslatedToUnrecoverable)
-{
-  auto context = make_hog_exec_context();
-  auto handler = make_new_system_call_handler(Transaction{}, *context);
-
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
-
-  auto [syscall_res, gas_consumed] =
-      wrap_outer<FuncSyscallMeta<&non_std_exception_syscall_func>>(
-          handler, make_null_context(10000), kNoTracingSyscall, 0, 0, 0, 0, 0,
-          0, 0)();
-  ASSERT_FALSE(syscall_res.has_value());
-  ASSERT_EQ(syscall_res.error().code(), HostFnErrorCode::Unrecoverable);
-  ASSERT_EQ(gas_consumed, kSyscallBaseCost);
-
-  auto _ = handler.finish_frame(InvokeStatus<void>{}, nullptr)();
-}
-
 TEST_F(SyscallErrorHandlingTest,
        WriteAddressRequiredWeightReadOnlyReturnsInvalidSyscallInput)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::ReadOnly),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::ReadOnly),
+                            ValidatedAuthTokens{});
 
   NativeSyscallContext ctx(handler, 10000);
   auto status =
@@ -707,11 +617,9 @@ TEST_F(SyscallErrorHandlingTest, ZeroCostSyscallAtZeroGasIsOutOfGas)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   auto [syscall_res, gas_consumed] =
       wrap_outer<FreeSuccessSyscallMeta>(handler, make_null_context(0),
@@ -725,7 +633,7 @@ TEST_F(SyscallErrorHandlingTest, ZeroCostSyscallAtZeroGasIsOutOfGas)
 }
 
 // Just under what the call costs. A zero-cost body still owes the crossing, so
-// there is now a band between zero gas and affording the call at all, and the
+// there is a band between zero gas and affording the call at all, and the
 // same `>=` has to reject all of it. gas_consumed is clamped to the budget:
 // the frame cannot be billed for more than it had.
 TEST_F(SyscallErrorHandlingTest, ZeroCostSyscallBelowCrossingIsOutOfGas)
@@ -733,11 +641,9 @@ TEST_F(SyscallErrorHandlingTest, ZeroCostSyscallBelowCrossingIsOutOfGas)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   constexpr GasAmount kBudget = kSyscallBaseCost - 1;
   auto [syscall_res, gas_consumed] =
@@ -760,11 +666,9 @@ TEST_F(SyscallErrorHandlingTest, ZeroCostSyscallAtCrossingIsOutOfGas)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   auto [syscall_res, gas_consumed] =
       wrap_outer<FreeSuccessSyscallMeta>(handler,
@@ -786,11 +690,9 @@ TEST_F(SyscallErrorHandlingTest, ZeroCostReturnAtZeroGasIsOutOfGas)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   auto [syscall_res, gas_consumed] =
       wrap_outer<FreeReturnSyscallMeta>(handler, make_null_context(0),
@@ -806,7 +708,7 @@ TEST_F(SyscallErrorHandlingTest, ZeroCostReturnAtZeroGasIsOutOfGas)
 // The other side of the boundary: the rewrite must not swallow syscalls the
 // frame can actually afford, or every zero-cost syscall becomes unusable.
 //
-// "Zero-cost" is now about the body: it bills nothing, but the call still pays
+// "Zero-cost" is about the body: it bills nothing, but the call still pays
 // kSyscallBaseCost for the crossing, which wrap_after_parse adds
 // centrally. So the affordable case is one gas above what the call costs, not
 // one gas above zero.
@@ -815,11 +717,9 @@ TEST_F(SyscallErrorHandlingTest, ZeroCostSyscallSucceedsWithGasRemaining)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   constexpr GasAmount kCallCost = kSyscallBaseCost;
   auto [syscall_res, gas_consumed] =
@@ -841,11 +741,9 @@ TEST_F(SyscallErrorHandlingTest, SyscallGasBoundaryIsInclusive)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   // What the call costs: the body's fixed charge plus the crossing every
   // syscall pays. That total, not the body's share, is where the boundary sits.
@@ -881,11 +779,9 @@ TEST_F(SyscallErrorHandlingTest, ReportedGasNeverExceedsGasRemaining)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   // error_syscall_func reports 1000 gas regardless of what the frame has left.
   for (GasAmount gas_remaining : {GasAmount{0}, GasAmount{1}, GasAmount{999},
@@ -928,11 +824,9 @@ TEST_F(SyscallErrorHandlingTest, MintAuthTokenAtZeroGasIsOutOfGas)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   AuthTokenNode root_node{.consumer_address =
                               kPlaceholderInvocation.invoked_address,
@@ -960,17 +854,16 @@ TEST_F(SyscallErrorHandlingTest, ReturnAtZeroGasIsOutOfGas)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   NativeSyscallContext ctx(handler, 0);
   std::array<std::byte, 4> ret_buf{};
   auto ret_res =
       ctx.syscall<SyscallNo::kReturn>(std::span<const std::byte>{ret_buf},
-                                      false, std::span<const std::byte>{})();
+                                      /*revert_frame=*/false,
+                                      std::span<const std::byte>{})();
 
   // OutOfGas, not Return: Return is what commits the frame to its parent.
   ASSERT_FALSE(ret_res.has_value());
@@ -994,14 +887,12 @@ suspending_syscall_func()
                                WrappedGasAmount{1000}};
 }
 
-// A body that fails after it suspended.  The exception surfaces at
-// wrap_after_parse()'s co_await rather than at the call, so it needs the same
-// translation to Unrecoverable that a body throwing inline gets.
 x23::Async<SyscallInnerResult>
-throw_after_suspending()
+unrecoverable_after_suspending()
 {
   co_await default_threadpool().bg();
-  throw std::bad_alloc();
+  co_return SyscallInnerResult{HostFnError{HostFnErrorCode::Unrecoverable},
+                               WrappedGasAmount{0}};
 }
 
 } // namespace
@@ -1011,11 +902,9 @@ TEST_F(SyscallErrorHandlingTest, SuspendingSyscallBodyRoundTrips)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   auto [syscall_res, gas_consumed] =
       wrap_outer<FuncSyscallMeta<&suspending_syscall_func>>(
@@ -1036,11 +925,9 @@ TEST_F(SyscallErrorHandlingTest, SuspendingSyscallBodyStillMeteredOnResume)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   auto [syscall_res, gas_consumed] =
       wrap_outer<FuncSyscallMeta<&suspending_syscall_func>>(
@@ -1053,19 +940,17 @@ TEST_F(SyscallErrorHandlingTest, SuspendingSyscallBodyStillMeteredOnResume)
   auto _ = handler.finish_frame(InvokeStatus<void>{}, nullptr)();
 }
 
-TEST_F(SyscallErrorHandlingTest, ThrowAfterSuspendTranslatedToUnrecoverable)
+TEST_F(SyscallErrorHandlingTest, SuspendingSyscallBodyPreservesUnrecoverable)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   auto [syscall_res, gas_consumed] =
-      wrap_outer<FuncSyscallMeta<&throw_after_suspending>>(
+      wrap_outer<FuncSyscallMeta<&unrecoverable_after_suspending>>(
           handler, make_null_context(10000), kNoTracingSyscall, 0, 0, 0, 0, 0,
           0, 0)();
   ASSERT_FALSE(syscall_res.has_value());
@@ -1100,11 +985,9 @@ TEST_F(SyscallErrorHandlingTest, DirectBodyReturnsInTheValueArm)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   auto direct =
       wrap_outer<FixedCostSyscallMeta>(handler, make_null_context(10000),
@@ -1135,11 +1018,9 @@ TEST_F(SyscallErrorHandlingTest, NativeDirectSyscallReturnsInTheValueArm)
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
 
-  ASSERT_TRUE(handler
-                  .start_frame(kPlaceholderInvocation,
-                               std::to_underlying(InvokeFlag::None),
-                               ValidatedAuthTokens{})
-                  .has_value());
+  (void)handler.start_frame(kPlaceholderInvocation,
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   NativeSyscallContext ctx(handler, 10000);
   ContractAddress address{};

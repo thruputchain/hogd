@@ -1,6 +1,5 @@
 #pragma once
 
-#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -60,9 +59,15 @@ public:
   {
     auto status = db_.get_block_by_height(height);
     if (!status) {
-      // BlockLookupResult has no failure arm. x23 maps exceptions to a
-      // system RPC error, preserving the distinction from an ordinary miss.
-      throw std::runtime_error(status.error().error_code().message());
+      if (status.error().code() == IndexerErrorCode::kQueryNotSupported) {
+        return BlockLookupResult(BlockLookupOutcome::BlockQueryNotSupported);
+      }
+      if (status.error().code() == IndexerErrorCode::kDBNotOpen ||
+          status.error().code() == IndexerErrorCode::kQueryNotReady) {
+        return BlockLookupResult(BlockLookupOutcome::BlockNotReady);
+      }
+      error("indexer get_block_by_height failed: {}", status.error());
+      return BlockLookupResult(BlockLookupOutcome::BlockInternalFailure);
     }
     if (!*status) {
       return BlockLookupResult(BlockLookupOutcome::BlockNotFound);
@@ -130,6 +135,9 @@ private:
   template<typename Result>
   static Result query_failure(std::string_view rpc, const IndexerError &err)
   {
+    if (err.code() == IndexerErrorCode::kQueryNotSupported) {
+      return Result(IndexerQueryOutcome::IndexerQueryNotSupported);
+    }
     if (err.code() == IndexerErrorCode::kInvalidCursor) {
       return Result(IndexerQueryOutcome::IndexerQueryInvalidCursor);
     }

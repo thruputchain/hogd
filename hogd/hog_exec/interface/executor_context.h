@@ -79,8 +79,7 @@ private:
   x23::Async<ExecResult> run_validate_transaction(ProposedTransaction tx,
                                                   TransactionID tx_id);
 
-  // Bump pending_event_calls_ and spawn emit_and_release; on spawn-allocation
-  // failure, record a block-level event error and release the counter.
+  // Bump pending_event_calls_ and spawn emit_and_release.
   void spawn_event_emission(SystemCallHandler &handler, ExecResult exec_res,
                             ProposedTransaction proposed_tx);
 

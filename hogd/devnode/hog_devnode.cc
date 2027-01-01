@@ -12,15 +12,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <memory>
 #include <optional>
 #include <print>
 // NOLINTNEXTLINE(modernize-deprecated-headers)
 #include <signal.h>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -37,6 +36,7 @@
 #include "hogd/devnode/hog_devnode_node.h"
 #include "hogd/devnode/hog_devnode_tmp_dir.h"
 #include "hogd/devnode/runtime_manifest.h"
+#include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/rust_ramdb.h"
 #include "hogd/hog_exec/shared.h"
 #include "hogd/init.h"
@@ -108,17 +108,21 @@ wait_for_shutdown(const ShutdownSignals &signals)
 }
 // NOLINTEND(misc-include-cleaner)
 
-void
+std::expected<void, std::string>
 emit_readiness(const HogDevnodeNode &node, ReadinessSink sink,
                NetworkHash const &runtime_network_hash)
 {
-  RuntimeManifestPointer manifest =
+  std::expected<RuntimeManifestPointer, std::string> manifest =
       write_hog_devnode_runtime_manifest(node, runtime_network_hash);
+  if (!manifest) {
+    return std::unexpected(std::move(manifest.error()));
+  }
   switch (sink) {
   case ReadinessSink::kStdout:
-    std::println("{}", manifest.readiness_payload);
+    std::println("{}", manifest->readiness_payload);
     std::fflush(stdout);
   }
+  return {};
 }
 
 int
@@ -164,13 +168,31 @@ hog_devnode_init(std::string listen_host,
     error("hog-devnode failed before readiness: {}", directories.error());
     return EXIT_FAILURE;
   }
+  std::expected<HogDbDAO, std::string> db =
+      HogDevnodeNode::open_storage(*directories, data_dir, bootstrap_config,
+                                   runtime_network_hash, ramdb_bytes,
+                                   storage_engine);
+  if (!db) {
+    error("hog-devnode failed before readiness: {}", db.error());
+    return EXIT_FAILURE;
+  }
 
   std::chrono::steady_clock::time_point teardown_started;
   {
-    HogDevnodeNode node(std::move(listen_host), requested_scheduler_port,
-                        std::move(*directories), bootstrap_config, data_dir,
-                        runtime_network_hash, ramdb_bytes, storage_engine);
-    emit_readiness(node, readiness_sink, runtime_network_hash);
+    std::expected<std::unique_ptr<HogDevnodeNode>, std::string> node =
+        HogDevnodeNode::start(std::move(listen_host), requested_scheduler_port,
+                              std::move(*directories), std::move(*db),
+                              bootstrap_config, data_dir, runtime_network_hash);
+    if (!node) {
+      error("hog-devnode failed before readiness: {}", node.error());
+      return EXIT_FAILURE;
+    }
+    if (auto ready =
+            emit_readiness(**node, readiness_sink, runtime_network_hash);
+        !ready) {
+      error("hog-devnode failed before readiness: {}", ready.error());
+      return EXIT_FAILURE;
+    }
     info("hog-devnode initialization complete.");
 
     wait_for_shutdown(shutdown_signals);
@@ -227,26 +249,28 @@ struct HogDevnodeOptions {
 
 class DataDirLock {
 public:
-  explicit DataDirLock(std::optional<std::filesystem::path> const &data_dir)
+  static std::expected<DataDirLock, std::string>
+  acquire(std::optional<std::filesystem::path> const &data_dir)
   {
+    DataDirLock lock;
     if (!data_dir.has_value()) {
-      return;
+      return lock;
     }
 
     std::error_code ec;
     std::filesystem::create_directories(*data_dir, ec);
     if (ec) {
-      throw std::runtime_error(
+      return std::unexpected(
           std::format("could not create hog-devnode data directory '{}': {}",
                       data_dir->string(), ec.message()));
     }
     if (!std::filesystem::is_directory(*data_dir, ec)) {
       if (ec) {
-        throw std::runtime_error(
+        return std::unexpected(
             std::format("could not inspect hog-devnode data directory '{}': {}",
                         data_dir->string(), ec.message()));
       }
-      throw std::runtime_error(
+      return std::unexpected(
           std::format("hog-devnode data path '{}' is not a directory",
                       data_dir->string()));
     }
@@ -257,7 +281,7 @@ public:
                               O_NONBLOCK, // NOLINT(misc-include-cleaner)
                           0600);
     if (fd < 0) {
-      throw std::runtime_error(
+      return std::unexpected(
           std::format("failed to open hog-devnode data-dir lock '{}': {}",
                       lock_path.string(), std::strerror(errno)));
     }
@@ -271,33 +295,37 @@ public:
           expected.st_dev != actual.st_dev ||
           expected.st_ino != actual.st_ino) {
         ::close(fd);
-        throw std::runtime_error(
+        return std::unexpected<std::string>(
             "inherited data-dir lock does not identify this chain's lock file");
       }
       ::close(fd);
       // The supervisor holds the same open file description through exec.
       // Rechecking the lock also rejects a descriptor without exclusive access.
-      lock_file_.emplace(*descriptor);
+      lock.lock_file_.emplace(*descriptor);
       if (::flock(*descriptor, LOCK_EX | LOCK_NB) != 0) {
-        throw std::runtime_error("could not retain inherited data-dir lock");
+        return std::unexpected<std::string>(
+            "could not retain inherited data-dir lock");
       }
-      return;
+      return lock;
     }
-    lock_file_.emplace(fd);
+    lock.lock_file_.emplace(fd);
     if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
       const int err = errno;
       if (err == EWOULDBLOCK || err == EAGAIN) {
-        throw std::runtime_error(std::format(
+        return std::unexpected(std::format(
             "hog-devnode data dir '{}' is already locked by another process",
             data_dir->string()));
       }
-      throw std::runtime_error(
+      return std::unexpected(
           std::format("failed to lock hog-devnode data dir '{}': {}",
                       data_dir->string(), std::strerror(err)));
     }
+    return lock;
   }
 
 private:
+  DataDirLock() = default;
+
   std::optional<hogd::File> lock_file_;
 };
 
@@ -497,8 +525,12 @@ parse_args(int argc, char *argv[])
       continue;
     }
     if (arg == "--network-config" && i + 1 < argc) {
-      hogd::add_local_network_config_override(network_config_overrides,
-                                              argv[++i]);
+      if (auto added =
+              hogd::add_local_network_config_override(network_config_overrides,
+                                                      argv[++i]);
+          !added) {
+        hogd::arg_error(added.error(), argv, usage);
+      }
       continue;
     }
     if (arg == "--bootstrap-manifest" && i + 1 < argc) {
@@ -565,14 +597,7 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   if (hogd::print_version_and_exit_if_requested(argc, argv)) {
     return EXIT_SUCCESS;
   }
-  HogDevnodeOptions options;
-  try {
-    options = parse_args(argc, argv);
-  } catch (const std::exception &error) {
-    std::println(stderr, "error: {}", error.what());
-    print_usage(stderr, argv);
-    return EXIT_FAILURE;
-  }
+  HogDevnodeOptions options = parse_args(argc, argv);
 
   // No binary hash: the readiness manifest already records version and commit,
   // and the tests spawn ~85 nodes per run that would each hash the executable.
@@ -583,15 +608,16 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     return ret;
   hogd::info("starting hog-devnode!");
 
-  try {
-    DataDirLock data_dir_lock(options.data_dir);
-    return hogd::hog_devnode_init(
-        std::move(options.listen_host), options.scheduler_port,
-        options.readiness_sink, options.runtime_network_hash,
-        options.bootstrap_config, options.data_dir, options.ramdb_bytes,
-        hogd::RustRamdb::resolve_backend(options.storage_engine));
-  } catch (const std::exception &error) {
-    hogd::error("hog-devnode failed before readiness: {}", error.what());
+  std::expected<DataDirLock, std::string> data_dir_lock =
+      DataDirLock::acquire(options.data_dir);
+  if (!data_dir_lock) {
+    hogd::error("hog-devnode failed before readiness: {}",
+                data_dir_lock.error());
     return EXIT_FAILURE;
   }
+  return hogd::hog_devnode_init(
+      std::move(options.listen_host), options.scheduler_port,
+      options.readiness_sink, options.runtime_network_hash,
+      options.bootstrap_config, options.data_dir, options.ramdb_bytes,
+      hogd::RustRamdb::resolve_backend(options.storage_engine));
 }

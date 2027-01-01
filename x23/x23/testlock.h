@@ -140,7 +140,11 @@ private:
 //     holder.reset();
 //     // lock released
 //   }
-class SharedLock : public TestLock {
+// TestLock is a protected base so that a SharedLock can't bind to a
+// TestLock&, whose lock() would skip block_while_inhibited().
+class SharedLock : protected TestLock {
+  friend TestLock;
+
   // One or more of these Inhibitor counters are used to delay an
   // exclusive locker.
   struct alignas(hardware_destructive_interference_size) Inhibitor {
@@ -201,9 +205,15 @@ class SharedLock : public TestLock {
   };
 
 public:
+  using TestLock::block_until_free;
+  using TestLock::busy;
+  using TestLock::lock;
+  using TestLock::try_lock;
+  using TestLock::unlock;
+
   explicit SharedLock(const CpuMap &map = *llc_map) : inhibitors_(map)
   {
-    inhibitors_.populate(this);
+    inhibitors_.populate(static_cast<TestLock *>(this));
   }
 
   const CpuMap &map() const noexcept { return inhibitors_.map_; }

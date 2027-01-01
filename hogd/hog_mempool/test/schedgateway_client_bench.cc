@@ -5,7 +5,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -14,7 +13,6 @@
 #include <numeric>
 #include <optional>
 #include <print>
-#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -35,8 +33,8 @@
 #include "hogd/base/network_hash.h"
 #include "hogd/base/os.h"
 #include "hogd/base/rpc_client.h"
+#include "hogd/base/test_support/parallel_batch.h"
 #include "hogd/base/types.h"
-#include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/crypto/domain_separators.h"
 #include "hogd/devnode/block_driver.h"
@@ -65,7 +63,7 @@ void
 require(bool condition, const char *message)
 {
   if (!condition)
-    throw std::runtime_error(message);
+    panic("{}", message);
 }
 
 const json::Value &
@@ -81,7 +79,7 @@ str(const json::Value &v)
 {
   auto s = v.as_string();
   if (!s)
-    throw std::runtime_error("expected manifest string");
+    panic("expected manifest string");
   return std::string(*s);
 }
 
@@ -95,7 +93,7 @@ read_manifest(const char *path)
   std::string bytes{std::istreambuf_iterator<char>(in), {}};
   auto parsed = json::parse(bytes);
   if (!parsed)
-    throw std::runtime_error("invalid manifest JSON");
+    panic("invalid manifest JSON");
   return std::move(*parsed);
 }
 
@@ -116,7 +114,7 @@ identifier_value(const json::Value &v)
 {
   auto result = decode_base58_fixed<T{}.size()>(str(v));
   if (!result)
-    throw std::runtime_error("invalid manifest base58 identifier");
+    panic("invalid manifest base58 identifier");
   return *result;
 }
 
@@ -259,7 +257,7 @@ make_transfer(const std::vector<Account> &accounts, size_t nonce,
   auto bytes =
       ed25519_sign(sender.secret, transaction_signature_preimage(network, tx));
   if (!bytes)
-    throw std::runtime_error("transaction signing failed");
+    panic("transaction signing failed");
   Signature signature(CryptographicScheme::Ed25519);
   signature.ed25519() = *bytes;
   return {.tx = std::move(tx),
@@ -272,7 +270,7 @@ void
 submit(rpc_client_t<SchedGateway1> &client,
        const ParallelSignedTransactionBatch &batch)
 {
-  auto outcomes = client.schedgateway_submit_tx_batch(batch)();
+  auto outcomes = client.schedgateway_submit_tx_batch(batch)().outcomes();
   require(outcomes.size() == 1 &&
               outcomes[0] ==
                   SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted,
@@ -319,53 +317,49 @@ caller(rpc_client_t<SchedGateway1> &client, x23::ThreadPool &pool,
        std::atomic<size_t> &remaining, x23::CoroCB<void> done)
 {
   co_await pool.bg();
-  try {
-    while (!stop.stop_requested()) {
-      const auto started = Clock::now();
-      if (started >= window.end)
-        break;
-      const auto n = next.fetch_add(1);
-      if (n >= corpus.size()) {
-        // The corpus bounds the run: what was measured so far still counts.
-        exhausted = true;
-        stop.request_stop();
-        break;
+  while (!stop.stop_requested()) {
+    const auto started = Clock::now();
+    if (started >= window.end)
+      break;
+    const auto n = next.fetch_add(1);
+    if (n >= corpus.size()) {
+      // The corpus bounds the run: what was measured so far still counts.
+      exhausted = true;
+      stop.request_stop();
+      break;
+    }
+    auto outcomes =
+        (co_await client.schedgateway_submit_tx_batch(corpus[n])).outcomes();
+    const auto completed = Clock::now();
+    require(outcomes.size() == sizes[n], "wrong outcome count");
+    int64_t admitted = 0;
+    for (auto outcome : outcomes) {
+      if (outcome == SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted) {
+        ++admitted;
       }
-      auto outcomes = co_await client.schedgateway_submit_tx_batch(corpus[n]);
-      const auto completed = Clock::now();
-      require(outcomes.size() == sizes[n], "wrong outcome count");
-      int64_t admitted = 0;
-      for (auto outcome : outcomes) {
-        if (outcome == SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted) {
-          ++admitted;
-        }
-        else if (outcome ==
-                 SchedGatewaySubmitOutcome::SchedGatewaySubmitRetryable) {
-          ++r.retryable;
-        }
-        else {
-          throw std::runtime_error("submission rejected");
-        }
-      }
-      // Only calls wholly inside the window contribute rate/latency.
-      if (started < window.measured_start) {
-        r.warmup += admitted;
-      }
-      else if (completed > window.end) {
-        r.drain += admitted;
+      else if (outcome ==
+               SchedGatewaySubmitOutcome::SchedGatewaySubmitRetryable) {
+        ++r.retryable;
       }
       else {
-        r.measured += admitted;
-        r.last_measured = std::max(r.last_measured, completed);
-        r.latency_us.push_back(
-            std::chrono::duration_cast<std::chrono::microseconds>(completed -
-                                                                  started)
-                .count());
+        panic("submission rejected");
       }
     }
-  } catch (const std::exception &e) {
-    r.error = e.what();
-    stop.request_stop();
+    // Only calls wholly inside the window contribute rate/latency.
+    if (started < window.measured_start) {
+      r.warmup += admitted;
+    }
+    else if (completed > window.end) {
+      r.drain += admitted;
+    }
+    else {
+      r.measured += admitted;
+      r.last_measured = std::max(r.last_measured, completed);
+      r.latency_us.push_back(
+          std::chrono::duration_cast<std::chrono::microseconds>(completed -
+                                                                started)
+              .count());
+    }
   }
   if (remaining.fetch_sub(1) == 1)
     done();
@@ -400,11 +394,11 @@ run_load(const Config &config,
                                                           config.duration)};
   std::jthread driver([&](const std::stop_token &token) {
     std::stop_callback cancel(token, [&] { stop.request_stop(); });
-    try {
-      block_driver.run(epoch, std::chrono::milliseconds(config.block_ms),
-                       stop.get_token());
-    } catch (const std::exception &e) {
-      driver_error = e.what();
+    if (auto ran =
+            block_driver.run(epoch, std::chrono::milliseconds(config.block_ms),
+                             stop.get_token());
+        !ran) {
+      driver_error = std::move(ran.error());
       stop.request_stop();
     }
   });
@@ -431,8 +425,6 @@ run_load(const Config &config,
     total.drain += r.drain;
     total.retryable += r.retryable;
     total.last_measured = std::max(total.last_measured, r.last_measured);
-    if (!r.error.empty())
-      total.error += r.error + "; ";
   }
   // A run the corpus cut short is measured up to its last measured call.
   auto measured = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -454,9 +446,12 @@ run_load(const Config &config,
       Clock::now() + std::chrono::seconds(30) +
       std::chrono::microseconds(static_cast<int64_t>(admitted) * 50);
   while (total.error.empty() && block_driver.transactions() < admitted) {
-    block_driver.produce_block();
-    if (Clock::now() >= drain_deadline)
+    if (auto produced = block_driver.produce_block(); !produced) {
+      total.error = std::move(produced.error());
+    }
+    else if (Clock::now() >= drain_deadline) {
       total.error = "block drain timeout";
+    }
   }
   // A worker that stopped early left the load unfinished, so the counts are
   // expected to disagree; reporting that on top of its error only buries it.
@@ -527,18 +522,13 @@ int
 run_benchmark(int argc, char **argv)
 {
   if (argc == 4 && std::string_view(argv[1]) == "--emit-bootstrap-manifest") {
-    try {
-      // Key derivation runs through the crypto subsystem, same as a run.
-      if (hogd_init(argc, argv, false, LogLevel::kError))
-        return 2;
-      emit_manifest(argv[2], static_cast<std::uint32_t>(
-                                 number(argv[3], static_cast<int>(
-                                                     kMaxBootstrapAccounts))));
-      return 0;
-    } catch (const std::exception &e) {
-      std::println(stderr, "{}", e.what());
-      return 1;
-    }
+    // Key derivation runs through the crypto subsystem, same as a run.
+    if (hogd_init(argc, argv, false, LogLevel::kError))
+      return 2;
+    emit_manifest(argv[2], static_cast<std::uint32_t>(
+                               number(argv[3], static_cast<int>(
+                                                   kMaxBootstrapAccounts))));
+    return 0;
   }
   if (argc < 3 || argc > 11) {
     std::println(
@@ -555,111 +545,106 @@ run_benchmark(int argc, char **argv)
         argv[0]);
     return 2;
   }
-  try {
-    const Config config{
-        .connections = argc > 3 ? number(argv[3], 64) : 4,
-        .duration = argc > 4 ? number(argv[4], 60) : 5,
-        .warmup = argc > 5 ? number(argv[5], 10) : 1,
-        .count = argc > 6 ? number(argv[6], 20'000'000) : 60000,
-        .block_ms = argc > 7 ? number(argv[7], 10000) : 500,
-        .outstanding = argc > 8 ? number(argv[8], 1024) : 1,
-        .batch = argc > 9 ? number(argv[9], 100000) : 1,
-        .client_workers = argc > 10 ? number(argv[10], 1024) : 8,
-    };
-    require(!std::filesystem::exists(argv[2]), "output already exists");
-    if (hogd_init(argc, argv, false, LogLevel::kError))
-      return 2;
-    auto manifest = read_manifest(argv[1]);
-    require(field(manifest, "schemaVersion").as_integer() == 5 &&
-                str(field(manifest, "kind")) == "hogd-dev-runtime" &&
-                str(field(manifest, "chainState")) == "fresh",
-            "requires a fresh hog-devnode runtime manifest");
-    auto protocol = version::kHogdProtocol();
-    require(str(field(manifest, "protocol")) ==
-                std::string(protocol.begin(), protocol.end()),
-            "client/backend protocol mismatch");
-    auto network = parse_network_hash(str(field(manifest, "networkHash")));
-    if (!network)
-      throw std::runtime_error("invalid network hash");
-    auto accounts = accounts_from_manifest(manifest);
-    x23::ThreadPool pool{static_cast<size_t>(config.client_workers)};
-    x23::CoroPoll cp{pool};
-    auto scheduler = connect<SchedulerCoord1>(manifest, "scheduler", cp);
-    auto tip = scheduler.schedcoord_get_tip()();
-    require(tip.outcome() == SchedulerGetTipOutcome::SchedulerGetTipOK &&
-                tip.db_tip().value.proposal_header.block_height == 1,
-            "requires a newly bootstrapped node with no produced blocks");
-    std::vector<rpc_client_t<SchedGateway1>> clients;
-    for (int i = 0; i < config.connections; ++i) {
-      auto client = connect<SchedGateway1>(manifest, "schedulerGateway", cp);
-      require(client.schedgateway_intro(protocol)() ==
-                  SchedGatewayIntroOutcome::SchedGatewayIntroSuccess,
-              "scheduler intro failed");
-      clients.push_back(std::move(client));
-    }
-    require(clients[0].schedgateway_pending_tx_count()() == 0,
-            "requires an empty mempool");
-
-    // Sign and pack before timing, on every core: a multi-million corpus
-    // signed on one thread would take minutes. Entry 0 is the preflight tx,
-    // nonce 0; entry k > 0 holds nonces (k - 1) * BATCH + 1 onward.
-    const size_t calls =
-        (static_cast<size_t>(config.count) + config.batch - 1) / config.batch;
-    std::vector<ParallelSignedTransactionBatch> corpus(calls + 1);
-    std::vector<size_t> sizes(calls + 1);
-    const auto preflight = make_transfer(accounts, 0, *network);
-    const TransactionHash preflight_hash = sha256(preflight.tx);
-    corpus[0] = t_to_parallel_batch(SignedTransactionBatch{preflight})();
-    sizes[0] = 1;
-    {
-      std::atomic<size_t> next_call{1};
-      std::vector<std::jthread> signers;
-      signers.reserve(available_parallelism());
-      for (size_t t = 0; t < available_parallelism(); ++t) {
-        signers.emplace_back([&] {
-          for (size_t k = next_call.fetch_add(1); k <= calls;
-               k = next_call.fetch_add(1)) {
-            const size_t first = ((k - 1) * config.batch) + 1;
-            const size_t last =
-                std::min<size_t>(first + config.batch - 1, config.count);
-            SignedTransactionBatch txs;
-            for (size_t n = first; n <= last; ++n)
-              txs.push_back(make_transfer(accounts, n, *network));
-            sizes[k] = txs.size();
-            corpus[k] = t_to_parallel_batch(txs)();
-          }
-        });
-      }
-    }
-    submit(clients[0], corpus[0]);
-    require(BlockDriver(scheduler).produce_block() == 1,
-            "preflight block must contain one tx");
-    auto indexer = connect<IndexerBlockExplorer1>(manifest, "indexer", cp);
-    require(indexer.indexer_block_explorer_intro(protocol)() ==
-                IndexerBlockExplorerIntroOutcome::IntroSuccess,
-            "indexer intro failed");
-    const auto preflight_deadline = Clock::now() + std::chrono::seconds(10);
-    for (;;) {
-      auto receipt = indexer.get_transaction_info(preflight_hash)();
-      if (receipt.outcome() == TxInfoOutcome::TxInfoFound) {
-        require(receipt.info().events.exec_result == ExecResult::ExecResultOK,
-                "preflight transfer did not execute successfully");
-        break;
-      }
-      require(Clock::now() < preflight_deadline, "preflight receipt timeout");
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-
-    const auto result =
-        run_load(config, clients, corpus, sizes, pool, scheduler);
-    write_result(argv[2], config, manifest, accounts.size(), result);
-    return !result.samples.error.empty() || result.samples.latency_us.empty()
-               ? 1
-               : 0;
-  } catch (const std::exception &e) {
-    std::println(stderr, "{}", e.what());
+  const Config config{
+      .connections = argc > 3 ? number(argv[3], 64) : 4,
+      .duration = argc > 4 ? number(argv[4], 60) : 5,
+      .warmup = argc > 5 ? number(argv[5], 10) : 1,
+      .count = argc > 6 ? number(argv[6], 20'000'000) : 60000,
+      .block_ms = argc > 7 ? number(argv[7], 10000) : 500,
+      .outstanding = argc > 8 ? number(argv[8], 1024) : 1,
+      .batch = argc > 9 ? number(argv[9], 100000) : 1,
+      .client_workers = argc > 10 ? number(argv[10], 1024) : 8,
+  };
+  require(!std::filesystem::exists(argv[2]), "output already exists");
+  if (hogd_init(argc, argv, false, LogLevel::kError))
     return 2;
+  auto manifest = read_manifest(argv[1]);
+  require(field(manifest, "schemaVersion").as_integer() == 5 &&
+              str(field(manifest, "kind")) == "hogd-dev-runtime" &&
+              str(field(manifest, "chainState")) == "fresh",
+          "requires a fresh hog-devnode runtime manifest");
+  auto protocol = version::kHogdProtocol();
+  require(str(field(manifest, "protocol")) ==
+              std::string(protocol.begin(), protocol.end()),
+          "client/backend protocol mismatch");
+  auto network = parse_network_hash(str(field(manifest, "networkHash")));
+  if (!network)
+    panic("invalid network hash");
+  auto accounts = accounts_from_manifest(manifest);
+  x23::ThreadPool pool{static_cast<size_t>(config.client_workers)};
+  x23::CoroPoll cp{pool};
+  auto scheduler = connect<SchedulerCoord1>(manifest, "scheduler", cp);
+  auto tip = scheduler.schedcoord_get_tip()();
+  require(tip.outcome() == SchedulerGetTipOutcome::SchedulerGetTipOK &&
+              tip.db_tip().value.proposal_header.block_height == 1,
+          "requires a newly bootstrapped node with no produced blocks");
+  std::vector<rpc_client_t<SchedGateway1>> clients;
+  for (int i = 0; i < config.connections; ++i) {
+    auto client = connect<SchedGateway1>(manifest, "schedulerGateway", cp);
+    require(client.schedgateway_intro(protocol)() ==
+                SchedGatewayIntroOutcome::SchedGatewayIntroSuccess,
+            "scheduler intro failed");
+    clients.push_back(std::move(client));
   }
+  require(clients[0].schedgateway_pending_tx_count()() == 0,
+          "requires an empty mempool");
+
+  // Sign and pack before timing, on every core: a multi-million corpus
+  // signed on one thread would take minutes. Entry 0 is the preflight tx,
+  // nonce 0; entry k > 0 holds nonces (k - 1) * BATCH + 1 onward.
+  const size_t calls =
+      (static_cast<size_t>(config.count) + config.batch - 1) / config.batch;
+  std::vector<ParallelSignedTransactionBatch> corpus(calls + 1);
+  std::vector<size_t> sizes(calls + 1);
+  const auto preflight = make_transfer(accounts, 0, *network);
+  const TransactionHash preflight_hash = sha256(preflight.tx);
+  corpus[0] = t_to_parallel_batch(SignedTransactionBatch{preflight})();
+  sizes[0] = 1;
+  {
+    std::atomic<size_t> next_call{1};
+    std::vector<std::jthread> signers;
+    signers.reserve(available_parallelism());
+    for (size_t t = 0; t < available_parallelism(); ++t) {
+      signers.emplace_back([&] {
+        for (size_t k = next_call.fetch_add(1); k <= calls;
+             k = next_call.fetch_add(1)) {
+          const size_t first = ((k - 1) * config.batch) + 1;
+          const size_t last =
+              std::min<size_t>(first + config.batch - 1, config.count);
+          SignedTransactionBatch txs;
+          for (size_t n = first; n <= last; ++n)
+            txs.push_back(make_transfer(accounts, n, *network));
+          sizes[k] = txs.size();
+          corpus[k] = t_to_parallel_batch(txs)();
+        }
+      });
+    }
+  }
+  submit(clients[0], corpus[0]);
+  auto produced = BlockDriver(scheduler).produce_block();
+  if (!produced)
+    panic("{}", produced.error());
+  require(*produced == 1, "preflight block must contain one tx");
+  auto indexer = connect<IndexerBlockExplorer1>(manifest, "indexer", cp);
+  require(indexer.indexer_block_explorer_intro(protocol)() ==
+              IndexerBlockExplorerIntroOutcome::IntroSuccess,
+          "indexer intro failed");
+  const auto preflight_deadline = Clock::now() + std::chrono::seconds(10);
+  for (;;) {
+    auto receipt = indexer.get_transaction_info(preflight_hash)();
+    if (receipt.outcome() == TxInfoOutcome::TxInfoFound) {
+      require(receipt.info().events.exec_result == ExecResult::ExecResultOK,
+              "preflight transfer did not execute successfully");
+      break;
+    }
+    require(Clock::now() < preflight_deadline, "preflight receipt timeout");
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  const auto result = run_load(config, clients, corpus, sizes, pool, scheduler);
+  write_result(argv[2], config, manifest, accounts.size(), result);
+  return !result.samples.error.empty() || result.samples.latency_us.empty() ? 1
+                                                                            : 0;
 }
 
 } // namespace

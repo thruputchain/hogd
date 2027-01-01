@@ -10,6 +10,7 @@
 #include "event.hh"
 #include "event_rpc.hh"
 #include "hogd/base/coropoll.h"
+#include "hogd/base/log.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/types.h"
 #include "outbound_queue.hh"
@@ -18,6 +19,7 @@
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
+#include "x23/serialize.h"
 #include "x23/threadpool.h"
 
 namespace hogd {
@@ -148,11 +150,16 @@ struct TestEventAggregatorExecRpc {
 
   x23::Async<RPCError>
   eventexecutor_emit_event(BlockID block_id, TransactionID tx_id,
-                           TxEventLog const &event_log,
-                           ProposedTransaction const & /*proposed_tx*/,
+                           EncodedTxEvent const &event,
                            OutboundMessageBatch const &outbound)
   {
-    return event_aggregator_.emit_event(block_id, tx_id, event_log, outbound);
+    TxEventLog event_log;
+    auto status =
+        x23::try_deserialize(&event_log, x23::BufView(event.pair.data(),
+                                                      event.event_log_length));
+    CHECK(status.has_value());
+    return event_aggregator_.emit_event(block_id, tx_id, std::move(event_log),
+                                        outbound);
   }
 
   x23::Async<RPCError> eventexecutor_report_tx_failure(TransactionHash tx_hash,

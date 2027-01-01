@@ -4,7 +4,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <optional>
 #include <span>
 #include <vector>
@@ -215,13 +214,7 @@ public:
 
   HostResult ecall(MachineView view, const EcallArgs &args) noexcept override
   {
-    // Harness bookkeeping only; an allocation failure recording test-only
-    // state should terminate instead of escaping the noexcept host boundary.
-    try {
-      calls_.push_back(args);
-    } catch (...) {
-      std::terminate();
-    }
+    calls_.push_back(args);
     const uint64_t bits = splitmix64(seed_ + calls_.size());
 
     // A 4-byte schedule-derived write; addresses range past kFuzzMemCap so

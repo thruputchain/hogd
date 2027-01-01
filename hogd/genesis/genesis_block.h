@@ -3,6 +3,7 @@
 #include "hogd/base/log.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
+#include "parallel.hh"
 #include "proposal_hash.h"
 #include "sched_coord.hh"
 
@@ -43,8 +44,9 @@ public:
                                  const SignedTransactionBatch &txs)
   {
     const auto input = validation_input(parent, txs);
-    scheduler.schedulercoord_submit_vetted(input.context.proposer,
-                                           t_to_parallel_batch(txs)())();
+    ParallelBatch batch;
+    CHECK(t_to_parallel_batch(txs, batch)().has_value());
+    scheduler.schedulercoord_submit_vetted(input.context.proposer, batch)();
     const auto result =
         scheduler.schedulercoord_validate_block(parent.id, input)();
     CHECK_EQ(result.outcome(),

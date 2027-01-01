@@ -19,6 +19,7 @@ enum class IndexerErrorCode {
   kMigrationRequired,
   kInvalidCursor,
   kHistoryUnavailable,
+  kQueryNotSupported,
 };
 
 class IndexerErrorCategory : public std::error_category {

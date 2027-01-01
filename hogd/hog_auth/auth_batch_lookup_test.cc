@@ -33,6 +33,7 @@
 #include "x23/corosync.h"
 #include "x23/serialize.h"
 #include "x23/sockio.h"
+#include "x23/vec.h"
 #include "x23/x23.h"
 
 namespace hogd {
@@ -95,7 +96,7 @@ public:
     }
     progress_.notify_all();
     if (fail) {
-      throw std::runtime_error("injected DB auth RPC failure");
+      X23_THROW_OR_ABORT(std::runtime_error("injected DB auth RPC failure"));
     }
     co_return result;
   }
@@ -328,6 +329,7 @@ TEST_F(AuthBatchLookupTest, OverlapsBoundedLookupsAndPreservesReplyOrder)
   EXPECT_EQ(std::ranges::count(batch_sizes, 3U), 1);
 }
 
+#ifdef __cpp_exceptions
 TEST_F(AuthBatchLookupTest, RpcFailureDoesNotDiscardOtherBatches)
 {
   constexpr size_t kBatchSize = DBAuthClient::kMaxLookupBatchSize;
@@ -350,6 +352,27 @@ TEST_F(AuthBatchLookupTest, RpcFailureDoesNotDiscardOtherBatches)
   }
   // Only the failed batch needs another DB lookup.
   EXPECT_EQ(db().calls().second, (std::vector<size_t>(4, kBatchSize)));
+}
+#endif // __cpp_exceptions
+
+TEST_F(AuthBatchLookupTest, ClosedConnectionReturnsInternalErrors)
+{
+  auto connection = make_dbauth_client(std::format("localhost:{}", port_))();
+  ASSERT_TRUE(connection.has_value());
+  connection->__send_call->fail();
+  DBAuthClient client(std::move(*connection));
+
+  const auto single = client.lookup_auth_data(0, address_for(1))();
+  ASSERT_FALSE(single.has_value());
+  EXPECT_EQ(single.error().code(), AuthErrorCode::kAuthInternal);
+
+  const ContractAddressBatch addresses{address_for(1), address_for(2)};
+  const auto batch = client.lookup_auth_data_batch(0, addresses)();
+  ASSERT_EQ(batch.size(), addresses.size());
+  for (const auto &result : batch) {
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code(), AuthErrorCode::kAuthInternal);
+  }
 }
 
 TEST_F(AuthBatchLookupTest, RespectsConfiguredReplySizeLimit)

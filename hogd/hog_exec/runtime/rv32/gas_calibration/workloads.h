@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <map>
 #include <string>
 #include <vector>
@@ -28,7 +29,7 @@ struct WorkloadResult {
   std::map<std::string, uint64_t> op_counts;
 };
 
-[[nodiscard]] std::vector<WorkloadResult>
+[[nodiscard]] std::expected<std::vector<WorkloadResult>, std::string>
 measure_workloads(uint32_t repeats, uint32_t warmup_runs, double target_ns);
 
 } // namespace hogd::rv32::gas_calibration
