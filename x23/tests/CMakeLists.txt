@@ -295,6 +295,9 @@ if(BENCHMARK_PATH)
 add_executable(bench bench.cc)
 use_x23(bench)
 target_link_libraries(bench ${X23_LIBRARY} benchmark::benchmark xdrtest)
+# Keeps edits elsewhere from moving the benchmarks' loops within a cache line,
+# which shifts their timings though the code is unchanged.
+target_compile_options(bench PRIVATE -falign-functions=64)
 endif()
 
 option(BUILD_FUZZERS "Build fuzz targets" OFF)
