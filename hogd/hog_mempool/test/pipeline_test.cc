@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -14,6 +15,7 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_mempool/test/infra.h"
+#include "hogd/hog_mempool/test/scheduler_checks.h"
 #include "hogd/hog_mempool/test/txs.h"
 #include "proposal_hash.h"
 #include "rpc_types.hh"
@@ -168,6 +170,146 @@ INSTANTIATE_TEST_SUITE_P(Roles, PipelineReplay,
                            return info.param.first + "Depth" +
                                   std::to_string(info.param.second);
                          });
+
+TEST_F(Pipeline, ValidationUsesReplayHistoryOfTheNamedParent)
+{
+  ASSERT_NO_FATAL_FAILURE(record(2));
+  MempoolTestInfra server;
+  auto client = server.mempool_coord_client();
+  const auto base = client.schedcoord_get_tip()().db_tip();
+  client.schedulercoord_submit_unvetted(t_to_parallel_batch(chain[0].txs)())();
+  const auto full =
+      client.schedulercoord_validate_block(base.id, chain[0].input)();
+  ASSERT_EQ(full.outcome(), SchedulerValidationOK);
+  auto empty_input = chain[0].input;
+  empty_input.transactions = {};
+  const auto empty =
+      client.schedulercoord_validate_block(base.id, empty_input)();
+  ASSERT_EQ(empty.outcome(), SchedulerValidationOK);
+  const auto parent = full.block().block_id;
+  const auto sibling = empty.block().block_id;
+  ASSERT_NE(full.block().header.storage_hash,
+            empty.block().header.storage_hash);
+
+  // The same signed bytes are already consumed on just one fork.
+  auto replay = chain[1].input;
+  replay.transactions = chain[0].input.transactions;
+  EXPECT_EQ(client.schedulercoord_validate_block(parent, replay)().outcome(),
+            SchedulerValidationInvalid);
+  const auto alternate =
+      client.schedulercoord_validate_block(sibling, replay)();
+  ASSERT_EQ(alternate.outcome(), SchedulerValidationOK);
+  auto wrong_network = chain[1].input;
+  wrong_network.network_hash[0] ^= 1;
+  EXPECT_EQ(
+      client.schedulercoord_validate_block(parent, wrong_network)().outcome(),
+      SchedulerValidationInvalid);
+  auto malformed = chain[1].input;
+  ASSERT_FALSE(malformed.transactions.signed_hash.segment_tokens.empty());
+  ++malformed.transactions.signed_hash.segment_tokens.front();
+  EXPECT_EQ(client.schedulercoord_validate_block(parent, malformed)().outcome(),
+            SchedulerValidationMalformed);
+  EXPECT_EQ(client.schedcoord_get_tip()().db_tip(), base);
+
+  client.schedulercoord_submit_unvetted(t_to_parallel_batch(chain[1].txs)())();
+  const auto valid =
+      client.schedulercoord_validate_block(parent, chain[1].input)();
+  ASSERT_EQ(valid.outcome(), SchedulerValidationOK);
+  ASSERT_EQ(valid.block().header, chain[1].value.proposal_header);
+  const auto child = valid.block().block_id;
+  EXPECT_EQ(client.schedulercoord_commit_block(child, chain[1].value)(),
+            SchedulerCommitBlockNotFound);
+  ASSERT_EQ(client.schedulercoord_commit_block(parent, chain[0].value)(),
+            SchedulerCommitOK);
+  EXPECT_EQ(client.schedulercoord_validate_block(sibling, replay)().outcome(),
+            SchedulerValidationUnknownParentBlock);
+  EXPECT_TRUE(
+      server.db_context().is_snapshot_read_stale(alternate.block().block_id));
+  auto wrong_parent = chain[1].value;
+  wrong_parent.prev_hash = sha256(genesis);
+  EXPECT_EQ(client.schedulercoord_commit_block(child, wrong_parent)(),
+            SchedulerCommitInvalidConsensusValue);
+  EXPECT_EQ(client.schedcoord_get_tip()().db_tip().value, chain[0].value);
+  EXPECT_FALSE(
+      server.event_aggregator().get_committed_consensus_value(child)());
+  ASSERT_EQ(client.schedulercoord_commit_block(child, chain[1].value)(),
+            SchedulerCommitOK);
+  EXPECT_EQ(client.schedcoord_get_tip()().db_tip().value, chain[1].value);
+}
+
+TEST_F(Pipeline, FailedExtensionAndDiscardReleasePeerReservations)
+{
+  ASSERT_NO_FATAL_FAILURE(record(4));
+  MempoolTestInfra server;
+  auto client = server.mempool_coord_client();
+  const auto base = client.schedcoord_get_tip()().db_tip();
+  auto &scheduler = *server.mempool_coord_rpc().scheduler();
+  client.schedulercoord_submit_unvetted(t_to_parallel_batch(chain[0].txs)())();
+  const auto root =
+      client.schedulercoord_propose_block(base.id, chain[0].input.context)();
+  ASSERT_EQ(root.outcome(), SchedulerProposalOK);
+  const auto head = root.proposed_block().block_id;
+  for (size_t i = 1; i < chain.size(); ++i) {
+    client.schedulercoord_submit_unvetted(
+        t_to_parallel_batch(chain[i].txs)())();
+  }
+  const auto b = client.schedulercoord_validate_block(head, chain[1].input)();
+  ASSERT_EQ(b.outcome(), SchedulerValidationOK);
+  const auto first_peer = b.block().block_id;
+  const auto c =
+      client.schedulercoord_validate_block(first_peer, chain[2].input)();
+  ASSERT_EQ(c.outcome(), SchedulerValidationOK);
+  const auto second_peer = c.block().block_id;
+  ASSERT_EQ(scheduler.size(), 3);
+  server.event_aggregator().fail_next_open_block();
+  const auto &context = chain[3].input.context;
+  EXPECT_EQ(
+      client.schedulercoord_propose_block(second_peer, context)().outcome(),
+      SchedulerProposalError);
+  EXPECT_EQ(scheduler.size(), 3);
+  EXPECT_TRUE(cache_matches_runqueue(scheduler, 1));
+  const auto retry =
+      client.schedulercoord_propose_block(second_peer, context)();
+  ASSERT_EQ(retry.outcome(), SchedulerProposalOK);
+  ASSERT_EQ(retry.proposed_block().proposal.header,
+            chain[3].value.proposal_header);
+  EXPECT_EQ(scheduler.size(), 0);
+  EXPECT_TRUE(cache_matches_runqueue(scheduler, 4));
+
+  // Removing C takes its local child with it. B survives as a peer candidate.
+  client.schedulercoord_discard_block(second_peer)();
+  client.schedulercoord_discard_block(second_peer)();
+  EXPECT_EQ(scheduler.size(), 3);
+  EXPECT_TRUE(cache_matches_runqueue(scheduler, 1));
+  EXPECT_EQ(
+      client.schedulercoord_propose_block(second_peer, context)().outcome(),
+      SchedulerProposalError);
+  EXPECT_EQ(client.schedulercoord_validate_block(second_peer, chain[3].input)()
+                .outcome(),
+            SchedulerValidationUnknownParentBlock);
+  EXPECT_EQ(client.schedulercoord_propose_block(base.id,
+                                                chain[0].input.context)(),
+            root);
+  const auto replacement =
+      client.schedulercoord_validate_block(first_peer, chain[2].input)();
+  ASSERT_EQ(replacement.outcome(), SchedulerValidationOK);
+  const auto new_peer = replacement.block().block_id;
+  ASSERT_NE(new_peer, second_peer);
+  const auto rebuilt = client.schedulercoord_propose_block(new_peer, context)();
+  ASSERT_EQ(rebuilt.outcome(), SchedulerProposalOK);
+  ASSERT_EQ(rebuilt.proposed_block().proposal, retry.proposed_block().proposal);
+  const std::array ids{head, first_peer, new_peer,
+                       rebuilt.proposed_block().block_id};
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (i == ids.size() - 1)
+      EXPECT_EQ(client.schedulercoord_commit_block(
+                    retry.proposed_block().block_id, chain[i].value)(),
+                SchedulerCommitBlockNotFound);
+    ASSERT_EQ(client.schedulercoord_commit_block(ids[i], chain[i].value)(),
+              SchedulerCommitOK);
+  }
+  EXPECT_EQ(scheduler.tx_cache_size(), 0UL);
+}
 
 TEST_F(Pipeline, RestartDropsOnlyUncommittedWork)
 {
