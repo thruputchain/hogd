@@ -9,6 +9,7 @@
 #include "auth_claim.hh"
 #include "db_conflict.hh"
 #include "hogd/base/types.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
@@ -79,7 +80,9 @@ make_dummy_context()
   // These are never dereferenced in most lock implementations
   static HogDbDAO *dummy_dao = nullptr;
   static ItemKey dummy_key = make_item_key(make_address(0), 0);
-  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel, nullptr);
+  // Commits write the row here; never reset.
+  static ValueArena arena;
+  return LockContext(dummy_dao, 0, dummy_key, &kTestCostModel, nullptr, &arena);
 }
 
 // A context that records the DbConflictCode a refusal reports in [reason].
@@ -687,7 +690,7 @@ TEST(AuthLockTest, SetRequiredWeight)
   EXPECT_EQ(commit_cost, 0); // No key count change, so no cost change
 
   // Verify the required weight was set
-  AddressAuthData result = lock.build_result(/*block_height=*/0);
+  AddressAuthData result = lock.written_row();
   EXPECT_EQ(result.required_weight, Weight{2});
 }
 
@@ -727,7 +730,7 @@ TEST(AuthLockTest, RequiredWeightRollback)
   lock.commit_change(false, snapshot_cost, item2, make_dummy_context());
 
   // Verify final state matches item2 (the middle state)
-  AddressAuthData result = lock.build_result(/*block_height=*/0);
+  AddressAuthData result = lock.written_row();
   EXPECT_EQ(result.required_weight, Weight{2});
 }
 
