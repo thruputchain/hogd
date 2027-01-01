@@ -2598,13 +2598,17 @@ TEST(Mempool, ProducesSuccessorDuringParentSync)
   // Send both calls on one connection, without a tip read between them.
   auto commit = client.schedulercoord_commit_block(parent_id, value);
   auto proposal = std::async(std::launch::async, [&] {
-    return client.schedulercoord_propose_block(parent_id,
-                                               ProposalContext{
-                                                   .block_timepoint = 11})();
-  });
+                    return client.schedulercoord_propose_block(
+                        parent_id, ProposalContext{.block_timepoint = 11})();
+                  }).share();
   constexpr auto kTimeout = std::chrono::seconds(10);
   const auto entered = syncing.get_future().wait_for(kTimeout);
   const auto produced = proposal.wait_for(kTimeout);
+  auto validation = std::async(std::launch::async, [&] {
+    return validate_block(rpc, parent_id,
+                          proposal.get().proposed_block().proposal);
+  });
+  const auto validated = validation.wait_for(kTimeout);
   const auto during = rpc.schedcoord_get_tip()();
   const auto event_tip = Registration::registration().event_canonical_tip();
   const auto concurrent = rpc.schedulercoord_commit_block(parent_id, value)();
@@ -2614,6 +2618,9 @@ TEST(Mempool, ProducesSuccessorDuringParentSync)
 
   ASSERT_EQ(entered, std::future_status::ready);
   ASSERT_EQ(produced, std::future_status::ready);
+  ASSERT_EQ(validated, std::future_status::ready);
+  ASSERT_EQ(validation.get().outcome(),
+            SchedulerValidationOutcome::SchedulerValidationOK);
   ASSERT_EQ(during.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
   EXPECT_EQ(during.db_tip().id, before.db_tip().id);
   ASSERT_TRUE(event_tip.has_value());
@@ -6664,6 +6671,140 @@ threshold_change_txs(MempoolTestInfra &server)
   return txs;
 }
 } // namespace
+
+TEST(Mempool, RepairsSigningAuthorizedOnlyOnPendingParent)
+{
+  MempoolTestInfra server;
+  auto &rpc = server.mempool_coord_rpc();
+  const auto txs = threshold_change_txs(server);
+  const auto base = rpc.schedcoord_get_tip()().db_tip();
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+  auto raise = propose_block(server, base);
+  ASSERT_EQ(raise.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  ASSERT_EQ(commit_block(server, base, raise.proposed_block()),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  const auto tip = rpc.schedcoord_get_tip()().db_tip();
+  auto empty = propose_block(server, tip);
+  ASSERT_EQ(empty.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  auto sibling = validate_block(rpc, tip.id, empty.proposed_block().proposal);
+  ASSERT_EQ(sibling.outcome(),
+            SchedulerValidationOutcome::SchedulerValidationOK);
+  rpc.schedulercoord_discard_block(empty.proposed_block().block_id)();
+
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[3]})())();
+  auto lower = propose_block(server, tip);
+  ASSERT_EQ(lower.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  auto &first = lower.proposed_block();
+  ASSERT_EQ(nominated_hashes(first.proposal),
+            SignedTransactionHashBatch{sha256(txs[3])});
+  const DbTip parent{.id = first.block_id,
+                     .value = consensus_value(tip, first.proposal)};
+  const auto &weak = txs[1];
+  const auto hash = sha256(weak);
+  SchedulerValidationInput input{
+      .network_hash = MempoolTestInfra::kNetworkHash,
+      .block_height = parent.value.proposal_header.block_height + 1,
+      .transactions = {.signed_hash = t_to_parallel_batch(
+                           SignedTransactionHashBatch{hash})(),
+                       .nondeterministic_data = t_to_parallel_batch(
+                           x23::XdrVec<NondeterministicProposalData>{{}})()},
+  };
+  auto submit = [&] {
+    rpc.schedulercoord_submit_vetted(ValidatorID{},
+                                     t_to_parallel_batch(
+                                         SignedTransactionBatch{weak})())();
+  };
+  const auto before = server.auth_checks().speculative.load();
+  submit();
+  EXPECT_EQ(server.auth_checks().speculative.load(), before);
+  auto missing = rpc.schedulercoord_validate_block(parent.id, input)();
+  ASSERT_EQ(missing.outcome(),
+            SchedulerValidationOutcome::SchedulerValidationMissingTxs);
+  ASSERT_EQ(missing.missing_signed_tx_hashes(),
+            SignedTransactionHashBatch{hash});
+  server.auth_checks().truncate_next_reply = true;
+  submit();
+  ASSERT_EQ(rpc.schedulercoord_validate_block(parent.id, input)().outcome(),
+            SchedulerValidationOutcome::SchedulerValidationMissingTxs);
+  submit();
+  EXPECT_EQ(server.auth_checks().speculative.load() - before, 2UL);
+  EXPECT_EQ(rpc.scheduler()->find_signed_tx(hash), nullptr);
+  EXPECT_EQ(rpc.scheduler()->size(), 0UL);
+  EXPECT_EQ(rpc.schedulercoord_validate_block(sibling.block().block_id, input)()
+                .outcome(),
+            SchedulerValidationOutcome::SchedulerValidationMissingTxs);
+  const auto child = rpc.schedulercoord_validate_block(parent.id, input)();
+  ASSERT_EQ(child.outcome(), SchedulerValidationOutcome::SchedulerValidationOK);
+  const DbTip peer{.id = child.block().block_id,
+                   .value = consensus_value(
+                       parent, Proposal{.header = child.block().header,
+                                        .transactions = input.transactions})};
+  auto next = propose_block(server, peer);
+  ASSERT_EQ(next.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_TRUE(nominated_hashes(next.proposed_block().proposal).empty());
+  rpc.schedulercoord_discard_block(next.proposed_block().block_id)();
+  EXPECT_EQ(rpc.scheduler()->size(), 0UL);
+  ASSERT_EQ(commit_block(server, tip, first),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  ASSERT_EQ(rpc.schedulercoord_commit_block(peer.id, peer.value)(),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  EXPECT_EQ(
+      rpc.schedcoord_lookup_transaction_outcomes({sha256(weak.tx)})[0].height,
+      input.block_height);
+}
+
+TEST(Mempool, DiscardDrainsPendingParentValidation)
+{
+  MempoolTestInfra server;
+  auto &rpc = server.mempool_coord_rpc();
+  const auto txs = threshold_change_txs(server);
+  const auto base = rpc.schedcoord_get_tip()().db_tip();
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+  auto &paused = server.pause_snapshot_delivery();
+  auto resume = [&] {
+    paused.store(false);
+    paused.broadcast(&default_threadpool());
+  };
+  paused.store(true);
+  x23::Defer release(resume);
+  auto parent = propose_block(server, base);
+  ASSERT_EQ(parent.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  const auto &block = parent.proposed_block();
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[2]})())();
+  SchedulerValidationInput input{
+      .network_hash = MempoolTestInfra::kNetworkHash,
+      .block_height = block.proposal.header.block_height + 1,
+      .transactions = {.signed_hash = t_to_parallel_batch(
+                           SignedTransactionHashBatch{sha256(txs[2])})(),
+                       .nondeterministic_data = t_to_parallel_batch(
+                           x23::XdrVec<NondeterministicProposalData>{{}})()},
+  };
+  auto validating = std::async(std::launch::async, [&] {
+    return rpc.schedulercoord_validate_block(block.block_id, input)();
+  });
+  EXPECT_TRUE(server.auth_checks().snapshot_requests.try_acquire_for(
+      std::chrono::seconds(3)));
+  auto discard = std::async(std::launch::async, [&] {
+    rpc.schedulercoord_discard_block(block.block_id)();
+  });
+  EXPECT_EQ(discard.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
+  resume();
+  release.release();
+  const auto child = validating.get();
+  discard.get();
+  ASSERT_EQ(child.outcome(), SchedulerValidationOutcome::SchedulerValidationOK);
+  EXPECT_TRUE(
+      server.db_context().is_snapshot_read_stale(child.block().block_id));
+  EXPECT_EQ(
+      rpc.schedulercoord_validate_block(block.block_id, input)().outcome(),
+      SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock);
+  EXPECT_EQ(rpc.scheduler()->size(), 2UL);
+}
 
 TEST(Mempool, ValidationChecksOnlyTheSelectedFork)
 {
