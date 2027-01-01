@@ -140,10 +140,7 @@ Scheduler::checkpoint_ages(const ConsensusValue &tip)
       co_await guard(global_lock_);
       collect_dirty_ages(rows);
     }
-    for (const auto &row : rows) {
-      age_store_->stage(row);
-    }
-    age_store_->checkpoint(tip);
+    age_store_->checkpoint(tip, rows);
   }
 }
 
@@ -200,10 +197,7 @@ Scheduler::flush_age_checkpoint()
 {
   auto batch = take_age_checkpoint()();
   if (batch) {
-    for (const auto &row : batch->rows) {
-      age_store_->stage(row);
-    }
-    age_store_->checkpoint(batch->tip);
+    age_store_->checkpoint(batch->tip, batch->rows);
   }
 }
 

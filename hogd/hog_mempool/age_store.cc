@@ -21,6 +21,7 @@
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
+#include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/ramdb/db.h"
@@ -155,8 +156,13 @@ SchedulerAgeStore::stage(const NativeTokenAge &age)
 }
 
 void
-SchedulerAgeStore::checkpoint(const ConsensusValue &tip)
+SchedulerAgeStore::checkpoint(const ConsensusValue &tip,
+                              std::span<const NativeTokenAge> rows)
 {
+  if (!rows.empty()) {
+    WorkerPool::get_default_pool().for_each_parallel(
+        rows, [this](const NativeTokenAge &row) { stage(row); });
+  }
   const auto hash = sha256(tip);
   if (auto result = db_->put(kTipKey, kTipV1, std::as_bytes(std::span(hash)));
       !result) {

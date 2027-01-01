@@ -4,6 +4,7 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 
 #include "consensus.hh"
@@ -32,7 +33,9 @@ public:
   bool recovered_tip() const { return recovered_tip_; }
   std::optional<NativeTokenAge> read(const ContractAddress &account) const;
   void stage(const NativeTokenAge &age);
-  void checkpoint(const ConsensusValue &tip);
+  // Rows must have distinct keys. All puts finish before RAMDB sync.
+  void checkpoint(const ConsensusValue &tip,
+                  std::span<const NativeTokenAge> rows = {});
 
 private:
   SchedulerAgeStore(File lock, std::unique_ptr<Database> db);

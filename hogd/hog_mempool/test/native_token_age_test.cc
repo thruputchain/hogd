@@ -145,9 +145,52 @@ TEST(SchedulerAgeStoreTest, BackgroundWriterCoalescesAndDrainsOnShutdown)
   ASSERT_TRUE(store.has_value()) << store.error();
   ASSERT_TRUE((*store)->recovered_tip());
   const auto row = (*store)->read(account);
-  ASSERT_TRUE(row.has_value());
+  if (!row) {
+    FAIL() << "missing checkpointed account";
+  }
   EXPECT_EQ(from_xdr(row->num_native_tokens[kNativeTokenAgeGroupReceived]),
             25U);
+}
+
+TEST(SchedulerAgeStoreTest, ParallelCheckpointKeepsLastUpdateForEachAccount)
+{
+  TmpDir dir;
+  const AgeStoreConfig config{.path = dir.directory(),
+                              .capacity_bytes = 64_MiB};
+  ConsensusValue tip{};
+  DeltaChunk deltas;
+  for (size_t i = 0; i < 1024; ++i) {
+    ContractAddress account{};
+    account[0] = static_cast<unsigned char>(i);
+    account[1] = static_cast<unsigned char>(i >> 8);
+    deltas.push_back(
+        {.address = account,
+         .native_token_delta = to_xdr(static_cast<int128_t>(i + 1))});
+  }
+  {
+    auto store = SchedulerAgeStore::open(config, tip);
+    ASSERT_TRUE(store.has_value()) << store.error();
+    Scheduler scheduler(0, std::move(*store));
+    for (BlockHeight height = 1; height <= 2; ++height) {
+      tip.proposal_header.block_height = height;
+      scheduler.process_transfers(
+          BlockTransfers{.block = height,
+                         .deltas = ChunkedVector<DeltaChunk>(
+                             std::vector<DeltaChunk>{deltas})})();
+    }
+    scheduler.checkpoint_ages(tip)();
+  }
+  auto store = SchedulerAgeStore::open(config, tip);
+  ASSERT_TRUE(store.has_value()) << store.error();
+  ASSERT_TRUE((*store)->recovered_tip());
+  for (size_t i = 0; i < deltas.size(); ++i) {
+    const auto row = (*store)->read(deltas[i].address);
+    if (!row) {
+      FAIL() << "missing checkpointed account " << i;
+    }
+    EXPECT_EQ(from_xdr(row->num_native_tokens[kNativeTokenAgeGroupReceived]),
+              2 * (i + 1));
+  }
 }
 
 TEST(SchedulerAgeStoreTest, BackgroundWriterSkipsIncompleteTransferPass)
@@ -174,7 +217,9 @@ TEST(SchedulerAgeStoreTest, BackgroundWriterSkipsIncompleteTransferPass)
   ASSERT_TRUE(store.has_value()) << store.error();
   ASSERT_TRUE((*store)->recovered_tip());
   const auto row = (*store)->read(account);
-  ASSERT_TRUE(row.has_value());
+  if (!row) {
+    FAIL() << "missing checkpointed account";
+  }
   EXPECT_EQ(from_xdr(row->num_native_tokens[kNativeTokenAgeGroupReceived]),
             100U);
 }

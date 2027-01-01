@@ -56,7 +56,8 @@ The first change to an account adds it to a dirty list. Further changes
 coalesce until the writer copies the latest values. Once a second the writer
 takes the same guards as transfer processing, checks that the transfer pass
 has finished for the committed tip and copies just those dirty rows. It
-releases both guards before serialization, RAMDB writes and sync. Rows and
+releases both guards before the worker pool writes the distinct rows in
+parallel. A single RAMDB sync follows all workers. Rows and
 the consensus value hash become durable in one write pass. An empty block
 can advance the marker too. RAMDB periodically snapshots its log.
 
