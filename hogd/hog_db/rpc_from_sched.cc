@@ -37,6 +37,7 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/genesis/genesis_constants.h"
+#include "hogd/hog_db/background_commit_worker.h"
 #include "hogd/hog_db/block_tx.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
@@ -102,15 +103,8 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
 x23::Async<DbSchedResult>
 HogDbSchedRpc::dbsched_write_native_token_ages(NativeTokenAgeBatch ages)
 {
-  x23::CoroGuard write_pass;
-  co_await write_pass(ctx_.ramdb_write_pass_lock());
-  HogDbDAO &db = ctx_.get_db();
-  for (const NativeTokenAge &age : ages) {
-    if (!db.write_address_average_native_token_age(age)) {
-      co_return DbSchedResult::DbSchedResultError;
-    }
-  }
-  co_return DbSchedResult::DbSchedResultOK;
+  co_return to_db_result(
+      co_await ctx_.write_native_token_ages(std::move(ages)));
 }
 
 DbAddressAuthDataBatchResult
@@ -138,7 +132,7 @@ HogDbSchedRpc::dbsched_get_address_auth_data(
 HogDbStatus<void>
 HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
                             PerThreadARC<BlockTX> *btx,
-                            const StorageLongHash &db_hash)
+                            const StorageLongHash &db_hash) noexcept
 {
   // Install/clear inside the write pass: other write passes read invariants_.
   if constexpr (is_debug_build()) {
@@ -180,20 +174,19 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
     // CommitPublicationGuard invalidates sibling blocks), any apply, invariant,
     // tip-update, or sync failure leaves live memory diverged from durable disk
     // state. Fail-stop so readers cannot observe non-durable state.
-    // Subscribers can start work at this height while RAMDB is syncing.
-    auto publish_tip = [&] {
-      if (!ctx_.get_db().check_invariants()) {
-        panic("invariants check failed after applying block {}", id);
-      }
-      if (auto ret = ctx_.update_dbtip(id, std::move(value), db_hash); !ret) {
-        panic("failed to update DbTip after applying block {}: {}", id,
-              ret.error());
-      }
-    };
-    auto ret = btx->get().commit(WorkerPool::get_default_pool(), publish_tip);
-    if (!ret) {
-      panic("failed to apply block {} to RAMDB: {}", id, ret.error());
+    auto job = btx->get().apply_and_collect(WorkerPool::get_default_pool());
+    if (!job) {
+      panic("failed to apply block {} to RAMDB: {}", id, job.error());
     }
+    if (!ctx_.get_db().check_invariants()) {
+      panic("invariants check failed after applying block {}", id);
+    }
+    if (auto ret = ctx_.update_dbtip(id, std::move(value), db_hash); !ret) {
+      panic("failed to update DbTip after applying block {}: {}", id,
+            ret.error());
+    }
+    // Subscribers can query this height as soon as they get the update.
+    ctx_.background_commit_worker().submit_job(std::move(*job));
   }
 
   // persist everything to the ramdb. Writes have quiesced here (sync()'s
@@ -253,7 +246,8 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
     pool = &default_threadpool();
   }
   x23::CoroGuard write_pass;
-  co_await write_pass(ctx_.ramdb_write_pass_lock());
+  co_await ctx_.acquire_commit_pass(write_pass);
+  x23::Defer release([&] { write_pass.reset_no_yield(&default_threadpool()); });
   const bool committed = co_await pool->async([&] {
     auto *btx = ctx_.get_block_tx(id, false);
     if (btx == nullptr) [[unlikely]] {
@@ -279,7 +273,7 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
 
   // Capture this commit's reply before the next writer can advance the tip.
   const DbTip tip = ctx_.get_tip();
-  write_pass.reset();
+  release.reset();
   co_await Health::instance().set_current_block_height(
       tip.value.proposal_header.block_height);
 
@@ -353,7 +347,8 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
   constexpr BlockID kGenesisBlockID = 0;
   constexpr BlockHeight kGenesisBlockHeight = 0;
   x23::CoroGuard write_pass;
-  co_await write_pass(ctx_.ramdb_write_pass_lock());
+  co_await ctx_.acquire_commit_pass(write_pass);
+  x23::Defer release([&] { write_pass.reset_no_yield(&default_threadpool()); });
   if (ctx_.get_tip().value.proposal_header.block_height != -1) {
     error("Genesis block can only be loaded if the database has no blocks");
     co_return DbSchedResult::DbSchedResultError;
@@ -566,7 +561,7 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
       sha256(std::as_bytes(std::span(db_hash)));
   const DbSchedResult result = to_db_result(
       commit_block(kGenesisBlockID, std::move(value), block.value(), db_hash));
-  write_pass.reset();
+  release.reset();
   if (result == DbSchedResult::DbSchedResultOK) {
     co_await Health::instance().set_current_block_height(kGenesisBlockHeight);
   }

@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "auth_rpc.hh"
 #include "hogd/base/perthread.h"
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/rpc_server.h"
@@ -93,9 +92,9 @@ run_block(size_t num_deltas, size_t max_deltas_per_chunk,
   for (uint64_t i = 0; i < num_deltas; ++i) {
     balance_deltas->push_back(make_delta(i));
   }
-  PerThread<KeyChangeBatch> key_changes;
-  worker.submit_job(/*block_height=*/9, std::move(key_changes),
-                    std::move(balance_deltas));
+  worker.submit_job({.key_changes = {},
+                     .balance_deltas = std::move(balance_deltas),
+                     .block_height = 9});
 
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(10);
