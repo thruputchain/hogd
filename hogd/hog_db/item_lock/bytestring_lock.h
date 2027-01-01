@@ -41,6 +41,10 @@ public:
     return std::move(owned_);
   }
 
+  // Whether the bytes live somewhere other than this lock: in the arena, or
+  // nowhere because there are none.
+  bool owns_nothing() const { return owned_ == nullptr; }
+
   using change_type = Bytes;
 
   // On success, returns a (deterministic) upper bound on the storage cost

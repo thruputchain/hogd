@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <format>
 #include <limits>
+#include <memory>
 #include <new> // NOLINT(misc-include-cleaner)
 #include <optional>
 #include <span>
@@ -118,12 +119,16 @@ make_base_auth_data(
   return base_auth_data;
 }
 
-// An ItemLock snapshot of an auth row holding public_keys.
+// An ItemLock snapshot of an auth row holding public_keys. The lock borrows
+// the row, as from a BlockTX; the row lives until the test binary exits.
 std::pair<int128_t, ItemLockCacheData>
 make_auth_snapshot(std::unordered_map<uint32_t, PublicKeyConfigOpt> public_keys)
 {
-  return {0, ItemLockCacheData::from_auth_row(
-                 make_base_auth_data(std::move(public_keys)))};
+  static std::vector<std::unique_ptr<const AddressAuthData>> rows;
+  auto cache = ItemLockCacheData::from_auth_row(
+      make_base_auth_data(std::move(public_keys)));
+  rows.push_back(cache.take_cached_auth_row());
+  return {0, std::move(cache)};
 }
 
 // Helper to create a PublicKey
@@ -926,6 +931,7 @@ TEST(ItemLockTest, RCQCommitKeepsTheLockAndItsEntriesInTheArena)
   auto change = make_rcq_insert_change(0x42);
   ASSERT_TRUE(
       lock.try_atomic_change_lock(nullptr, &change, lock_ctx).has_value());
+  EXPECT_FALSE(lock.owns_nothing());
 
   auto *before = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
   auto ctx = lock_ctx;
@@ -933,6 +939,7 @@ TEST(ItemLockTest, RCQCommitKeepsTheLockAndItsEntriesInTheArena)
   ASSERT_TRUE(lock.commit_change(change, ctx).has_value());
   auto *after = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
 
+  EXPECT_TRUE(lock.owns_nothing());
   auto const *inner = lock.get_inner<PointerLock<RetrocausalQueueLock>>();
   ASSERT_NE(inner, nullptr);
   EXPECT_TRUE(allocated_between(inner->get(), before, after));
@@ -964,6 +971,7 @@ TEST(ItemLockTest, ExclusiveRCQCommitBuildsTheLockInTheArena)
   ASSERT_TRUE(lock.commit_change(inserted, ctx).has_value());
   auto *after = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
 
+  EXPECT_TRUE(lock.owns_nothing());
   auto const *inner = lock.get_inner<PointerLock<RetrocausalQueueLock>>();
   ASSERT_NE(inner, nullptr);
   EXPECT_TRUE(allocated_between(inner->get(), before, after));
@@ -979,6 +987,7 @@ TEST(ItemLockTest, ReplayCacheCommitKeepsTheLockInTheArena)
   ItemChange change(ReplayCacheIt(Uniquifier(1, 101)));
   ASSERT_TRUE(
       lock.try_atomic_change_lock(nullptr, &change, lock_ctx).has_value());
+  EXPECT_FALSE(lock.owns_nothing());
 
   auto *before = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
   auto ctx = lock_ctx;
@@ -986,6 +995,7 @@ TEST(ItemLockTest, ReplayCacheCommitKeepsTheLockInTheArena)
   ASSERT_TRUE(lock.commit_change(change, ctx).has_value());
   auto *after = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
 
+  EXPECT_TRUE(lock.owns_nothing());
   auto const *inner = lock.get_inner<PointerLock<ReplayCacheLock>>();
   ASSERT_NE(inner, nullptr);
   EXPECT_TRUE(allocated_between(inner->get(), before, after));
@@ -1452,10 +1462,13 @@ TEST(ItemLockTest, BytestringCommitCopiesTheBytesIntoTheArenaOnce)
   ASSERT_TRUE(
       lock.try_atomic_change_lock(nullptr, &change, lock_ctx).has_value());
 
+  EXPECT_FALSE(lock.owns_nothing());
+
   auto *probe = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
   ASSERT_TRUE(lock.commit_change(change, ctx).has_value());
   ASSERT_TRUE(lock.commit_change(change, ctx).has_value());
   EXPECT_EQ(arena.alloc_bytes(1, 1), probe + 1 + 1000);
+  EXPECT_TRUE(lock.owns_nothing());
 
   // The committed bytes are what later changes are checked against.
   auto same = make_bytestring_change(std::vector<uint8_t>(1000, 7));
@@ -1464,6 +1477,22 @@ TEST(ItemLockTest, BytestringCommitCopiesTheBytesIntoTheArenaOnce)
   auto other = make_bytestring_change(std::vector<uint8_t>(1000, 8));
   EXPECT_FALSE(
       lock.try_atomic_change_lock(nullptr, &other, lock_ctx).has_value());
+}
+
+// A lock every holder rolls back owns nothing, as the block drops it without
+// destroying it.
+TEST(ItemLockTest, RolledBackBytestringLockOwnsNothing)
+{
+  auto lock_ctx = make_lock_context();
+  ItemLock lock(0);
+  auto change = make_bytestring_change(std::vector<uint8_t>(1000, 7));
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &change, lock_ctx).has_value());
+  EXPECT_FALSE(lock.owns_nothing());
+
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(&change, nullptr, lock_ctx).has_value());
+  EXPECT_TRUE(lock.owns_nothing());
 }
 
 // An exclusive commit builds the lock with its bytes already in the arena.

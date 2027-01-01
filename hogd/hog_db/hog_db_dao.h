@@ -717,8 +717,9 @@ public:
 
   static ItemLockCacheData from_auth_row(AddressAuthData row)
   {
-    return ItemLockCacheData(
-        CachedAuthRow{std::make_unique<const AddressAuthData>(std::move(row))});
+    auto owned = std::make_unique<const AddressAuthData>(std::move(row));
+    auto const *borrowed = owned.get();
+    return ItemLockCacheData(CachedAuthRow{std::move(owned), borrowed});
   }
 
   static ItemLockCacheData from_none() { return ItemLockCacheData(); }
@@ -754,10 +755,19 @@ public:
     return std::get<CachedNNInt128Base>(data_).base_value;
   }
 
+  // Hands over the cached row, which stays cached but is now borrowed.
   std::unique_ptr<const AddressAuthData> take_cached_auth_row()
   {
     assert(std::holds_alternative<CachedAuthRow>(data_));
-    return std::move(std::get<CachedAuthRow>(data_).row);
+    return std::move(std::get<CachedAuthRow>(data_).owned);
+  }
+
+  // The cached row, which something other than this must own.
+  AddressAuthData const *borrowed_auth_row() const
+  {
+    auto const &cached = std::get<CachedAuthRow>(data_);
+    CHECK(cached.owned == nullptr);
+    return cached.row;
   }
 
 private:
@@ -770,7 +780,8 @@ private:
   };
 
   struct CachedAuthRow {
-    std::unique_ptr<const AddressAuthData> row;
+    std::unique_ptr<const AddressAuthData> owned;
+    AddressAuthData const *row;
   };
 
   // Tag-only: no cached data. RCQ metadata is loaded lazily by

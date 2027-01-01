@@ -39,6 +39,9 @@ public:
 
   T *get() const noexcept { return ptr_; }
 
+  // Whether T lives in the arena, which is where an arena T keeps all it owns.
+  bool owns_nothing() const { return owned_ == nullptr; }
+
   // Under ItemLock's mutex, before readers stop taking it: switches to a copy
   // of T in the arena and returns the owned T to free.
   std::unique_ptr<T> publish(const change_type & /*change*/,

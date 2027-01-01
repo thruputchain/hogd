@@ -3,9 +3,11 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "db_conflict.hh"
 #include "hogd/base/network_config_params.h"
@@ -24,6 +26,7 @@
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "types.hh"
+#include "x23/mvar.h"
 #include "x23/vec.h"
 
 namespace hogd {
@@ -164,6 +167,10 @@ private:
 
   HogDbDAO &db_;
   StorageCostModel cost_model_;
+  // The committed auth rows that item_locks_' snapshots borrow. commit() drops
+  // the locks without destroying them, so they can't own the rows.
+  x23::MVar<std::vector<std::unique_ptr<const AddressAuthData>>>
+      snapshot_auth_rows_;
   // Skips ItemLock destructors: only balance locks, which own nothing, reach
   // this map (see the static_asserts below).
   ConcurrentMap<Address, ItemLock, SipHash24Hasher,

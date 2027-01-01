@@ -65,13 +65,6 @@ public:
     set_snapshot_data(std::move(*status));
   }
 
-  ~ItemLock()
-  {
-    if (snapshot_type_ == kItemLockCacheDataAuthRow) {
-      std::destroy_at(&auth_row_);
-    }
-  }
-
   // If after!=nullptr, returns a deterministic upper bound on the storage cost
   // required to support the after change. Is a no-op on failure.
   HogDbStatus<int128_t> try_atomic_change_lock(const ItemChange *before,
@@ -116,6 +109,10 @@ public:
   {
     return lock_state_.load(std::memory_order_acquire) != kUncommitted;
   }
+
+  // Whether dropping this lock without destroying it leaks nothing. True once
+  // every change on it has committed or rolled back.
+  bool owns_nothing() const;
 
   // not at all threadsafe.  Only use after all txs in a block are done.
   template<typename T> const T *get_inner() const
@@ -173,7 +170,7 @@ private:
     }
     else if (snapshot.second.is_cached_auth_row()) {
       snapshot_type_ = kItemLockCacheDataAuthRow;
-      std::construct_at(&auth_row_, snapshot.second.take_cached_auth_row());
+      auth_row_ = snapshot.second.borrowed_auth_row();
     }
     else {
       CHECK(snapshot.second.is_none());
@@ -217,8 +214,7 @@ private:
   // The committed auth row of an auth data key, or nullptr if it has none.
   AddressAuthData const *snapshot_auth_row() const
   {
-    return snapshot_type_ == kItemLockCacheDataAuthRow ? auth_row_.get()
-                                                       : nullptr;
+    return snapshot_type_ == kItemLockCacheDataAuthRow ? auth_row_ : nullptr;
   }
 
   // snapshot_cost_ and snapshot_type_ are readonly fields: set during the
@@ -245,9 +241,8 @@ private:
     std::monostate padding_none_;
     int128_t nnint_base_;
     int128_t balance_base_;
-    // Destroyed by ~ItemLock(). Never set in addr_balance_locks_, which skips
-    // destructors.
-    std::unique_ptr<const AddressAuthData> auth_row_;
+    // Borrowed from the BlockTX, which outlives its locks.
+    AddressAuthData const *auth_row_;
   };
   uint8_t snapshot_type_ = kItemLockCacheDataTypeNone;
 

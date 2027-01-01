@@ -314,13 +314,17 @@ public:
 
   // This variant clears the associated value buckets in the map as
   // it performs the iteration. With kSkipDestructors it destroys nothing and
-  // only nulls each non-empty head once it has visited it.
-  template<typename Func>
+  // only nulls each non-empty head once it has visited it. A map that
+  // destroys its values can skip them here, if none of them owns anything.
+  template<ValueDisposal ThisDisposal = Disposal, typename Func>
   requires std::invocable<Func, std::pair<const KeyType &, Value &>>
   void for_each_parallel_destructive(
       Func f, size_t width = 1024,
       WorkerPool &pool = WorkerPool::get_default_pool())
   {
+    static_assert(ThisDisposal == ValueDisposal::kDestroy ||
+                      std::is_trivially_destructible_v<KeyType>,
+                  "kSkipDestructors never destroys keys either");
     assert(!cleared_);
     std::atomic<size_t> cleared_count = 0;
     std::vector<std::future<void>> futures;
@@ -336,7 +340,7 @@ public:
               cleared_count.fetch_add(width, std::memory_order_relaxed);
           size_t end = std::min<size_t>(start + width, buckets_.size());
           for (size_t i = start; i < end; i++) {
-            if constexpr (kSkipsDestructors) {
+            if constexpr (ThisDisposal == ValueDisposal::kSkipDestructors) {
               // No concurrent inserts, so a load and store replace exchange().
               auto &head = buckets_[i];
               if (head.load(std::memory_order_relaxed) != nullptr) {
@@ -367,12 +371,13 @@ public:
   // Like for_each_parallel_destructive but computes width to produce roughly
   // worker_count() jobs, avoiding excessive dispatch overhead when
   // scanning the full bucket array.
-  template<typename Func>
+  template<ValueDisposal ThisDisposal = Disposal, typename Func>
   requires std::invocable<Func, std::pair<const KeyType &, Value &>>
   void for_each_parallel_destructive_among_workers(
       Func f, WorkerPool &pool = WorkerPool::get_default_pool())
   {
-    for_each_parallel_destructive(std::move(f), worker_width(pool), pool);
+    for_each_parallel_destructive<ThisDisposal>(std::move(f),
+                                                worker_width(pool), pool);
   }
 
   // Memory for state the map's values own. It stays valid until the map's
