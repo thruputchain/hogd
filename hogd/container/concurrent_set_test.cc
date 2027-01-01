@@ -2,12 +2,14 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cstddef>
 #include <set>
 #include <thread>
 #include <vector>
 
 #include "hogd/base/types.h"
 #include "hogd/container/concurrent_set.h"
+#include "hogd/container/merkle/allocator.h"
 
 namespace hogd {
 
@@ -24,6 +26,12 @@ public:
       ConcurrentSet<uint128_t>::Traits::kInserting;
 
   static size_t levels(const ConcurrentSet<uint128_t> &s) { return s.levels(); }
+
+  template<typename Set>
+  static std::atomic<uint128_t> &slot(Set &s, size_t level, size_t index)
+  {
+    return s.get_level(level)[index];
+  }
 
   // Add a second level without inserting any elements.
   static void publish_second_level(ConcurrentSet<uint128_t> &s)
@@ -293,6 +301,42 @@ TEST(ConcurrentSet, FillAFewLevels)
 
   constexpr size_t kExpectedLevels = 6;
   ASSERT_EQ(kExpectedLevels, ConcurrentSetHelper::levels(s));
+}
+
+// Levels past 32 KiB are split into chunks: values in them are still found,
+// and walked once each. With an ArenaAllocator, the levels live in the arena.
+TEST(ConcurrentSet, ChunkedLevelsInTheArena)
+{
+  using ArenaSet =
+      ConcurrentSet<uint128_t, DefaultConcurrentSetTraits<uint128_t>,
+                    ArenaAllocator<std::atomic<uint128_t>>>;
+  ValueArena arena;
+  auto *before = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+  ArenaSet s{ArenaSet::allocator_type(&arena)};
+  // Deep enough for levels of 4096 and 8192 entries, two and four chunks.
+  constexpr size_t kInserts = 5000;
+  for (size_t i = 0; i < kInserts; ++i) {
+    ASSERT_EQ(InsertResult::kInserted, s.try_insert(i + 1));
+  }
+  auto *after = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+
+  for (size_t i = 0; i < kInserts; ++i) {
+    ASSERT_TRUE(s.contains(i + 1)) << i;
+  }
+  std::set<uint128_t> walked;
+  size_t n_walked = 0;
+  for (auto e : s) {
+    walked.insert(e);
+    n_walked++;
+  }
+  EXPECT_EQ(n_walked, kInserts);
+  EXPECT_EQ(walked.size(), kInserts);
+
+  // The first extra level's slots sit between the two probe allocations.
+  auto const *slot =
+      reinterpret_cast<const std::byte *>(&ConcurrentSetHelper::slot(s, 1, 0));
+  EXPECT_GT(slot, before);
+  EXPECT_LT(slot, after);
 }
 
 // A dereference returns the value the iterator reached, even if the slot is

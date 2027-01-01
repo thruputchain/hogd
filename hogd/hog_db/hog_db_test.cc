@@ -42,6 +42,7 @@
 #include "hogd/base/log.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/crypto/lthash16.h"
 #include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/genesis/genesis_constants.h"
@@ -103,6 +104,8 @@ protected:
   }
 
   HogDbDAO db_;
+  // Stands in for BlockTX's lock-map arena in tests that commit an ItemLock.
+  ValueArena arena_;
 
   StorageCostModel cost_model_ = StorageCostModel(StorageCostModelXdr{
       .ext = ExtensionPoint(0),
@@ -828,7 +831,7 @@ TEST_F(HogDbTest, ItemChangeReplayCache)
   ItemLock lock(0);
 
   {
-    LockContext ctx(&db_, height, rckey, &cost_model_, nullptr);
+    LockContext ctx(&db_, height, rckey, &cost_model_, nullptr, &arena_);
     auto r = lock.try_atomic_change_lock(nullptr, &c1, ctx);
     ASSERT_TRUE(r);
     auto commit_cost = lock.commit_change(c1, ctx);
@@ -866,7 +869,7 @@ TEST_F(HogDbTest, ItemChangeReplayCache)
   ItemLock lock2(snapshot_result->first);
 
   {
-    LockContext ctx(&db_, height, rckey, &cost_model_, nullptr);
+    LockContext ctx(&db_, height, rckey, &cost_model_, nullptr, &arena_);
 
     // height is now 10, 101 expired, and it shouldn't be possible to re-add it
     ItemChange c2(ReplayCacheIt(Uniquifier(height, 101)));
@@ -924,7 +927,7 @@ TEST_F(HogDbTest, ReplayCacheMaxExpiryHeightStageAndApply)
   ItemChange c(ReplayCacheIt(Uniquifier(kMaxHeight, 7)));
   ItemLock lock(0);
 
-  LockContext ctx(&db_, current_height, rckey, &cost_model_, nullptr);
+  LockContext ctx(&db_, current_height, rckey, &cost_model_, nullptr, &arena_);
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &c, ctx));
   ASSERT_TRUE(lock.commit_change(c, ctx).has_value());
 

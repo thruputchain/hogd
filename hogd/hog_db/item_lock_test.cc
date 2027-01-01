@@ -969,6 +969,28 @@ TEST(ItemLockTest, ExclusiveRCQCommitBuildsTheLockInTheArena)
   EXPECT_TRUE(allocated_between(inner->get(), before, after));
 }
 
+// A pending replay-cache lock lives on the heap; its first commit moves it into
+// the arena.
+TEST(ItemLockTest, ReplayCacheCommitKeepsTheLockInTheArena)
+{
+  ValueArena arena;
+  auto lock_ctx = make_replay_cache_context();
+  ItemLock lock(0);
+  ItemChange change(ReplayCacheIt(Uniquifier(1, 101)));
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &change, lock_ctx).has_value());
+
+  auto *before = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+  auto ctx = lock_ctx;
+  ctx.arena = &arena;
+  ASSERT_TRUE(lock.commit_change(change, ctx).has_value());
+  auto *after = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+
+  auto const *inner = lock.get_inner<PointerLock<ReplayCacheLock>>();
+  ASSERT_NE(inner, nullptr);
+  EXPECT_TRUE(allocated_between(inner->get(), before, after));
+}
+
 TEST(ItemLockTest, ConcurrentRCQReadReturnsNulloptUntilCommit)
 {
   ItemLock lock(0);
