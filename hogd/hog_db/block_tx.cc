@@ -15,6 +15,7 @@
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/lthash16.h"
+#include "hogd/hog_db/background_commit_worker.h"
 #include "hogd/hog_db/contract_refcount.h"
 #include "hogd/hog_db/db_hash.h"
 #include "hogd/hog_db/hog_db_dao.h"
@@ -299,10 +300,9 @@ BlockTX::read_balance_base(const Address &addr)
   return base.has_value() ? *base : 0;
 }
 
-HogDbStatus<void>
+HogDbStatus<BackgroundCommitWorker::Job>
 // NOLINTNEXTLINE(bugprone-exception-escape)
-BlockTX::commit(WorkerPool &pool,
-                const std::function<void()> &publish_tip) noexcept
+BlockTX::apply_and_collect(WorkerPool &pool) noexcept
 {
   if (is_poisoned()) {
     return HogDbError(HogDbCode::kInternal);
@@ -312,13 +312,8 @@ BlockTX::commit(WorkerPool &pool,
                           ? HogDbCode::kInvalidExecutorBehavior
                           : HogDbCode::kInternal);
   }
-  // apply() is the point of no return: it mutates RAMDB in place with no
-  // rollback, and once it succeeds the changeset is consumed. An exception that
-  // reached the RPC dispatch layer would become an ordinary error reply,
-  // leaving this process alive with RAMDB ahead of the published DbTip and no
-  // auth/balance fanout for the applied block (issue #2378). So commit() is
-  // noexcept: the durable commit has not run yet, and a restart recovers
-  // cleanly at the parent block.
+  // RAMDB cannot roll back an applied change. An exception must stop the
+  // process so restart can recover at the last durable block (#2378).
   if (auto r = root_.apply(*changeset_, pool); !r) {
     // A failure partway through a multi-key ChangeSet (e.g. an allocator
     // kNoMemory after an earlier put is already live) leaves a prefix of this
@@ -364,9 +359,19 @@ BlockTX::commit(WorkerPool &pool,
 
   contract_refcounts_.clear(pool);
 
-  publish_tip();
-  background_commit_worker_.submit_job(block_height_, std::move(key_changes),
-                                       std::move(balance_deltas));
+  return BackgroundCommitWorker::Job{.key_changes = std::move(key_changes),
+                                     .balance_deltas =
+                                         std::move(balance_deltas),
+                                     .block_height = block_height_};
+}
+
+HogDbStatus<void>
+BlockTX::commit(WorkerPool &pool) noexcept
+{
+  auto job = apply_and_collect(pool);
+  if (!job)
+    return job.error();
+  background_commit_worker_.submit_job(std::move(*job));
   return {};
 }
 

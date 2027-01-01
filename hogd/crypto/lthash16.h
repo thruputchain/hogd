@@ -42,6 +42,17 @@ public:
   void add(x23::BufView element) { apply(element, /*negate=*/false); }
   void remove(x23::BufView element) { apply(element, /*negate=*/true); }
 
+  // Hashes the element [head + tail] without requiring a contiguous buffer. The
+  // boundary is not hashed, so [head] must be self-delimiting.
+  void add(x23::BufView head, x23::BufView tail)
+  {
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+    blake3_hasher_update(&hasher, head.data(), head.size());
+    blake3_hasher_update(&hasher, tail.data(), tail.size());
+    finalize(hasher, /*negate=*/false);
+  }
+
   // Piecewise overloads: hash the element [key_len + key + type_byte + value]
   // (the key length frames the key/value boundary; see apply_pieces) without
   // requiring a contiguous buffer.

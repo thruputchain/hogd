@@ -8,7 +8,6 @@
 #include <initializer_list>
 #include <rocksdb/advanced_cache.h> // NOLINT(misc-include-cleaner)
 // NOLINTNEXTLINE(misc-header-include-cycle)
-#include <rocksdb/db.h>
 #include <rocksdb/filter_policy.h>
 #include <rocksdb/options.h>
 #include <rocksdb/perf_context.h>
@@ -25,6 +24,8 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_indexer/db.h"
 #include "hogd/hog_indexer/event_cursor.h"
+#include "hogd/hog_indexer/rocks_db.h"
+#include "hogd/hog_indexer/rocks_db_test_support.h"
 #include "hogd/hog_indexer/status.h"
 #include "indexer.hh"
 #include "pagination.hh"
@@ -62,7 +63,8 @@ protected:
 
   static rocksdb::Status drop_contract_index(IndexDB &db)
   {
-    return db.db_->DropColumnFamily(db.contract_cf_handle_);
+    return RocksDbTestSupport::drop_column_family(*db.db_,
+                                                  db.contract_cf_handle_);
   }
 
   static void check_table_options(const IndexDB &db)

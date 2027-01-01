@@ -11,6 +11,7 @@
 
 #include "auth_card.hh"
 #include "auth_rpc.hh"
+#include "hogd/base/async_join.h"
 #include "hogd/base/chunk_items.h"
 #include "hogd/base/chunk_position.h"
 #include "hogd/base/chunk_run_sender.h"
@@ -20,7 +21,8 @@
 #include "hogd/base/perthread.h"
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/rpc_message_size.h"
-#include "snapshot_auth.hh"
+#include "hogd/base/types.h"
+#include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
@@ -37,46 +39,67 @@ AuthChangeSubscriptionManager::snapshot_subscribers()
   std::vector<client_ref_t> clients;
   x23::CoroGuard guard;
   co_await guard(lock_);
+  clients.reserve(auth_db_clients_.size());
   for (const auto &[_, client] : auth_db_clients_)
     clients.push_back(client.__send_call);
   co_return clients;
 }
 
-x23::Async<bool>
-AuthChangeSubscriptionManager::publish_snapshot(BlockID id, BlockID parent,
-                                                BlockHeight height,
-                                                const KeyChangeBatch &changes)
+x23::Detached
+AuthChangeSubscriptionManager::detached_publish_snapshot(BlockID id,
+                                                         BlockID parent,
+                                                         BlockHeight height,
+                                                         KeyChangeBatch changes)
 {
-  const auto clients = co_await snapshot_subscribers();
-  const auto limit = max_key_changes_per_chunk_;
-  const auto count = std::max<size_t>(1, (changes.size() + limit - 1) / limit);
-  const std::span<const KeyChange> all(changes.data(), changes.size());
-  for (const auto &client : clients) {
-    SnapshotPush1::try_client auth{client};
-    for (size_t i = 0; i < count; ++i) {
-      const auto piece =
-          all.subspan(i * limit, std::min(limit, all.size() - i * limit));
-      const KeyChangeChunkView chunk{.height = height,
-                                     .chunk_index = static_cast<uint32_t>(i),
-                                     .chunk_count =
-                                         static_cast<uint32_t>(count),
-                                     .changes = ChunkItems<KeyChange>(
-                                         std::span(&piece, 1))};
-      auto result = co_await auth.stage_snapshot_auth(id, parent, chunk);
-      if (!result || !*result)
-        co_return false;
-    }
+  x23::RefPtr lifetime(inhibit_);
+  co_await default_threadpool().bg();
+  auto clients = co_await snapshot_subscribers();
+  std::vector<x23::Async<void>> sends;
+  sends.reserve(clients.size());
+  for (auto &client : clients) {
+    sends.push_back(
+        send_snapshot(std::move(client), id, parent, height, changes));
   }
-  co_return true;
+  co_await AsyncJoin::all(sends);
 }
 
 x23::Async<void>
-AuthChangeSubscriptionManager::discard_snapshot(BlockID id)
+AuthChangeSubscriptionManager::send_snapshot(
+    client_ref_t client, BlockID id, BlockID parent, BlockHeight height,
+    const KeyChangeBatch &changes) const
+{
+  const auto limit = max_key_changes_per_chunk_;
+  const auto count = std::max<size_t>(1, (changes.size() + limit - 1) / limit);
+  const std::span<const KeyChange> all(changes.data(), changes.size());
+  AuthDB1::try_client auth{std::move(client)};
+  for (size_t i = 0; i < count; ++i) {
+    const auto offset = i * limit;
+    const auto piece =
+        all.subspan(offset, std::min(limit, all.size() - offset));
+    const KeyChangeChunkView chunk{.height = height,
+                                   .chunk_index = static_cast<uint32_t>(i),
+                                   .chunk_count = static_cast<uint32_t>(count),
+                                   .changes = ChunkItems<KeyChange>(
+                                       std::span(&piece, 1))};
+    auto result = co_await auth.authdb_stage_snapshot_auth(id, parent, chunk);
+    if (!result || !*result) {
+      warn("Auth subscriber did not accept snapshot {} chunk {}", id, i);
+      if (auto status = co_await auth.authdb_discard_snapshot_auth(id, height);
+          !status)
+        warn("Auth snapshot {} discard failed: {}", id, status.error());
+      co_return;
+    }
+  }
+}
+
+x23::Async<void>
+AuthChangeSubscriptionManager::discard_snapshot(BlockID id, BlockHeight height)
 {
   auto clients = co_await snapshot_subscribers();
   for (const auto &client : clients) {
-    SnapshotPush1::try_client auth{client};
-    if (auto status = co_await auth.discard_snapshot_auth(id); !status)
+    AuthDB1::try_client auth{client};
+    if (auto status = co_await auth.authdb_discard_snapshot_auth(id, height);
+        !status)
       warn("Auth snapshot {} discard failed: {}", id, status.error());
   }
 }

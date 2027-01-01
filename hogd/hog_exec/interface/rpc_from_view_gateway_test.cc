@@ -214,9 +214,8 @@ TEST(ViewGatewayRpc, DecodeBoundsForwardedTokensByViewConfig)
   const x23::Buf at_limit = x23::serialize(query_with_tokens(kLimit));
   x23::deserialize(&query, x23::BufViewEnd(at_limit));
   EXPECT_EQ(x23::serialize(query), at_limit);
-  EXPECT_THROW(x23::deserialize(&query, x23::BufViewEnd(x23::serialize(
-                                            query_with_tokens(kOverLimit)))),
-               x23::XdrBadInput);
+  const x23::Buf over_limit = x23::serialize(query_with_tokens(kOverLimit));
+  EXPECT_FALSE(x23::try_deserialize(&query, x23::BufViewEnd(over_limit)));
 
   ViewGatewayBatchQuery batch{.calls = {query_with_tokens(kOverLimit)},
                               .min_height = {},
@@ -224,8 +223,7 @@ TEST(ViewGatewayRpc, DecodeBoundsForwardedTokensByViewConfig)
                               .max_response_bytes = 1};
   const x23::Buf batch_wire = x23::serialize(batch);
   ViewGatewayBatchQuery decoded;
-  EXPECT_THROW(x23::deserialize(&decoded, x23::BufViewEnd(batch_wire)),
-               x23::XdrBadInput);
+  EXPECT_FALSE(x23::try_deserialize(&decoded, x23::BufViewEnd(batch_wire)));
 
   ViewConfig::max_forwarded_tokens_ = kOverLimit;
   x23::deserialize(&decoded, x23::BufViewEnd(batch_wire));

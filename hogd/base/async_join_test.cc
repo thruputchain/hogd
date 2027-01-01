@@ -1,13 +1,13 @@
 #include "hogd/base/async_join.h"
 
 #include <array>
-#include <atomic>
-#include <chrono>
+#include <atomic> // NOLINT(misc-include-cleaner)
+#include <chrono> // NOLINT(misc-include-cleaner)
 #include <gtest/gtest.h>
 #include <latch>
-#include <stdexcept>
-#include <string>
-#include <thread>
+#include <stdexcept> // NOLINT(misc-include-cleaner)
+#include <string>    // NOLINT(misc-include-cleaner)
+#include <thread>    // NOLINT(misc-include-cleaner)
 #include <vector>
 
 #include "hogd/base/coropoll.h"
@@ -32,6 +32,7 @@ TEST(AsyncJoin, ReturnsResultsInOrder)
   EXPECT_EQ(AsyncJoin::all(calls)(), (std::vector<int>{1, 2}));
 }
 
+#ifdef __cpp_exceptions
 TEST(AsyncJoin, WaitsForRunningCallsBeforeRethrowingTheFirstException)
 {
   std::latch release(1);
@@ -62,6 +63,7 @@ TEST(AsyncJoin, WaitsForRunningCallsBeforeRethrowingTheFirstException)
   EXPECT_EQ(caught, "first");
   EXPECT_TRUE(finished);
 }
+#endif // __cpp_exceptions
 
 } // namespace
 } // namespace hogd

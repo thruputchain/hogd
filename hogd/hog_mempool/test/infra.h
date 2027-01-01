@@ -8,6 +8,7 @@
 #include <format>
 #include <limits>
 #include <memory>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <string_view>
@@ -57,6 +58,7 @@
 #include "storage_cost.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/corosync.h"
 #include "x23/serialize.h"
 #include "x23/vec.h"
 
@@ -83,10 +85,25 @@ make_account_address(uint8_t i)
   return addr;
 }
 
+class GatedAuthDBRpc : public AuthDBRpc {
+public:
+  x23::CoroFutex<bool> paused{false};
+
+  x23::Async<bool> authdb_stage_snapshot_auth(BlockID id, BlockID parent,
+                                              KeyChangeChunk chunk)
+  {
+    co_await paused.wait(true);
+    co_return co_await AuthDBRpc::authdb_stage_snapshot_auth(id, parent,
+                                                             std::move(chunk));
+  }
+};
+
 class CountingAuthMempoolRpc : public AuthMempoolRpc {
 public:
   std::atomic<size_t> committed{0};
   std::atomic<size_t> speculative{0};
+  std::counting_semaphore<> snapshot_requests{0};
+  std::atomic<bool> truncate_next_reply{false};
 
   x23::Async<AuthErrorCodeBatch>
   authmempool_verify_transactions(BlockHeight height,
@@ -98,11 +115,17 @@ public:
   }
 
   x23::Async<AuthErrorCodeBatch>
-  verify_snapshot_transactions(SnapshotAuthParent parent,
-                               SignedTransactionBatch txs)
+  authmempool_verify_snapshot_transactions(SnapshotAuthParent parent,
+                                           SignedTransactionBatch txs)
   {
     speculative.fetch_add(txs.size());
-    return AuthMempoolRpc::verify_snapshot_transactions(parent, std::move(txs));
+    auto verifying = AuthMempoolRpc::authmempool_verify_snapshot_transactions(
+        parent, std::move(txs));
+    snapshot_requests.release();
+    auto results = co_await verifying;
+    if (truncate_next_reply.exchange(false) && !results.empty())
+      results.pop_back();
+    co_return results;
   }
 };
 
@@ -140,54 +163,42 @@ public:
 
   ~MempoolTestInfra()
   {
-    // jhumphri: I have noticed that the shutdown path is particularly prone to
-    // exceptions, so I wrap the entire destructor body in a try-catch block and
-    // I print the exception description followed by a [CHECK(false)]. This will
-    // bring more attention to an exception when it is thrown.
-    try {
-      // [sched_db_server_] sends RPCs to [db_scheduler_server_] (via the
-      // scheduler). We reset the scheduler pointer in [sched_db_server_] before
-      // we destruct [db_scheduler_server_] below so that [sched_db_server_]
-      // does not send an RPC to a stopped server and then throw an exception
-      // when the RPC fails.
-      sched_db_server_.impl()->reset_scheduler()();
-      // The scheduler sends RPCs to [db_scheduler_server_] in a detached
-      // coroutine. It is important to call [Scheduler::shut_down()] before we
-      // destroy [db_scheduler_server_] so that we wait for any detached
-      // coroutines to complete. Otherwise, if we destroy [db_scheduler_server_]
-      // first, the detached coroutines may attempt to send RPCs on an invalid
-      // file descriptor, which will cause an exception to be thrown.
-      mempool_coord_server_.impl()->scheduler()->shut_down();
-      // mempool_coord_server_.shut_down();
+    // [sched_db_server_] sends RPCs to [db_scheduler_server_] (via the
+    // scheduler). We reset the scheduler pointer in [sched_db_server_] before
+    // we destruct [db_scheduler_server_] below so that [sched_db_server_]
+    // does not send an RPC to a stopped server and then throw an exception
+    // when the RPC fails.
+    sched_db_server_.impl()->reset_scheduler()();
+    // The scheduler sends RPCs to [db_scheduler_server_] in a detached
+    // coroutine. It is important to call [Scheduler::shut_down()] before we
+    // destroy [db_scheduler_server_] so that we wait for any detached
+    // coroutines to complete. Otherwise, if we destroy [db_scheduler_server_]
+    // first, the detached coroutines may attempt to send RPCs on an invalid
+    // file descriptor, which will cause an exception to be thrown.
+    mempool_coord_server_.impl()->scheduler()->shut_down();
+    // mempool_coord_server_.shut_down();
 
-      // TODO(jhumphri): Implement clean shutdown for all RPC servers.
-      // We need to call [executor_.shut_down()] so that the [Executor]
-      // destructor does not block.
-      executor_.shut_down();
+    // TODO(jhumphri): Implement clean shutdown for all RPC servers.
+    // We need to call [executor_.shut_down()] so that the [Executor]
+    // destructor does not block.
+    executor_.shut_down();
 
-      // coordinator_sched_server_.shut_down();
+    // coordinator_sched_server_.shut_down();
 
-      // event_exec_server_.shut_down();
-      //  event_sched_server_.shut_down();
+    // event_exec_server_.shut_down();
+    //  event_sched_server_.shut_down();
 
-      db_auth_server_.reset();
-      db_scheduler_server_.reset();
-      db_executor_server_.reset();
-      // [ctx_] holds an instance of [sched_db_client], so we need to destroy it
-      // so that the [sched_db_client] is in turned destroyed and therefore does
-      // not continue using the default coropoll.
-      ctx_.reset();
+    db_auth_server_.reset();
+    db_scheduler_server_.reset();
+    db_executor_server_.reset();
+    // [ctx_] holds an instance of [sched_db_client], so we need to destroy it
+    // so that the [sched_db_client] is in turned destroyed and therefore does
+    // not continue using the default coropoll.
+    ctx_.reset();
 
-      // sched_exec_server_.shut_down();
-      // sched_event_server_.shut_down();
-      // sched_db_server_.shut_down();
-    } catch (const std::exception &e) {
-      error("~MempoolTestInfra received exception: {}", e.what());
-      CHECK(false);
-    } catch (...) {
-      error("~MempoolTestInfra received exception");
-      CHECK(false);
-    }
+    // sched_exec_server_.shut_down();
+    // sched_event_server_.shut_down();
+    // sched_db_server_.shut_down();
   }
 
   void set_native_tokens(const ContractAddress &account, int group,
@@ -313,10 +324,12 @@ public:
 
   AuthServer &auth_server() { return *auth_server_; }
 
-  const CountingAuthMempoolRpc &auth_checks()
+  x23::CoroFutex<bool> &pause_snapshot_delivery()
   {
-    return *auth_mempool_server_.impl();
+    return auth_db_server_.impl()->paused;
   }
+
+  CountingAuthMempoolRpc &auth_checks() { return *auth_mempool_server_.impl(); }
 
   // This getter is used by [auth_test.cc].
   MempoolCoordinatorRpc &mempool_coord_rpc()
@@ -594,7 +607,7 @@ private:
   RpcServer<MempoolExecutorRpc> sched_exec_server_;
 
   std::unique_ptr<AuthServer> auth_server_;
-  RpcServer<AuthDBRpc> auth_db_server_;
+  RpcServer<GatedAuthDBRpc> auth_db_server_;
   RpcServer<CountingAuthMempoolRpc> auth_mempool_server_;
 };
 

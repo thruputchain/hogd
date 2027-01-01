@@ -3,8 +3,8 @@
 #include <atomic>
 #include <chrono>
 #include <future>
-#include <new>
-#include <stdexcept>
+#include <new>       // NOLINT(misc-include-cleaner)
+#include <stdexcept> // NOLINT(misc-include-cleaner)
 #include <thread>
 #include <vector>
 

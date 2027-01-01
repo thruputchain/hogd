@@ -1657,7 +1657,7 @@ TEST_F(EventRpcTest, AbandonRacingCloseAfterExecutorsClosedIsClean)
 }
 
 // Test that processing multiple blocks recycles EventBlockContext internals.
-// The second block uses the cached trie/buffers from the first.
+// The second block uses the cached hashers/buffers from the first.
 TEST_F(EventRpcTest, RecycleContextAcrossBlocks)
 {
   EventRPCContext ctx(temp_dir());
@@ -3980,7 +3980,7 @@ TEST_F(EventRpcTest, ReusedBlockIdWithLinkedTempDoesNotTruncatePublishedFile)
 
 TEST_F(EventRpcTest, EmptyBlocksShareOneEventsFileAcrossHeights)
 {
-  // Every empty block has the same event root -- the empty trie's -- so they
+  // Every empty block has the same event root, the hash of no events, so they
   // all publish under one content-addressed name.  That name is therefore not
   // one block's property: it has to survive until the last block holding it
   // has settled, whatever order they close and commit in.

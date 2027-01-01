@@ -13,7 +13,7 @@
 #include "hogd/crypto/domain_separators.h"
 #include "hogd/hog_auth/auth_server.h"
 #include "hogd/hog_auth/mock_dbauth_rpc.h"
-#include "snapshot_auth.hh"
+#include "rpc_types.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/vec.h"
@@ -116,40 +116,87 @@ TEST_F(AuthVerifyTest, SnapshotForksUseOnlyTheirOwnChanges)
   const auto error = AuthErrorCode::kAuthInternal;
   const AuthErrorCodeBatch left{ok, bad}, right{bad, ok},
       unavailable{error, error};
-  auto check = [&](BlockID tip, BlockID id) {
-    return auth.verify_snapshot_transactions({.tip = tip, .parent = id},
-                                             batch)();
+  auto check = [&](BlockHeight height, BlockID tip, BlockID id) {
+    return auth.verify_snapshot_transactions(height, tip, id, batch)();
   };
 
   ASSERT_TRUE(auth.stage_snapshot_auth(
       20, 10,
       {.height = 2, .chunk_count = 2, .changes = {change(left_key, 2)}}));
-  EXPECT_EQ(check(10, 20), unavailable);
-  ASSERT_TRUE(auth.stage_snapshot_auth(
+  auto partial = auth.verify_snapshot_transactions(1, 10, 20, batch);
+  EXPECT_FALSE(partial.operator co_await().await_ready());
+  EXPECT_TRUE(auth.stage_snapshot_auth(
       20, 10, {.height = 2, .chunk_index = 1, .chunk_count = 2}));
-  ASSERT_TRUE(auth.stage_snapshot_auth(
+  EXPECT_EQ(partial(), left);
+  auto waiting = auth.verify_snapshot_transactions(1, 10, 31, batch);
+  EXPECT_FALSE(waiting.operator co_await().await_ready());
+  EXPECT_TRUE(
+      auth.stage_snapshot_auth(31, 21, {.height = 3, .chunk_count = 1}));
+  EXPECT_FALSE(waiting.operator co_await().await_ready());
+  EXPECT_TRUE(auth.stage_snapshot_auth(
       21, 10,
       {.height = 2, .chunk_count = 1, .changes = {change(right_key, 2)}}));
+  EXPECT_EQ(waiting(), right);
   ASSERT_TRUE(
       auth.stage_snapshot_auth(30, 20, {.height = 3, .chunk_count = 1}));
-  ASSERT_TRUE(
-      auth.stage_snapshot_auth(31, 21, {.height = 3, .chunk_count = 1}));
-  EXPECT_EQ(check(10, 30), left);
-  EXPECT_EQ(check(10, 31), right);
-  EXPECT_EQ(check(11, 30), unavailable);
+  EXPECT_EQ(check(1, 10, 30), left);
+  EXPECT_EQ(check(1, 10, 31), right);
+  EXPECT_EQ(check(1, 11, 30), unavailable);
   EXPECT_EQ(auth.verify_transactions(1, batch)(), right);
-  auth.discard_snapshot_auth(21);
-  EXPECT_EQ(check(10, 31), unavailable);
-  EXPECT_EQ(check(10, 30), left);
+  auth.discard_snapshot_auth(21, 2);
+  EXPECT_EQ(check(1, 10, 31), unavailable);
+  EXPECT_EQ(check(1, 10, 30), left);
 
   ASSERT_TRUE(auth.stage_snapshot_auth(
       40, 30,
       {.height = 4, .chunk_count = 1, .changes = {change(right_key, 4)}}));
+  auto next = auth.verify_snapshot_transactions(2, 20, 40, batch);
+  auto obsolete = auth.verify_snapshot_transactions(1, 10, 99, batch);
+  EXPECT_FALSE(next.operator co_await().await_ready());
+  EXPECT_FALSE(obsolete.operator co_await().await_ready());
   auth.register_auth_data_updates(2, KeyChangeBatch{change(left_key, 2)})();
+  EXPECT_EQ(next(), right);
+  const AuthErrorCodeBatch stale(batch.size(),
+                                 AuthErrorCode::kAuthStaleBlockHeight);
+  EXPECT_EQ(obsolete(), stale);
   EXPECT_EQ(auth.verify_transactions(2, batch)(), left);
-  EXPECT_EQ(check(10, 20), unavailable);
-  EXPECT_EQ(check(21, 40), unavailable);
-  EXPECT_EQ(check(20, 40), right);
+  EXPECT_EQ(check(1, 10, 20), stale);
+  EXPECT_EQ(check(2, 21, 40), unavailable);
+  auth.discard_snapshot_auth(20, 2);
+  EXPECT_EQ(check(2, 20, 40), right);
+  EXPECT_EQ(mock_db().lookup_count(), 0UL);
+}
+
+TEST_F(AuthVerifyTest, DiscardBeforeDeliveryWakesChildrenAndRejectsLateChunks)
+{
+  auto &auth = auth_server();
+  auth.register_auth_data_updates(0, KeyChangeBatch{})();
+  SignedTransaction tx{};
+  const auto batch = std::span(&tx, 1);
+  ASSERT_TRUE(
+      auth.stage_snapshot_auth(12, 11, {.height = 2, .chunk_count = 1}));
+  auto pending = auth.verify_snapshot_transactions(0, 10, 12, batch);
+  EXPECT_FALSE(pending.operator co_await().await_ready());
+  auth.discard_snapshot_auth(11, 1);
+  const AuthErrorCodeBatch error{AuthErrorCode::kAuthInternal};
+  EXPECT_EQ(pending(), error);
+  EXPECT_FALSE(
+      auth.stage_snapshot_auth(11, 10, {.height = 1, .chunk_count = 1}));
+  EXPECT_FALSE(
+      auth.stage_snapshot_auth(13, 12, {.height = 3, .chunk_count = 1}));
+  EXPECT_EQ(auth.verify_snapshot_transactions(0, 10, 13, batch)(), error);
+  EXPECT_EQ(mock_db().lookup_count(), 0UL);
+}
+
+TEST_F(AuthVerifyTest, LostSnapshotUpdateNeverFallsBackToCommittedData)
+{
+  auto &auth = auth_server();
+  auth.register_auth_data_updates(0, KeyChangeBatch{})();
+  SignedTransaction tx{};
+  auto pending =
+      auth.verify_snapshot_transactions(0, 10, 11, std::span(&tx, 1));
+  EXPECT_FALSE(pending.operator co_await().await_ready());
+  EXPECT_EQ(pending(), AuthErrorCodeBatch{AuthErrorCode::kAuthInternal});
   EXPECT_EQ(mock_db().lookup_count(), 0UL);
 }
 
@@ -168,8 +215,7 @@ TEST_F(AuthVerifyTest, SnapshotPubkeyClaimNeedsExplicitDeletion)
   auto &auth = auth_server();
   auth.register_auth_data_updates(0, KeyChangeBatch{})();
   auto check = [&](BlockID id) {
-    return auth.verify_snapshot_transactions({.tip = 10, .parent = id},
-                                             std::span(&tx, 1))();
+    return auth.verify_snapshot_transactions(0, 10, id, std::span(&tx, 1))();
   };
   ASSERT_TRUE(
       auth.stage_snapshot_auth(11, 10, {.height = 1, .chunk_count = 1}));

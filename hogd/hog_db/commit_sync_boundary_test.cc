@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "address_auth.hh"
+#include "auth_card.hh"
 #include "auth_claim.hh"
 #include "auth_rpc.hh"
 #include "consensus.hh"
@@ -36,15 +37,20 @@
 #include "storage_item.hh"
 #include "types.hh"
 
+#include "hogd/base/coropoll.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
+#include "hogd/base/rpc_server.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/hog_db/change_set.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invoke_tx.h"
 #include "hogd/hog_db/materialized_change.h"
+#include "hogd/hog_db/mock_authdb_rpc.h"
+#include "hogd/hog_db/native_token_age_batch.h"
 #include "hogd/hog_db/recover_to_height.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_auth.h"
@@ -57,10 +63,13 @@
 #include "hogd/ramdb/db.h"
 #include "hogd/rust/ramdb_ffi/bindings.h"
 #include "hogd/storage_cost/storage_cost_model.h"
+#include "x23/async.h"
 #include "x23/cleanup.h"
+#include "x23/corosync.h"
 #include "x23/serialize.h"
 #include "x23/tests/death_test.h"
 #include "x23/vec.h"
+#include "x23/x23.h"
 
 namespace hogd {
 namespace {
@@ -244,7 +253,7 @@ struct CommitHarness {
     CHECK(itx->commit().has_value());
     ctx->close_invoke_tx(block1_id, 1, itx);
 
-    auto close_res = sched->close_snapshot_with_auth(block1_id)();
+    auto close_res = sched->dbsched_close_snapshot_with_auth(block1_id);
     CHECK(close_res.closed.result() == DbSchedResult::DbSchedResultOK);
     EXPECT_EQ(close_res.accounts, ContractAddressBatch{addr});
     return block1_id;
@@ -261,6 +270,105 @@ backend_param_name(const ::testing::TestParamInfo<RamdbBackend> &info)
   return info.param == RamdbBackend::kRust ? "Rust" : "Cpp";
 }
 
+TEST_P(CommitSyncBoundaryTest, ClosedLayersShadowOlderWritesAndPinStorage)
+{
+  CommitHarness h(GetParam());
+  const auto addr = make_addr(1);
+  h.commit_genesis(addr, 1000);
+  auto &base = h.ctx->get_db();
+  AddressAuthData row{};
+  row.last_written_height = 1;
+  auto changes = std::make_shared<ChangeSet>(base.create_changeset(false));
+  changes->stage_auth({addr, x23::Ptr<AddressAuthData>(row)});
+  auto layer = RAMDB::index(changes);
+  auto deleted = std::make_shared<ChangeSet>(base.create_changeset(false));
+  deleted->stage_auth({addr, nullptr});
+
+  const auto puts = changes->snapshot_key_changes();
+  const auto removals = deleted->snapshot_key_changes();
+  ASSERT_EQ(puts.size(), 1U);
+  EXPECT_EQ(puts.front().address, addr);
+  ASSERT_TRUE(puts.front().auth_data);
+  EXPECT_EQ(*puts.front().auth_data, row);
+  ASSERT_EQ(removals.size(), 1U);
+  EXPECT_EQ(removals.front().address, addr);
+  EXPECT_FALSE(removals.front().auth_data);
+
+  HogDbDAO first(RAMDB(base.get_ramdb(), {layer}));
+  HogDbDAO second(RAMDB(base.get_ramdb(), {RAMDB::index(deleted), layer}));
+  auto read = first.read_address_auth_data(addr);
+  ASSERT_TRUE(read);
+  EXPECT_EQ(read->last_written_height, 1);
+  auto missing = second.read_address_auth_data(addr);
+  ASSERT_FALSE(missing);
+  EXPECT_EQ(missing.error(), HogDbCode::kNotFound);
+
+  // Applying consumes the change vectors. Only the views retain the arenas.
+  ASSERT_TRUE(base.apply(*changes));
+  auto committed = changes->take_key_changes();
+  EXPECT_EQ(*committed, puts);
+  changes.reset();
+  deleted.reset();
+  layer.reset();
+  ASSERT_TRUE(base.write_address_auth_data(addr, AddressAuthData{}));
+  auto pinned = first.read_address_auth_data(addr);
+  ASSERT_TRUE(pinned);
+  EXPECT_EQ(pinned->last_written_height, 1);
+  EXPECT_FALSE(second.read_address_auth_data(addr));
+}
+
+struct HeldSnapshotRpc : MockAuthDBRpc {
+  std::promise<void> started;
+  x23::CoroFutex<bool> released{false};
+
+  x23::Async<bool> authdb_stage_snapshot_auth(BlockID id, BlockID parent,
+                                              KeyChangeChunk chunk)
+  {
+    EXPECT_EQ(id, 101U);
+    EXPECT_EQ(parent, 100U);
+    EXPECT_TRUE(chunk.changes.empty());
+    started.set_value();
+    co_await released.wait(false);
+    co_return false;
+  }
+};
+
+TEST_P(CommitSyncBoundaryTest, CloseAndCommitDoNotWaitForSnapshotDelivery)
+{
+  RpcServer<HeldSnapshotRpc> slow;
+  CommitHarness h(GetParam());
+  h.commit_genesis(make_addr(1), 1000);
+  const auto port = slow.start_server(0);
+  const auto endpoint = std::format("127.0.0.1:{}", port);
+  AuthCard card{.address_for_db = endpoint.c_str()};
+  auto &subscribers = h.ctx->get_auth_change_subscription_manager();
+  ASSERT_TRUE(subscribers.add_full_auth_change_subscriber(card)());
+
+  const auto mode = BlockExecutionMode::kBlockExecutionModeProposal;
+  const auto ok = DbSchedResult::DbSchedResultOK;
+  ASSERT_EQ(h.sched->dbsched_create_snapshot(100, 101, mode)(), ok);
+  auto started = slow.impl()->started.get_future();
+  auto close = std::async(std::launch::async, [&] {
+    return h.sched->dbsched_close_snapshot_with_auth(101);
+  });
+  x23::Defer release([&] {
+    slow.impl()->released.store(true);
+    slow.impl()->released.broadcast(&default_threadpool());
+  });
+  ASSERT_EQ(started.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  ASSERT_EQ(close.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  auto result = close.get();
+  ASSERT_EQ(result.closed.result(), ok);
+  EXPECT_TRUE(result.accounts.empty());
+  ASSERT_EQ(h.sched->dbsched_create_snapshot(101, 102, mode)(), ok);
+  ASSERT_EQ(
+      h.sched->dbsched_commit_snapshot(101, make_consensus_value(1))().result(),
+      ok);
+  EXPECT_EQ(h.ctx->get_tip().id, 101U);
+  EXPECT_EQ(h.sched->dbsched_abandon_snapshot(102)(), ok);
+}
+
 TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
 {
   CommitHarness h(GetParam());
@@ -272,11 +380,20 @@ TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
   ASSERT_EQ(h.sched->dbsched_create_snapshot(100, 110, mode)(), ok);
   EXPECT_EQ(h.sched->dbsched_create_snapshot(110, 111, mode)(),
             DbSchedResult::DbSchedResultInvalidParentId);
-  auto sibling = h.sched->close_snapshot_with_auth(110)();
+  auto sibling = h.sched->dbsched_close_snapshot_with_auth(110);
   ASSERT_EQ(sibling.closed.result(), ok);
   EXPECT_TRUE(sibling.accounts.empty());
   ASSERT_EQ(h.sched->dbsched_create_snapshot(110, 111, mode)(), ok);
   ASSERT_EQ(h.sched->dbsched_create_snapshot(first, 102, mode)(), ok);
+
+  auto parent = h.exec->get_db_tip(102, 2)();
+  ASSERT_EQ(parent.error(), RPCError::kRPCNone);
+  EXPECT_EQ(parent.db_tip().id, first);
+  EXPECT_EQ(parent.db_tip().value.proposal_header.block_height, 1);
+  EXPECT_EQ(parent.db_tip().value.proposal_header.network_hash,
+            h.ctx->get_tip().value.proposal_header.network_hash);
+  ASSERT_TRUE(h.ctx->closed_db_hash(first));
+  EXPECT_EQ(parent.db_tip().storage_long_hash, *h.ctx->closed_db_hash(first));
 
   // Two branches at the same height see different balances and auth rows.
   auto balance = [&](BlockID id) {
@@ -321,7 +438,7 @@ TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
   ASSERT_TRUE(tx->sync_balance_locks());
   ASSERT_TRUE(tx->commit());
   h.ctx->close_invoke_tx(102, 1, tx);
-  auto second = h.sched->close_snapshot_with_auth(102)();
+  auto second = h.sched->dbsched_close_snapshot_with_auth(102);
   ASSERT_EQ(second.closed.result(), ok);
   EXPECT_TRUE(second.accounts.empty());
   ASSERT_EQ(h.sched->dbsched_create_snapshot(102, 103, mode)(), ok);
@@ -546,6 +663,59 @@ TEST_P(CommitSyncBoundaryTest, FailedSyncFailStopsAndRestartRecoversPriorHeight)
   auto rec_bal = recovered.read_address_balance(addr);
   ASSERT_TRUE(rec_bal.has_value());
   EXPECT_EQ(*rec_bal, int128_t{1000});
+}
+
+TEST_P(CommitSyncBoundaryTest, CommitOvertakesQueuedAgeWrites)
+{
+  CommitHarness h(GetParam());
+  const auto addr = make_addr(3);
+  h.commit_genesis(addr, 1000);
+  const auto block = h.prepare_block1(addr, 1500);
+  const auto initial =
+      h.ctx->get_db().read_address_average_native_token_age(addr);
+  ASSERT_TRUE(initial);
+  std::optional<NativeTokenAge> at_sync;
+  h.ctx->get_db().get_ramdb().set_sync_hook_for_test(
+      [&]() -> std::optional<HogDbStatus<uint64_t>> {
+        auto row = h.ctx->get_db().read_address_average_native_token_age(addr);
+        if (row)
+          at_sync = *row;
+        return std::nullopt;
+      });
+
+  // Queue age RPCs before the commit. The first spans multiple write passes
+  // and the second must still win for a shared address.
+  NativeTokenAgeBatch ages;
+  auto updated = *initial;
+  for (size_t i = 0; i < kNativeTokenAgesPerWrite; ++i) {
+    ++updated.average_ages[kNativeTokenAgeGroupToSchedule];
+    ages.push_back(updated);
+  }
+  auto treasury = h.ctx->get_db().read_address_average_native_token_age(
+      CommitHarness::treasury_addr());
+  ASSERT_TRUE(treasury);
+  ++treasury->average_ages[kNativeTokenAgeGroupToSchedule];
+  ages.push_back(*treasury);
+  ++updated.average_ages[kNativeTokenAgeGroupToSchedule];
+
+  x23::CoroGuard held;
+  h.ctx->acquire_commit_pass(held)();
+  auto first = h.sched->dbsched_write_native_token_ages(std::move(ages));
+  auto second = h.sched->dbsched_write_native_token_ages({updated});
+  auto commit =
+      h.sched->dbsched_commit_snapshot(block, make_consensus_value(1));
+  held.reset_no_yield(&default_threadpool());
+
+  const auto result = commit();
+  EXPECT_EQ(first(), DbSchedResult::DbSchedResultOK);
+  EXPECT_EQ(second(), DbSchedResult::DbSchedResultOK);
+  ASSERT_EQ(result.result(), DbSchedResult::DbSchedResultOK);
+  EXPECT_EQ(at_sync, *initial);
+  EXPECT_EQ(h.ctx->get_db().read_address_average_native_token_age(addr),
+            updated);
+  EXPECT_EQ(h.ctx->get_db().read_address_average_native_token_age(
+                CommitHarness::treasury_addr()),
+            treasury);
 }
 
 // Native-token age writes are visible live immediately and persist with the

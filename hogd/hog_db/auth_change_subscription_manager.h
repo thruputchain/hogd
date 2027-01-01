@@ -15,6 +15,7 @@
 #include "hogd/base/rpc_client.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
+#include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
@@ -33,10 +34,10 @@ public:
     : max_key_changes_per_chunk_(max_key_changes_per_chunk)
   {}
 
-  x23::Async<bool> publish_snapshot(BlockID id, BlockID parent,
-                                    BlockHeight height,
-                                    const KeyChangeBatch &changes);
-  x23::Async<void> discard_snapshot(BlockID id);
+  x23::Detached detached_publish_snapshot(BlockID id, BlockID parent,
+                                          BlockHeight height,
+                                          KeyChangeBatch changes);
+  x23::Async<void> discard_snapshot(BlockID id, BlockHeight height);
 
   // Sends a committed block's auth-data changes to every subscriber as a run
   // of KeyChangeChunk records, each thread's batch a part of the run, and
@@ -62,6 +63,9 @@ private:
   using client_ref_t = rpc_stream_t::ClientRef;
 
   x23::Async<std::vector<client_ref_t>> snapshot_subscribers();
+  x23::Async<void> send_snapshot(client_ref_t client, BlockID id,
+                                 BlockID parent, BlockHeight height,
+                                 const KeyChangeBatch &changes) const;
 
   // Issues one chunk of [height]'s run to one subscriber. It holds its own
   // copy of the client, so a run outlives the map entry it was started from.

@@ -9,19 +9,60 @@
 #include <unordered_map>
 #include <utility>
 
+#include "db_sched.hh"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
+#include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/block_tx.h"
 #include "hogd/hog_db/hog_types.h"
+#include "hogd/hog_db/native_token_age_batch.h"
 #include "hogd/hog_db/status.h"
 #include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/corosync.h"
+#include "x23/threadpool.h"
 
 namespace hogd {
+
+x23::Async<void>
+RPCContext::acquire_commit_pass(x23::CoroGuard &pass)
+{
+  ++waiting_commits_;
+  co_await pass(ramdb_write_pass_lock_);
+  --waiting_commits_;
+}
+
+x23::Async<HogDbStatus<void>>
+RPCContext::write_native_token_ages(NativeTokenAgeBatch ages)
+{
+  // Leave the RPC worker free to register commits during a full loglet.
+  static x23::ThreadPool age_writer{1};
+  x23::CoroGuard order;
+  co_await order(age_writers_);
+  size_t next = 0;
+  while (next < ages.size()) {
+    co_await age_writer.bg();
+    x23::CoroGuard pass;
+    co_await pass(ramdb_write_pass_lock_);
+    // A commit hands off on the RPC pool. Drop the pass before switching back.
+    if (x23::ThreadPool::get_thread_pool() != &age_writer)
+      continue;
+    // A commit arriving mid-pass waits only for the current put.
+    for (size_t i = 0; i < kNativeTokenAgesPerWrite && next < ages.size();
+         ++i) {
+      if (waiting_commits_.load() != 0)
+        break;
+      if (auto r = db_.write_address_average_native_token_age(ages[next]); !r)
+        co_return r.error();
+      ++next;
+    }
+  }
+  co_return HogDbStatus<void>{};
+}
 
 HogDbStatus<PerThreadARC<BlockTX> *>
 RPCContext::open_block_tx(BlockTXID bid, BlockExecutionMode mode)
@@ -191,13 +232,7 @@ RPCContext::remove_shutdown_block_tx(BlockTXID bid)
   // deleting the pointers to it in the threadlocal caches.
   block_txes_.erase(bid);
 
-  // Drop any closed-but-uncommitted db hash cached for this block. This is the
-  // sole site that removes a BlockTX, so clearing here guarantees the cached
-  // hash never outlives its block. The commit path takes (erases) the hash via
-  // take_db_hash() before reaching teardown, so this erase is a no-op there;
-  // it matters on the abandon / deferred-GC paths, where the hash would
-  // otherwise leak until process exit.
-  db_hashes_.erase(bid);
+  closed_blocks_.erase(bid);
 }
 
 std::shared_ptr<HogDbDAO>
@@ -237,7 +272,7 @@ RPCContext::closed_view_locked(BlockTXID bid)
   const auto committed = current_committed_id_.load();
   while (bid != committed) {
     auto it = block_txes_.find(bid);
-    if (it == block_txes_.end() || !db_hashes_.contains(bid) ||
+    if (it == block_txes_.end() || !closed_blocks_.contains(bid) ||
         it->second.get().is_invalidated() ||
         layers.size() >= block_txes_.size())
       return {};
@@ -264,8 +299,8 @@ RPCContext::execution_parent(BlockTXID bid)
   auto parent = it->second.get().parent();
   if (parent == tip.id)
     return tip;
-  auto hash = db_hashes_.find(parent);
-  if (hash == db_hashes_.end())
+  auto hash = closed_blocks_.find(parent);
+  if (hash == closed_blocks_.end())
     return {};
   // Only the scheduler has the full speculative consensus value. Supply
   // the identity, height, state and immutable network fields execution uses.
@@ -274,9 +309,9 @@ RPCContext::execution_parent(BlockTXID bid)
   tip.value = {};
   tip.value.proposal_header.network_hash = network;
   tip.value.proposal_header.block_height = it->second.get().get_height() - 1;
-  tip.storage_long_hash = hash->second;
+  tip.storage_long_hash = hash->second.hash;
   tip.value.proposal_header.storage_hash =
-      sha256(std::as_bytes(std::span(hash->second)));
+      sha256(std::as_bytes(std::span(hash->second.hash)));
   return tip;
 }
 
@@ -297,14 +332,20 @@ RPCContext::descends_from_locked(BlockTXID bid, BlockTXID ancestor)
   return false;
 }
 
-void
+bool
 RPCContext::invalidate_subtree(BlockTXID bid)
 {
   std::scoped_lock guard(lock_);
+  bool staged_auth = false;
   for (auto &[id, arc] : block_txes_) {
-    if (descends_from_locked(id, bid))
-      arc.get().invalidate();
+    if (!descends_from_locked(id, bid))
+      continue;
+    arc.get().invalidate();
+    auto it = closed_blocks_.find(id);
+    if (it != closed_blocks_.end() && it->second.staged_auth)
+      staged_auth = true;
   }
+  return staged_auth;
 }
 
 void

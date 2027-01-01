@@ -58,7 +58,6 @@
 #include "sched_coord.hh"
 #include "sched_event.hh"
 #include "sched_gateway.hh"
-#include "snapshot_auth.hh"
 #include "transaction.hh"
 #include "types.hh"
 #include "validator.hh"
@@ -347,8 +346,9 @@ verify_auth_rpc(auth_sched_client_t &client,
                 AuthErrorCodeBatch &results, size_t start)
 {
   if (const auto *id = std::get_if<SnapshotAuthParent>(&parent)) {
-    SnapshotAuth2::try_client auth{client.__send_call};
-    auto verified = co_await auth.verify_snapshot_transactions(*id, part);
+    AuthMempool1::try_client auth{client.__send_call};
+    auto verified =
+        co_await auth.authmempool_verify_snapshot_transactions(*id, part);
     if (verified && verified->size() == part.size())
       std::ranges::copy(*verified, results.begin() + start);
     co_return;
@@ -1235,8 +1235,10 @@ MempoolCoordinatorRpc::check_parent_auth(PendingBlock &cache,
   AuthErrorCodeBatch pending_results;
   AuthErrorCodeBatch committed_results;
   if (!speculative.empty()) {
-    const SnapshotAuthParent parent{.tip = last_committed_block_.id,
-                                    .parent = cache.parent_id};
+    const SnapshotAuthParent parent{
+        .tip = last_committed_block_.id,
+        .parent = cache.parent_id,
+        .tip_height = last_committed_block_.value.proposal_header.block_height};
     pending_results = co_await verify_in_auth_rpcs(parent, speculative);
   }
   if (!committed.empty())
@@ -1336,7 +1338,7 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
           co_await scheduler_guard(scheduler_->global_lock_);
           scheduler_->abandon_pending_nomination(cache.block_id);
         }
-        cache.block_id = 0;
+        cache.clear_nomination();
         co_return;
       });
   const x23::DagCleanup nomination_cleanup = nodes.nomination_cleanup;
@@ -1636,8 +1638,9 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
   nodes.close_snapshot = dag.async<DbBlockResult>(
       "close proposal snapshot", proposal_deps,
       [&]() -> x23::Async<DbBlockResult> {
-        SnapshotClose1::try_client db{db_sched_client_->__send_call};
-        auto result = co_await db.close_snapshot_with_auth(cache.block_id);
+        DbSched1::try_client db{db_sched_client_->__send_call};
+        auto result =
+            co_await db.dbsched_close_snapshot_with_auth(cache.block_id);
         if (!result ||
             result->closed.result() != DbSchedResult::DbSchedResultOK) {
           dag.fail(x23::DagFailureKind::Cancelled, "close proposal snapshot");
@@ -1742,6 +1745,9 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
   ElapsedTimer timer;
   NominationTelemetry nomination_telemetry;
   x23::Defer record_nomination_stats([&] {
+    if (nomination_telemetry.retry) {
+      return;
+    }
     nomination_telemetry.duration = timer.elapsed();
     record_metric_cleanup(
         [&] { record_nomination_attempt(nomination_telemetry); });
@@ -1752,7 +1758,24 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
   const DbTip &parent =
       nominations_.empty() ? last_committed_block_ : nominations_.back().db_tip;
   const auto &header = parent.value.proposal_header;
-  if (parent.id != parent_id || header.block_height < 1 ||
+  if (parent.id != parent_id) {
+    // A lost reply can be retried even after we extend that proposal.
+    const auto pending =
+        std::ranges::find(nominations_, parent_id, &PendingBlock::parent_id);
+    if (pending == nominations_.end() ||
+        pending->db_tip.value.proposal_header.proposer != context.proposer ||
+        pending->db_tip.value.proposal_header.block_timepoint !=
+            context.block_timepoint) {
+      co_return SchedulerProposalResult(
+          SchedulerProposalOutcome::SchedulerProposalError);
+    }
+    info("schedulercoord_propose_block returning pending block {} for parent "
+         "{} at timepoint {}",
+         pending->block_id, parent_id, context.block_timepoint);
+    nomination_telemetry.retry = true;
+    co_return pending->rebuild_proposal_reply();
+  }
+  if (header.block_height < 1 ||
       header.block_height == std::numeric_limits<BlockHeight>::max() ||
       context.block_timepoint < header.block_timepoint) {
     co_return SchedulerProposalResult(
@@ -1778,7 +1801,7 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
   x23::Dag nomination_dag("schedulercoord_nominate", default_threadpool());
   x23::DagCleanup cache_cleanup =
       nomination_dag.cleanup("clear proposal cache", [&]() -> x23::Async<void> {
-        cache.block_id = 0;
+        cache.clear_nomination();
         co_return;
       });
   x23::DagCleanup snapshot_cleanup = nomination_dag.cleanup(
@@ -1931,8 +1954,6 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
                        .default_wallet = parent.default_wallet,
                        .network_config = parent.network_config};
   debug("schedulercoord_nominate ret");
-  // The reply owns its encoded batches. Commit retains its own transactions
-  // and DB tip, and the next nomination reconstructs the cached reply.
   cache.ages_pending = nominations_.empty() && cache.deferred.empty();
   if (!cache.ages_pending) {
     x23::CoroGuard guard;
@@ -1942,13 +1963,13 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
                                   last_committed_block_.id);
     scheduler_->abandon_pending_nomination(cache.block_id);
   }
-  auto reply = std::move(cache.proposal_result);
-  // Keep only what commit and rollback need, not million-entry scratch buffers.
+  auto reply = cache.take_proposal_reply();
+  // Keep the inputs for retry and commit. Release scheduling scratch space.
   cache.statuses = {};
-  cache.result_tx_nominations = {};
+  cache.result_tx_nominations.shrink_to_fit();
   cache.transaction_nomination_chunks = {};
   cache.signed_tx_hashes = {};
-  cache.result_signed_tx_hashes = {};
+  cache.result_signed_tx_hashes.shrink_to_fit();
   cache.deferred = {};
   cache.txs.shrink_to_fit();
   cache.tx_hashes.shrink_to_fit();
@@ -1956,6 +1977,53 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
   pending_auth_.include(cache.auth_writes);
   nominations_.push_back(std::move(cache));
   co_return reply;
+}
+
+SchedulerProposalResult
+MempoolCoordinatorRpc::PendingBlock::take_proposal_reply()
+{
+  // Copy with the payloads set aside, so the copy stays cheap. If it throws,
+  // the segment sizes are still here and a retry can rebuild the reply.
+  SchedulerProposedBlock &kept = proposal_result.proposed_block();
+  ProposalTxs &kept_txs = kept.proposal.transactions;
+  auto txs_xdr = std::move(kept.txs.xdr);
+  auto hashes_xdr = std::move(kept_txs.signed_hash.xdr);
+  auto data_xdr = std::move(kept_txs.nondeterministic_data.xdr);
+  kept.txs.xdr = {};
+  kept_txs.signed_hash.xdr = {};
+  kept_txs.nondeterministic_data.xdr = {};
+  SchedulerProposalResult reply = proposal_result;
+  SchedulerProposedBlock &block = reply.proposed_block();
+  block.txs.xdr = std::move(txs_xdr);
+  block.proposal.transactions.signed_hash.xdr = std::move(hashes_xdr);
+  block.proposal.transactions.nondeterministic_data.xdr = std::move(data_xdr);
+  return reply;
+}
+
+SchedulerProposalResult
+MempoolCoordinatorRpc::PendingBlock::rebuild_proposal_reply() const
+{
+  SchedulerProposalResult reply = proposal_result;
+  SchedulerProposedBlock &block = reply.proposed_block();
+  // A batch's payload is its objects' encodings in order, however they are
+  // split into segments, so the kept segment sizes still describe it.
+  auto encode = [](const auto &objs, auto &batch) {
+    size_t num_bytes = 0;
+    for (const uint32_t segment_bytes : batch.segment_bytes) {
+      num_bytes += segment_bytes;
+    }
+    batch.xdr.reserve(num_bytes);
+    for (const auto &obj : objs) {
+      const auto status = x23::try_serialize_to(&batch.xdr, obj);
+      CHECK(status.has_value());
+    }
+    CHECK_EQ(batch.xdr.size(), num_bytes);
+  };
+  encode(txs, block.txs);
+  encode(result_signed_tx_hashes, block.proposal.transactions.signed_hash);
+  encode(result_tx_nominations,
+         block.proposal.transactions.nondeterministic_data);
+  return reply;
 }
 
 x23::Async<SchedulerValidationOutcome>

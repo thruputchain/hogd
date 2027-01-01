@@ -28,6 +28,7 @@
 #include "hogd/base/bits.h"
 #include "hogd/base/log.h"
 #include "hogd/base/span.h"
+#include "hogd/base/status.h"
 #include "hogd/base/types.h"
 #include "hogd/ramdb/constants.h"
 
@@ -363,7 +364,11 @@ struct LogletUsageStats {
 // LogletAllocator manages the allocation of loglets.
 class LogletAllocator {
 public:
-  // create is a factory method to construct a log allocator.
+  // probe reports whether create can map len bytes.
+  static ErrnoStatus<void> probe(size_t len);
+
+  // create is a factory method to construct a log allocator. It panics if it
+  // cannot map len bytes.
   static std::unique_ptr<LogletAllocator>
   create(size_t len, size_t reserved_count,
          std::function<void()> low_mem_observer);

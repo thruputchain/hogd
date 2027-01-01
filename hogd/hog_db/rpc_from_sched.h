@@ -13,7 +13,6 @@
 #include "hogd/hog_db/block_id_manager.h"
 #include "hogd/hog_db/block_tx.h"
 #include "rpc_types.hh"
-#include "snapshot_auth.hh"
 #include "types.hh"
 
 #include "hogd/base/rpc_server.h"
@@ -27,9 +26,6 @@ namespace hogd {
 class HogDbSchedRpc {
 public:
   using rpc_service = DbSched1;
-  using additional_rpc_service = SnapshotClose1;
-
-  x23::Async<SnapshotCloseResult> close_snapshot_with_auth(BlockID id);
 
   // TODO(geoff): Some kind of check on ctx, to determine whether
   // the ledger has been initialized or do we have a truly empty database
@@ -64,6 +60,7 @@ public:
                                                     ConsensusValue value);
   x23::Async<DbSchedResult> dbsched_abandon_snapshot(BlockID id);
   DbBlockResult dbsched_close_snapshot(BlockID id);
+  SnapshotCloseResult dbsched_close_snapshot_with_auth(BlockID id);
 
   x23::Async<DbSchedResult>
   dbsched_load_genesis_configuration(GenesisConfiguration genesis_configuration,
@@ -99,7 +96,7 @@ private:
   // active reference to the block transaction.
   HogDbStatus<void> commit_block(BlockID id, ConsensusValue value,
                                  PerThreadARC<BlockTX> *btx,
-                                 const StorageLongHash &db_hash);
+                                 const StorageLongHash &db_hash) noexcept;
 };
 static_assert(is_DbSched1<HogDbSchedRpc *, x23::MaybeAsync>);
 

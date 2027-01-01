@@ -3,7 +3,6 @@
 #include <format>
 #include <future>
 #include <print>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -46,8 +45,7 @@ coordinator_init(const std::string &mempool_address,
   // Register with the mempool.
   x23::HostPort host_port;
   if (!host_port.parse(mempool_address)) {
-    throw std::runtime_error(
-        std::format("Invalid mempool address: {}", mempool_address));
+    panic("Invalid mempool address: {}", mempool_address);
   }
 
   sched_coord_client_t client =

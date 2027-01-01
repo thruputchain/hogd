@@ -37,6 +37,7 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/genesis/genesis_configuration.h"
 #include "hogd/genesis/genesis_constants.h"
+#include "hogd/hog_db/background_commit_worker.h"
 #include "hogd/hog_db/block_tx.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
@@ -102,15 +103,8 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
 x23::Async<DbSchedResult>
 HogDbSchedRpc::dbsched_write_native_token_ages(NativeTokenAgeBatch ages)
 {
-  x23::CoroGuard write_pass;
-  co_await write_pass(ctx_.ramdb_write_pass_lock());
-  HogDbDAO &db = ctx_.get_db();
-  for (const NativeTokenAge &age : ages) {
-    if (!db.write_address_average_native_token_age(age)) {
-      co_return DbSchedResult::DbSchedResultError;
-    }
-  }
-  co_return DbSchedResult::DbSchedResultOK;
+  co_return to_db_result(
+      co_await ctx_.write_native_token_ages(std::move(ages)));
 }
 
 DbAddressAuthDataBatchResult
@@ -138,7 +132,7 @@ HogDbSchedRpc::dbsched_get_address_auth_data(
 HogDbStatus<void>
 HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
                             PerThreadARC<BlockTX> *btx,
-                            const StorageLongHash &db_hash)
+                            const StorageLongHash &db_hash) noexcept
 {
   // Install/clear inside the write pass: other write passes read invariants_.
   if constexpr (is_debug_build()) {
@@ -168,33 +162,24 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
   }
   x23::Defer _d([&] { ctx_.remove_shutdown_block_tx(id); });
 
-  // Invalidate siblings BEFORE updating the dbtip below. The publication guard
-  // also blocks new snapshots from opening after this invalidation until the
-  // tip has been updated to match the newly committed data.
-  // Sibling invalidation is not rolled back on commit failure; if commit()
-  // fails the DB state is unrecoverable and all open blocks are invalid.
-  {
+  // Defer snapshot opens until RAMDB and DbTip describe the same block.
+  auto notifications = [&] {
     RPCContext::CommitPublicationGuard publication_guard(ctx_, id);
-
-    // Once btx->get().commit() begins mutating live RAMDB state (and
-    // CommitPublicationGuard invalidates sibling blocks), any apply, invariant,
-    // tip-update, or sync failure leaves live memory diverged from durable disk
-    // state. Fail-stop so readers cannot observe non-durable state.
-    // Subscribers can start work at this height while RAMDB is syncing.
-    auto publish_tip = [&] {
-      if (!ctx_.get_db().check_invariants()) {
-        panic("invariants check failed after applying block {}", id);
-      }
-      if (auto ret = ctx_.update_dbtip(id, std::move(value), db_hash); !ret) {
-        panic("failed to update DbTip after applying block {}: {}", id,
-              ret.error());
-      }
-    };
-    auto ret = btx->get().commit(WorkerPool::get_default_pool(), publish_tip);
-    if (!ret) {
-      panic("failed to apply block {} to RAMDB: {}", id, ret.error());
+    auto job = btx->get().apply_and_collect(WorkerPool::get_default_pool());
+    if (!job) {
+      panic("failed to apply block {} to RAMDB: {}", id, job.error());
     }
-  }
+    if (!ctx_.get_db().check_invariants()) {
+      panic("invariants check failed after applying block {}", id);
+    }
+    if (auto ret = ctx_.update_dbtip(id, std::move(value), db_hash); !ret) {
+      panic("failed to update DbTip after applying block {}: {}", id,
+            ret.error());
+    }
+    return std::move(*job);
+  }();
+  // Subscribers can query this height as soon as they get the update.
+  ctx_.background_commit_worker().submit_job(std::move(notifications));
 
   // persist everything to the ramdb. Writes have quiesced here (sync()'s
   // precondition), so this is also the safe point to snapshot when enough
@@ -253,7 +238,8 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
     pool = &default_threadpool();
   }
   x23::CoroGuard write_pass;
-  co_await write_pass(ctx_.ramdb_write_pass_lock());
+  co_await ctx_.acquire_commit_pass(write_pass);
+  x23::Defer release([&] { write_pass.reset_no_yield(&default_threadpool()); });
   const bool committed = co_await pool->async([&] {
     auto *btx = ctx_.get_block_tx(id, false);
     if (btx == nullptr) [[unlikely]] {
@@ -263,7 +249,7 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
         btx->get().is_invalidated() ||
         value.proposal_header.block_height != btx->get().get_height())
       return false;
-    auto db_hash = ctx_.take_db_hash(id);
+    auto db_hash = ctx_.closed_db_hash(id);
     if (!db_hash) {
       error("dbsched_commit_snapshot called before close for block {}", id);
       return false;
@@ -273,22 +259,22 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
     }
     return commit_block(id, std::move(value), btx, *db_hash).has_value();
   });
-  write_pass.reset();
   if (!committed) {
     co_return DbBlockResult(DbSchedResult::DbSchedResultError);
   }
 
+  // Capture this commit's reply before the next writer can advance the tip.
+  const DbTip tip = ctx_.get_tip();
+  release.reset();
   co_await Health::instance().set_current_block_height(
-      ctx_.get_tip().value.proposal_header.block_height);
+      tip.value.proposal_header.block_height);
 
   DbBlockResult result(DbSchedResult::DbSchedResultOK);
-  DbTip tip = ctx_.get_tip();
   result.block().storage_hash = tip.value.proposal_header.storage_hash;
   result.block().storage_long_hash = tip.storage_long_hash;
   result.block().config_hash_preimage =
-      make_config_hash_preimage(ctx_.get_cost_model(),
-                                ctx_.get_tip().network_config,
-                                ctx_.get_tip().default_wallet);
+      make_config_hash_preimage(ctx_.get_cost_model(), tip.network_config,
+                                tip.default_wallet);
   co_return result;
 }
 
@@ -303,44 +289,42 @@ HogDbSchedRpc::dbsched_abandon_snapshot(BlockID id)
     co_return DbSchedResult::DbSchedResultError;
   }
 
-  const bool proposal =
-      ret->get().mode() == BlockExecutionMode::kBlockExecutionModeProposal;
-  ctx_.invalidate_subtree(id);
+  const auto height = ret->get().get_height();
+  const bool staged_auth = ctx_.invalidate_subtree(id);
   if (ret->initiate_shutdown()) {
     // remove_shutdown_block_tx() also drops any cached db hash for this block.
     ctx_.remove_shutdown_block_tx(id);
   }
 
-  if (proposal)
-    co_await ctx_.get_auth_change_subscription_manager().discard_snapshot(id);
+  if (staged_auth) {
+    co_await ctx_.get_auth_change_subscription_manager().discard_snapshot(
+        id, height);
+  }
   co_return DbSchedResult::DbSchedResultOK;
 }
 
-x23::Async<SnapshotCloseResult>
-HogDbSchedRpc::close_snapshot_with_auth(BlockID id)
+SnapshotCloseResult
+HogDbSchedRpc::dbsched_close_snapshot_with_auth(BlockID id)
 {
   SnapshotUpdate update{};
   SnapshotCloseResult result;
   result.closed = close_snapshot(id, &update);
   if (result.closed.result() != DbSchedResult::DbSchedResultOK)
-    co_return result;
+    return result;
 
   result.accounts.reserve(update.changes.size());
   for (const auto &change : update.changes)
     result.accounts.push_back(change.address);
-  if (x23::xdr_size(result) + 1024 > x23::default_max_message_size)
-    co_return SnapshotCloseResult{
-        .closed = DbBlockResult(DbSchedResult::DbSchedResultError)};
-
-  auto &subscribers = ctx_.get_auth_change_subscription_manager();
-  if (!(co_await subscribers.publish_snapshot(id, update.parent, update.height,
-                                              update.changes)) ||
-      ctx_.is_snapshot_read_stale(id)) {
-    co_await subscribers.discard_snapshot(id);
-    co_return SnapshotCloseResult{
+  if (x23::xdr_size(result) + 1024 > x23::default_max_message_size ||
+      !ctx_.finish_close(id, result.closed.block().storage_long_hash,
+                         /*staged_auth=*/true)) {
+    return SnapshotCloseResult{
         .closed = DbBlockResult(DbSchedResult::DbSchedResultError)};
   }
-  co_return result;
+
+  ctx_.get_auth_change_subscription_manager().detached_publish_snapshot(
+      id, update.parent, update.height, std::move(update.changes));
+  return result;
 }
 
 DbBlockResult
@@ -378,7 +362,9 @@ HogDbSchedRpc::close_snapshot(BlockID id, SnapshotUpdate *update)
     update->height = btx->get().get_height();
     update->changes = btx->get().snapshot_key_changes();
   }
-  ctx_.cache_db_hash(id, *db_hash_result);
+  else if (!ctx_.finish_close(id, *db_hash_result, /*staged_auth=*/false)) {
+    return DbBlockResult(DbSchedResult::DbSchedResultError);
+  }
   ret.block().storage_hash = sha256(std::as_bytes(std::span(*db_hash_result)));
   ret.block().storage_long_hash = *db_hash_result;
   ret.block().config_hash_preimage =
@@ -395,7 +381,8 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
   constexpr BlockID kGenesisBlockID = 0;
   constexpr BlockHeight kGenesisBlockHeight = 0;
   x23::CoroGuard write_pass;
-  co_await write_pass(ctx_.ramdb_write_pass_lock());
+  co_await ctx_.acquire_commit_pass(write_pass);
+  x23::Defer release([&] { write_pass.reset_no_yield(&default_threadpool()); });
   if (ctx_.get_tip().value.proposal_header.block_height != -1) {
     error("Genesis block can only be loaded if the database has no blocks");
     co_return DbSchedResult::DbSchedResultError;
@@ -608,7 +595,7 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
       sha256(std::as_bytes(std::span(db_hash)));
   const DbSchedResult result = to_db_result(
       commit_block(kGenesisBlockID, std::move(value), block.value(), db_hash));
-  write_pass.reset();
+  release.reset();
   if (result == DbSchedResult::DbSchedResultOK) {
     co_await Health::instance().set_current_block_height(kGenesisBlockHeight);
   }

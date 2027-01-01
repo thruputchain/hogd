@@ -47,9 +47,11 @@ propose(B, newCtx43) -> E       A            [B, E]
   hash of the proposal transactions and `prev_hash = sha256(parent.value)`.
   Retain the **complete** parent value locally. Reading the public tip for
   every proposal would bind all descendants to the same predecessor.
-* Extend only the local tail. To replace a suffix, discard its first ID.
-  Unknown or already released IDs are harmless. There is no way to select
-  another node's proposal by passing its local ID.
+* Extend only the local tail. Retrying the same parent, protocol, proposer
+  and timepoint returns the original pending block, even after a child
+  closes. A changed request for that parent fails. To replace a suffix,
+  discard its first ID. Unknown or already released IDs are harmless.
+  Block IDs are local to one node.
 * Commit from the front, one at a time. A premature child commit returns
   `SchedulerCommitBlockNotFound`. An incorrect value for the front returns
   `SchedulerCommitInvalidConsensusValue` and leaves the chain intact.
@@ -67,7 +69,9 @@ propose(B, newCtx43) -> E       A            [B, E]
 **Scheduler.** A deque holds the pending values, transactions and outcomes.
 Scheduled bodies stay off the runqueue across heights. A transaction in 41
 cannot also be selected for 42 by resubmission. Only a commit publishes
-outcomes. Discard releases snapshots and event blocks from the tail back to
+outcomes. To support retries, each pending block keeps the signed hashes,
+nondeterministic data and batch layout needed to reconstruct its reply.
+Discard releases snapshots and event blocks from the tail back to
 the fork point and restores the affected accounts to the ready set.
 
 **Database.** Each closed block has a materialized change set. On first use
@@ -99,26 +103,28 @@ layers in the same service. Each layer holds the local block ID, parent ID,
 height and the auth rows or tombstones written by that block. Siblings at
 the same height can authorize different signers.
 
-1. At **proposal close**, the DB sends the layer directly to each auth
-   subscriber in bounded chunks. An empty layer still records the parent
-   link. The DB waits for acknowledgments before returning the proposal
-   close result. The scheduler receives only the changed addresses and
-   counts pending writes to each address across its deque.
+1. At **proposal close**, the DB queues a background send to each auth
+   subscriber. The close reply contains the changed addresses and can
+   return before the first chunk arrives at auth. An empty layer still
+   records the parent link. The scheduler counts pending writes to each
+   address across its deque.
 2. Before execution the scheduler sends `hog_auth` only the signed
    transactions affected by pending writes, along with the committed tip
-   ID and immediate parent ID. Expired checks on accounts with no pending
+   height, tip ID and immediate parent ID. Expired checks with no pending
    writes use the ordinary committed path. Unaffected transactions with
    current checks need no verification RPC.
-3. `hog_auth` walks the parent links to the specified tip and checks the
-   heights against its committed watermark. It pins complete layers while
-   verifying and takes the newest write per account. Only a tombstone
-   proves absence for a standalone pubkey claim. A missing row, broken
-   chain, incomplete layer or failed RPC aborts the proposal. A bad
-   signature defers that transaction because a different branch may
+3. `hog_auth` waits for the requested committed height and every layer
+   between the tip and parent. It pins this path and uses the newest write
+   per account. Only a tombstone proves absence for a standalone pubkey
+   claim. A stale tip, broken path, missing row, timeout (five seconds by
+   default), failed RPC or partial reply aborts the proposal. A bad
+   signature defers just that transaction because another branch may
    accept it. Speculative checks issue **zero DB reads**.
 4. At **discard**, the DB tells auth to drop the named layer and its
-   descendants. The scheduler removes those blocks' address counts.
-   An earlier pending write to the same account keeps it marked.
+   descendants. Auth remembers discarded IDs until their height commits
+   so a late chunk cannot restore them. The scheduler removes the
+   discarded blocks' address counts. An earlier pending write to the
+   same account keeps it marked.
 5. At **commit**, the normal subscriber stream delivers the winning rows
    again. Only this stream advances admission. Auth releases layers at
    or below that height. A surviving child now reaches the new committed
@@ -142,10 +148,12 @@ excludes temporary verification batches, scheduling scratch space and
 the transaction cache. Bucket capacity can outlive a burst of writes.
 
 Each auth subscriber retains one copy of each pending auth write plus
-the layer headers. A lookup can traverse K layers. The tradeoff for
-removing per-batch DB reads is an acknowledged push at proposal close,
-including a small metadata call on an unchanged block. The prototype
-sends the chunks in order and waits for each subscriber in turn.
+the layer headers. A lookup can traverse K layers. The DB sends each
+block's chunks in order per subscriber, waiting for replies in the
+background. Subscribers and blocks progress independently. If delivery
+fails, the DB tries to discard that layer at the affected subscriber.
+The scheduler can still extend the chain with unrelated accounts.
+A verification that needs the missing layer must fail closed.
 
 A transaction signed only by a newly installed key must still wait for that
 key to commit before admission. Letting it in earlier would require branch
@@ -156,20 +164,20 @@ hash, network and effective auth row, including the absence case.
 
 ## Wire and production work
 
-The coordinator and consensus formats are unchanged. Three hogd-local
-RPC programs in [snapshot_auth.x](../hogd/xdr/snapshot_auth.x) share the
-existing service connections. Run matching builds of the scheduler, auth
-server and DB. The shared protocol repository does not advertise these
-extensions.
+The coordinator and consensus formats are unchanged. Four new procedures
+use the existing connections in [db_sched.x](../protocol/db_sched.x) and
+[auth_rpc.x](../protocol/auth_rpc.x). Run matching builds of the scheduler,
+auth server and DB for speculative production. The ordinary close and
+committed auth paths remain available to existing callers.
 
 | Interface | Prototype behavior | Production change |
 | --- | --- | --- |
 | Scheduler proposal and discard | Extend the local tail or truncate a nominated suffix by ID | Advertise support and depth limits. Add a way to enumerate or reset pending work after a coordinator reconnect. |
 | DB snapshot lifecycle | Open on a closed parent, commit direct children, invalidate losing subtrees | Specify snapshot leases and memory limits. Tie a closed parent to its full consensus value or digest. |
 | Executor `get_db_tip` | The child ID selects an execution view. For uncommitted parents only identity, height, long hash and immutable network fields are supplied. | Give execution a dedicated parent context or register the full value at close. Do not use the partial value for consensus hashing. |
-| Scheduler to DB | `close_snapshot_with_auth(id)` returns the normal close result and the addresses written by this block. An oversized reply fails the proposal. | Stream large change lists and negotiate limits. |
-| Scheduler to auth | `verify_snapshot_transactions({tip, parent}, txs)` checks the affected subset in batches. | Register the extension in the shared protocol and negotiate support. |
-| DB to auth | `stage_snapshot_auth(id, parent, chunk)` pushes tentative writes. `discard_snapshot_auth(id)` releases a subtree. | Replay pending layers after reconnect or discard and rebuild the branch. Bound the memory and latency of stalled subscribers. |
+| Scheduler to DB | `dbsched_close_snapshot_with_auth(id)` returns the normal close result and the addresses written by this block. An oversized reply fails the proposal. | Stream large change lists and negotiate limits. |
+| Scheduler to auth | `authmempool_verify_snapshot_transactions({tip, parent, tip_height}, txs)` checks the affected subset in batches. | Negotiate support before enabling speculative verification. |
+| DB to auth | `authdb_stage_snapshot_auth(id, parent, chunk)` pushes tentative writes. `authdb_discard_snapshot_auth(id, height)` releases a subtree. | Replay pending layers after reconnect or discard and rebuild the branch. Bound the memory and latency of stalled subscribers. |
 | Peer validation | Peers replay once the parent commits | Carry a stable parent value hash across nodes, resolve it to a local snapshot and authenticate repair traffic against that branch before validating ahead. |
 
 The scheduler uses committed balances and age priorities to select work.
@@ -191,7 +199,7 @@ After the normal test build, run these filters from the repository root.
 
 ```sh
 build/hogd/hog_mempool/test/mempool_test \
-  --gtest_filter='Mempool.ProducesThree*:Mempool.DiscardSuffix*:Mempool.*Speculative*:Mempool.FailedParent*:Mempool.CommittedChange*'
+  --gtest_filter='Mempool.Repropose*:Mempool.ProducesThree*:Mempool.DiscardSuffix*:Mempool.*Speculative*:Mempool.FailedParent*:Mempool.CommittedChange*'
 build/hogd/hog_auth/hog_auth_test \
   --gtest_filter='AuthVerifyTest.Snapshot*'
 build/hogd/hog_db/hog_db_test \
@@ -199,12 +207,15 @@ build/hogd/hog_db/hog_db_test \
 ```
 
 The three-height test checks both published tips before the first commit,
-tries an out-of-order commit and extends the tail as the front advances.
+retries the exact requests, tries an out-of-order commit and extends the
+tail as the front advances.
 It runs each proposal again through validation on the committed parent
 and compares the **whole header**, including the storage hash. The tests count
 transactions sent to the auth service, including zero speculative checks
-on an unchanged chain. They also exercise a real threshold increase,
-rollback, stale reads and a weaker alternate signing of a reserved body.
+on an unchanged chain. One test withholds tentative key delivery while
+an unrelated child closes. A grandchild needs the pending threshold and
+must wait. Other cases cover a truncated auth reply, rollback, stale reads
+and a weaker alternate signing of a reserved body.
 The auth tests exercise two sibling key rotations, incomplete transfers,
 explicit deletion, missing parents and promotion with zero DB lookups.
 The DB test forks two parents at the same height and compares their

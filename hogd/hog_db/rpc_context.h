@@ -19,9 +19,11 @@
 #include <unordered_map>
 #include <utility>
 
+#include "db_sched.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
+#include "hogd/base/types.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
@@ -116,9 +118,14 @@ public:
     return auth_change_subscription_manager_;
   }
 
-  // RAMDB sync excludes other writes. Suspend age writers so the same RPC
-  // connection can still serve the next proposal while a commit syncs.
-  x23::CoroLock &ramdb_write_pass_lock() { return ramdb_write_pass_lock_; }
+  BackgroundCommitWorker &background_commit_worker()
+  {
+    return background_commit_worker_;
+  }
+
+  x23::Async<void> acquire_commit_pass(x23::CoroGuard &pass);
+  x23::Async<HogDbStatus<void>>
+  write_native_token_ages(NativeTokenAgeBatch ages);
 
   // Get the committed block height, when exact synchronization with DbTip is
   // not required. current_committed_height_ is updated when a block is
@@ -202,8 +209,7 @@ public:
   HogDbStatus<void> update_dbtip(BlockTXID bid, ConsensusValue value,
                                  const StorageLongHash &db_hash);
 
-  // Executor reads use the state before this block's writes. Scheduler
-  // auth reads use the state after a closed parent's writes.
+  // Executor reads use the state before this block's writes.
   std::shared_ptr<HogDbDAO> snapshot_db(BlockTXID bid);
   struct ClosedView {
     BlockHeight height;
@@ -211,24 +217,30 @@ public:
   };
   std::optional<ClosedView> closed_view(BlockTXID bid);
   std::optional<DbTip> execution_parent(BlockTXID bid);
-  void invalidate_subtree(BlockTXID bid);
+  // Returns whether there is staged auth state to discard.
+  bool invalidate_subtree(BlockTXID bid);
 
-  void cache_db_hash(BlockTXID bid, const StorageLongHash &db_hash)
+  // The presence of the hash makes a block eligible for children and commit.
+  bool finish_close(BlockTXID bid, const StorageLongHash &hash,
+                    bool staged_auth)
   {
     std::scoped_lock g(lock_);
-    db_hashes_[bid] = db_hash;
+    auto it = block_txes_.find(bid);
+    if (it == block_txes_.end() || it->second.get().is_invalidated())
+      return false;
+    return closed_blocks_.emplace(bid, ClosedBlock{hash, staged_auth}).second;
   }
 
-  std::optional<StorageLongHash> take_db_hash(BlockTXID bid)
+  // Children can still close against this hash while apply is in progress.
+  // Keep it until the tip is published and the BlockTX is removed.
+  std::optional<StorageLongHash> closed_db_hash(BlockTXID bid)
   {
     std::scoped_lock g(lock_);
-    auto it = db_hashes_.find(bid);
-    if (it == db_hashes_.end()) {
+    auto it = closed_blocks_.find(bid);
+    if (it == closed_blocks_.end()) {
       return std::nullopt;
     }
-    StorageLongHash out = it->second;
-    db_hashes_.erase(it);
-    return out;
+    return it->second.hash;
   }
 
   const auto &get_sched_db_client() { return sched_db_client_; }
@@ -323,8 +335,11 @@ private:
   const ShardIdentity shard_identity_{kSingleShardIdentity};
   // protects block_txes_.
   std::mutex lock_;
-  // see ramdb_write_pass_lock().
+  // RAMDB sync excludes all writes. Only one age RPC at a time can
+  // contend for a write pass, preserving order across its yields.
   x23::CoroLock ramdb_write_pass_lock_;
+  x23::CoroLock age_writers_;
+  std::atomic<size_t> waiting_commits_{0};
   std::atomic<bool> commit_publishing_{false};
 
   // Bumped and broadcast by finish_commit_publication() so
@@ -340,12 +355,16 @@ private:
   std::unordered_map<BlockTXID, PerThreadARC<BlockTX>> block_txes_;
   // used to reduce contention in get_block_tx(), which is called often.
   PerThreadARCCache<BlockTXID, BlockTX> block_tx_cache_;
-  // closed snapshot hashes waiting for commit.
+  struct ClosedBlock {
+    StorageLongHash hash;
+    bool staged_auth;
+  };
+  // Closed snapshots waiting for commit.
   // Declared (with lock_, block_txes_, and block_tx_cache_) before
   // invoke_txes_: destroying an InvokeTX can garbage collect an abandoned
   // block through remove_shutdown_block_tx(), which touches all of them, so
   // they must outlive invoke_txes_ during ~RPCContext().
-  std::map<BlockTXID, StorageLongHash> db_hashes_;
+  std::map<BlockTXID, ClosedBlock> closed_blocks_;
   // pending invocation transactions.
   SynchronizedMap<InvokeTxKey, InvokeTX, InvokeTxKey::Hash> invoke_txes_;
 

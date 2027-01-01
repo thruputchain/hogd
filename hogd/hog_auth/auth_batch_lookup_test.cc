@@ -33,6 +33,7 @@
 #include "x23/corosync.h"
 #include "x23/serialize.h"
 #include "x23/sockio.h"
+#include "x23/vec.h"
 #include "x23/x23.h"
 
 namespace hogd {
@@ -95,7 +96,7 @@ public:
     }
     progress_.notify_all();
     if (fail) {
-      throw std::runtime_error("injected DB auth RPC failure");
+      X23_THROW_OR_ABORT(std::runtime_error("injected DB auth RPC failure"));
     }
     co_return result;
   }
@@ -328,6 +329,7 @@ TEST_F(AuthBatchLookupTest, OverlapsBoundedLookupsAndPreservesReplyOrder)
   EXPECT_EQ(std::ranges::count(batch_sizes, 3U), 1);
 }
 
+#ifdef __cpp_exceptions
 TEST_F(AuthBatchLookupTest, RpcFailureDoesNotDiscardOtherBatches)
 {
   constexpr size_t kBatchSize = DBAuthClient::kMaxLookupBatchSize;
@@ -351,6 +353,7 @@ TEST_F(AuthBatchLookupTest, RpcFailureDoesNotDiscardOtherBatches)
   // Only the failed batch needs another DB lookup.
   EXPECT_EQ(db().calls().second, (std::vector<size_t>(4, kBatchSize)));
 }
+#endif // __cpp_exceptions
 
 TEST_F(AuthBatchLookupTest, ClosedConnectionReturnsInternalErrors)
 {

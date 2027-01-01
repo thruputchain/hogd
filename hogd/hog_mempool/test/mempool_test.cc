@@ -101,7 +101,7 @@
 #include "x23/async.h"
 #include "x23/cleanup.h"
 #include "x23/corosync.h"
-#include "x23/rpc_common.h"
+#include "x23/rpc_common.h" // NOLINT(misc-include-cleaner)
 #include "x23/serialize.h"
 #include "x23/tests/death_test.h"
 #include "x23/vec.h"
@@ -976,6 +976,7 @@ TEST(MempoolAuthRpc, UnregisterDrainsAdmittedCallbacks)
   unregister_thread.join();
 }
 
+#ifdef __cpp_exceptions
 TEST(MempoolAuthRpc, UnregisterDrainsThrowingCallback)
 {
   MempoolAuthRpc auth_rpc;
@@ -1001,6 +1002,7 @@ TEST(MempoolAuthRpc, UnregisterDrainsThrowingCallback)
             std::future_status::ready);
   unregister_thread.join();
 }
+#endif // __cpp_exceptions
 
 // The auth server forwards consecutive heights concurrently, so a height can
 // reach the coordinator before the previous one has been applied. It waits
@@ -1601,6 +1603,60 @@ TEST(Mempool, Propose)
   }
 }
 
+TEST(Mempool, ReproposeReturnsPendingBlock)
+{
+  MempoolTestInfra server;
+  auto &coord = server.mempool_coord_rpc();
+  fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
+  // Enough transactions that the reply's batches have several segments.
+  const SignedTransactionBatch txs = generate_unsigned_txs(fib_client, kNumTxs);
+  coord.schedulercoord_submit_vetted({}, t_to_parallel_batch(txs)())();
+  const DbTip parent = coord.schedcoord_get_tip()().db_tip();
+  ProposalContext context{.block_timepoint =
+                              parent.value.proposal_header.block_timepoint + 1};
+  const auto first = propose_block(server, parent, context);
+  ASSERT_EQ(first.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  ASSERT_GT(first.proposed_block().txs.segment_tokens.size(), 1UL);
+
+  // The next event open must still be pending after all of the retries.
+  server.event_aggregator().fail_next_open_block();
+  EXPECT_EQ(propose_block(server, parent, context), first);
+  // Only the identical request is replayed: a new timepoint is rejected.
+  ProposalContext later = context;
+  ++later.block_timepoint;
+  EXPECT_EQ(coord.schedulercoord_propose_block(parent.id, later)().outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
+  EXPECT_EQ(coord.schedulercoord_propose_block(0, context)().outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
+  context.protocol = 1;
+  EXPECT_EQ(coord.schedulercoord_propose_block(parent.id, context)().outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
+  context.protocol = 0;
+  // Peers fetch missing block data from the header's proposer, so a retry
+  // naming another proposer must not get this block.
+  ProposalContext other_proposer = context;
+  other_proposer.proposer[0] ^= 1;
+  ASSERT_NE(other_proposer.proposer, context.proposer);
+  EXPECT_EQ(
+      coord.schedulercoord_propose_block(parent.id, other_proposer)().outcome(),
+      SchedulerProposalOutcome::SchedulerProposalError);
+  const auto retry = propose_block(server, parent, context);
+  ASSERT_EQ(retry, first);
+  ASSERT_EQ(commit_block(server, parent, retry.proposed_block()),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+
+  const DbTip next_parent = coord.schedcoord_get_tip()().db_tip();
+  ASSERT_EQ(next_parent.id, first.proposed_block().block_id);
+  EXPECT_EQ(propose_block(server, next_parent, context).outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
+  const auto fresh = propose_block(server, next_parent, context);
+  ASSERT_EQ(fresh.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_NE(fresh.proposed_block().block_id, first.proposed_block().block_id);
+  EXPECT_EQ(fresh.proposed_block().proposal.header.block_timepoint,
+            context.block_timepoint);
+  EXPECT_TRUE(fresh.proposed_block().txs.xdr.empty());
+}
+
 TEST(Mempool, NominateBatch)
 {
   fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
@@ -1645,6 +1701,7 @@ TEST(Mempool, NominateBatch)
   }
 }
 
+#ifdef __cpp_exceptions
 TEST(Mempool, ProposalExceptionRollsBackPendingNomination)
 {
   fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
@@ -1673,6 +1730,7 @@ TEST(Mempool, ProposalExceptionRollsBackPendingNomination)
                                   kNoBatchSizeLimit)());
   EXPECT_EQ(proposed_txs, txs);
 }
+#endif // __cpp_exceptions
 
 TEST(Mempool, ProposalRecoversAfterInitializeBlockFailure)
 {
@@ -3764,6 +3822,10 @@ TEST(Mempool, RejectsABlockWhoseTimepointPrecedesTheTip)
                     ProposalContext{.block_timepoint = kTipTimepoint});
   ASSERT_EQ(equal_timepoint.outcome(),
             SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_EQ(propose_block(server, tip,
+                          ProposalContext{.block_timepoint = kTipTimepoint - 1})
+                .outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
   // Commit the nomination.
   ASSERT_EQ(commit_block(server, tip, equal_timepoint.proposed_block()),
             SchedulerCommitOutcome::SchedulerCommitOK);
@@ -5410,6 +5472,7 @@ TEST(Mempool, RestartRejectsDatabaseFromAnotherNetwork)
               MempoolTestInfra::kNetworkHash);
   }
 
+#ifdef __cpp_exceptions
   // Restart over the same database as another network. The mempool rejects
   // the coordinator intro that recovers the tip, which fails startup.
   const MempoolTestInfra::Options other_network_options{
@@ -5419,6 +5482,7 @@ TEST(Mempool, RestartRejectsDatabaseFromAnotherNetwork)
   EXPECT_THROW(
       { MempoolTestInfra rejected(other_network_options); },
       x23::XdrCallFailed);
+#endif // __cpp_exceptions
 
   // Restarting as the network that produced the database recovers its tip.
   MempoolTestInfra restarted(
@@ -5452,7 +5516,7 @@ public:
       co_await released_.wait(false);
     }
     if (fail_next_.exchange(false)) {
-      throw std::runtime_error("injected tip recovery failure");
+      X23_THROW_OR_ABORT(std::runtime_error("injected tip recovery failure"));
     }
     co_return HogDbSchedRpc::dbsched_get_tip();
   }
@@ -5645,6 +5709,7 @@ TEST(Mempool, DuplicateIntroReportsNoGenesisBlockForEmptyDatabase)
             SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
 }
 
+#ifdef __cpp_exceptions
 TEST(Mempool, DuplicateIntroTakesOverAfterFailedRecovery)
 {
   MempoolTestInfra server(/*skip_genesis_block=*/true);
@@ -5655,6 +5720,7 @@ TEST(Mempool, DuplicateIntroTakesOverAfterFailedRecovery)
   EXPECT_EQ(retry.get(),
             CoordinatorRegistrationOutcome::CoordinatorRegistrationOK);
 }
+#endif // __cpp_exceptions
 
 TEST(Mempool, GetTipDuringIntroWaitsForRecoveredTip)
 {
@@ -5677,6 +5743,7 @@ TEST(Mempool, GetTipDuringIntroWaitsForRecoveredTip)
   EXPECT_EQ(tip.db_tip().value.proposal_header.block_height, 0);
 }
 
+#ifdef __cpp_exceptions
 TEST(Mempool, GetTipDuringIntroIsAnsweredWhenRecoveryFails)
 {
   MempoolTestInfra server(/*skip_genesis_block=*/true);
@@ -5687,6 +5754,7 @@ TEST(Mempool, GetTipDuringIntroIsAnsweredWhenRecoveryFails)
   EXPECT_EQ(tip.get().outcome(),
             SchedulerGetTipOutcome::SchedulerGetTipNoGenesisBlock);
 }
+#endif // __cpp_exceptions
 
 TEST(Mempool, GenesisLoadGatewayGetTipDataRace)
 {
@@ -6374,6 +6442,11 @@ TEST(Mempool, ProducesThreeNonemptyHeightsBeforeAnyCommit)
       propose_block(server, parents[3], {.block_timepoint = 11}).outcome(),
       SchedulerProposalOutcome::SchedulerProposalError);
   for (size_t i = 0; i < blocks.size(); ++i) {
+    // The same request replays the same bytes even with descendants pending.
+    const auto retry = client.schedulercoord_propose_block(
+        parents[i].id, ProposalContext{.block_timepoint = 10 + i})();
+    ASSERT_EQ(retry.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+    EXPECT_EQ(retry.proposed_block(), blocks[i]);
     // Re-execution on the now committed parent must give the same header,
     // including storage, events and the replay cache, as speculative execution.
     auto replay = validate_block(rpc, parents[i].id, blocks[i].proposal);
@@ -6490,36 +6563,79 @@ TEST(Mempool, FailedParentAuthLookupKeepsParentAndRestoresChild)
   auto root = propose_block(server, base);
   ASSERT_EQ(root.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
   const BlockID id = root.proposed_block().block_id;
-  const auto account = MempoolTestInfra::kAccountAddresses[0];
   rpc.schedulercoord_submit_unvetted(
       t_to_parallel_batch(SignedTransactionBatch{txs[1], txs[2]})())();
   ASSERT_EQ(rpc.scheduler()->size(), 2UL);
 
-  // Simulate loss of the tentative layer. The committed key would let
-  // both signings through, so even a partial proposal would be wrong.
-  server.auth_server().discard_snapshot_auth(id);
+  // A partial reply must fail the whole proposal and preserve both signings.
+  server.auth_checks().truncate_next_reply = true;
   auto failed = rpc.schedulercoord_propose_block(id, {})();
   EXPECT_EQ(failed.outcome(), SchedulerProposalOutcome::SchedulerProposalError);
   EXPECT_EQ(rpc.scheduler()->size(), 2UL);
   EXPECT_EQ(server.db_context().get_tip().id, base.id);
 
-  auto parent = server.db_context().closed_view(id);
-  ASSERT_TRUE(parent);
-  auto row = parent->db->read_address_auth_data(account);
-  ASSERT_TRUE(row);
-  ASSERT_TRUE(server.auth_server().stage_snapshot_auth(
-      id, base.id,
-      KeyChangeChunk{.height = parent->height,
-                     .chunk_count = 1,
-                     .changes = {{account, x23::Ptr<AddressAuthData>(*row)}}}));
   auto retry = rpc.schedulercoord_propose_block(id, {})();
   ASSERT_EQ(retry.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
   EXPECT_EQ(nominated_hashes(retry.proposed_block().proposal),
             SignedTransactionHashBatch{sha256(txs[2])});
   rpc.schedulercoord_discard_block(id)();
   const auto stale = server.auth_server().verify_snapshot_transactions(
-      {.tip = base.id, .parent = id}, std::span(&txs[2], 1))();
+      base.value.proposal_header.block_height, base.id, id,
+      std::span(&txs[2], 1))();
   EXPECT_EQ(stale, AuthErrorCodeBatch{AuthErrorCode::kAuthInternal});
+}
+
+TEST(Mempool, SpeculativeAuthWaitsOnlyForAffectedAccounts)
+{
+  MempoolTestInfra server;
+  auto &rpc = server.mempool_coord_rpc();
+  const auto txs = threshold_change_txs(server);
+  const auto base = rpc.schedcoord_get_tip()().db_tip();
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+
+  // Withhold the new signing threshold through two successful closes.
+  auto &paused = server.pause_snapshot_delivery();
+  paused.store(true);
+  auto ready = std::async(std::launch::async, [&] {
+    auto root = propose_block(server, base);
+    if (root.outcome() != SchedulerProposalOutcome::SchedulerProposalOK)
+      return root;
+    fib_client_t other(MempoolTestInfra::kAccountAddresses[1]);
+    rpc.schedulercoord_submit_unvetted(
+        t_to_parallel_batch(generate_unsigned_txs(other, 1))())();
+    return rpc.schedulercoord_propose_block(root.proposed_block().block_id,
+                                            {})();
+  });
+  auto resume = [&] {
+    paused.store(false);
+    paused.broadcast(&default_threadpool());
+  };
+  x23::Defer release(resume);
+  ASSERT_EQ(ready.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto child = ready.get();
+  ASSERT_EQ(child.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_EQ(nominated_hashes(child.proposed_block().proposal).size(), 1UL);
+  EXPECT_EQ(server.auth_checks().speculative.load(), 0UL);
+
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[1], txs[2]})())();
+  auto pending = std::async(std::launch::async, [&] {
+    return rpc.schedulercoord_propose_block(child.proposed_block().block_id,
+                                            {})();
+  });
+  EXPECT_TRUE(server.auth_checks().snapshot_requests.try_acquire_for(
+      std::chrono::seconds(3)));
+  EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
+  resume();
+  release.release();
+  const auto result = pending.get();
+  ASSERT_EQ(result.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_EQ(nominated_hashes(result.proposed_block().proposal),
+            SignedTransactionHashBatch{sha256(txs[2])});
+  EXPECT_EQ(server.auth_checks().speculative.load(), 2UL);
+  EXPECT_EQ(server.db_context().get_tip().id, base.id);
 }
 
 TEST(Mempool, SpeculativeAuthUsesClosedParentAndRollsBack)
