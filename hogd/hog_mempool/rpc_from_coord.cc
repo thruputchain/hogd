@@ -3013,14 +3013,22 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
 
   // Wait for the pending age update and the DB commit before allowing
   // the scheduler to apply the published transfer deltas.
-  auto release_native_token_age_node =
-      commit_dag.async<void>("release pending native-token age update",
-                             commit_dag.after(scheduler_update_node,
-                                              commit_block_node),
-                             [native_token_age_guard]() -> x23::Async<void> {
-                               (*native_token_age_guard).reset();
-                               co_return;
-                             });
+  auto release_native_token_age_node = commit_dag.async<void>(
+      "release pending native-token age update",
+      commit_dag.after(scheduler_update_node, commit_block_node),
+      [&, native_token_age_guard]() -> x23::Async<void> {
+        if (!invalid_consensus_value && scheduler_->persistent_ages() &&
+            !age_store_config_.sync_every_block) {
+          const auto &result = commit_block_node.get();
+          CHECK_EQ(result.db.result(), DbSchedResult::DbSchedResultOK);
+          CHECK_EQ(result.event_commit, RPCError::kRPCNone);
+          scheduler_->queue_age_checkpoint(
+              commit_plan.committed_cache->db_tip.value,
+              *native_token_age_guard);
+        }
+        (*native_token_age_guard).reset();
+        co_return;
+      });
 
   commit_dag.async<void>(
       "finalize commit",
@@ -3037,7 +3045,8 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         // before clearing the caches because [committed_cache] may point into
         // [validated_block_cache_].
         CHECK_PTR(commit_plan.committed_cache);
-        if (scheduler_->persistent_ages()) {
+        if (scheduler_->persistent_ages() &&
+            age_store_config_.sync_every_block) {
           // The DB reports balance deltas asynchronously. The age guard was
           // released above so that callback can finish before we sync.
           const auto &tip = commit_plan.committed_cache->db_tip.value;

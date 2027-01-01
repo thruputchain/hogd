@@ -144,8 +144,10 @@ $CONTROL_CLI hog9 $CI_CONTROL_PORT expect_running
 $CONTROL_CLI hog11 $CI_CONTROL_PORT expect_running
 
 echo 'launch mempool'
+mkdir -p "$WORK_ROOT/scheduler"
 set +e
 timeout 180s ./$BUILD_DIR/hogd/hog_mempool/hog-mempool \
+  --age-db-path "$WORK_ROOT/scheduler" \
   --bind-ip "$(hog_ip hog10)" \
   --metrics-port "$MEMPOOL_HTTP_PORT" \
   --network-hash 11111111111111111111111111111112 \

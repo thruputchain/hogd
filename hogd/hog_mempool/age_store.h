@@ -18,6 +18,7 @@ class Database;
 struct AgeStoreConfig {
   std::string path;
   size_t capacity_bytes = 1ULL << 30;
+  bool sync_every_block = false;
 };
 
 // One writer per scheduler directory. Stage live ages during commit and sync

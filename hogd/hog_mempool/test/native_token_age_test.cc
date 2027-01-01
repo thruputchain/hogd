@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,8 @@
 #include "sched_gateway.hh"
 #include "transaction.hh"
 #include "types.hh"
+#include "x23/async.h"
+#include "x23/corosync.h"
 
 namespace hogd {
 namespace {
@@ -95,6 +98,85 @@ TEST(SchedulerAgeStoreTest, RecoversAllGroupsAndDiscardsUncheckpointedWrites)
   EXPECT_EQ(from_xdr(
                 age->num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled]),
             40U);
+}
+
+x23::Async<void>
+queue_tip(Scheduler &scheduler, const ConsensusValue &tip)
+{
+  x23::CoroGuard guard;
+  co_await guard(scheduler.pending_native_token_age_update_lock_);
+  scheduler.queue_age_checkpoint(tip, guard);
+}
+
+TEST(SchedulerAgeStoreTest, BackgroundWriterCoalescesAndDrainsOnShutdown)
+{
+  TmpDir dir;
+  const AgeStoreConfig config{.path = dir.directory(),
+                              .capacity_bytes = 64_MiB};
+  const ContractAddress account{1};
+  ConsensusValue tip{};
+  {
+    auto store = SchedulerAgeStore::open(config, tip);
+    ASSERT_TRUE(store.has_value()) << store.error();
+    const auto *reader = store->get();
+    Scheduler scheduler(0, std::move(*store));
+    for (BlockHeight height = 1; height <= 3; ++height) {
+      tip.proposal_header.block_height = height;
+      queue_tip(scheduler, tip)();
+      apply_delta(scheduler, account, height, 10);
+      scheduler.transfer_finished_.store(height);
+    }
+    ASSERT_TRUE(wait_for_condition(
+        [&] {
+          const auto row = reader->read(account);
+          return row &&
+                 from_xdr(
+                     row->num_native_tokens[kNativeTokenAgeGroupReceived]) ==
+                     30;
+        },
+        std::chrono::seconds(10)));
+
+    tip.proposal_header.block_height = 4;
+    queue_tip(scheduler, tip)();
+    apply_delta(scheduler, account, 4, -5);
+    scheduler.transfer_finished_.store(4);
+  }
+  auto store = SchedulerAgeStore::open(config, tip);
+  ASSERT_TRUE(store.has_value()) << store.error();
+  ASSERT_TRUE((*store)->recovered_tip());
+  const auto row = (*store)->read(account);
+  ASSERT_TRUE(row.has_value());
+  EXPECT_EQ(from_xdr(row->num_native_tokens[kNativeTokenAgeGroupReceived]),
+            25U);
+}
+
+TEST(SchedulerAgeStoreTest, BackgroundWriterSkipsIncompleteTransferPass)
+{
+  TmpDir dir;
+  const AgeStoreConfig config{.path = dir.directory(),
+                              .capacity_bytes = 64_MiB};
+  const ContractAddress account{1};
+  ConsensusValue tip{};
+  {
+    auto store = SchedulerAgeStore::open(config, tip);
+    ASSERT_TRUE(store.has_value()) << store.error();
+    Scheduler scheduler(0, std::move(*store));
+    apply_delta(scheduler, account, 0, 100);
+    scheduler.checkpoint_ages(tip)();
+    scheduler.transfer_finished_.store(0);
+    ConsensusValue next = tip;
+    next.proposal_header.block_height = 1;
+    queue_tip(scheduler, next)();
+    apply_delta(scheduler, account, 1, 20);
+    // Exit before the callback marks the transfer pass complete.
+  }
+  auto store = SchedulerAgeStore::open(config, tip);
+  ASSERT_TRUE(store.has_value()) << store.error();
+  ASSERT_TRUE((*store)->recovered_tip());
+  const auto row = (*store)->read(account);
+  ASSERT_TRUE(row.has_value());
+  EXPECT_EQ(from_xdr(row->num_native_tokens[kNativeTokenAgeGroupReceived]),
+            100U);
 }
 
 TEST(SchedulerAgeStoreTest, MismatchedTipReplacesRowsOnlyAfterCompleteRebuild)

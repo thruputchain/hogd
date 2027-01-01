@@ -163,7 +163,8 @@ print_usage(char *argv[])
 {
   std::println(
       "usage: {} --bind-ip <ip> --num-db-shards <n> --num-exec-shards <n> "
-      "--network-hash <base58> [--age-db-path <path> [--age-db-bytes <bytes>]] "
+      "--network-hash <base58> [--age-db-path <path> [--age-db-bytes <bytes>] "
+      "[--age-db-sync-every-block]] "
       "[--db-port <port>] [--event-port <port>] "
       "[--executor-port <port>] [--auth-port <port>] "
       "[--coordinator-port <port>] [--gateway-port <port>] "
@@ -213,6 +214,10 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
+    if (arg == "--age-db-sync-every-block") {
+      age_store.sync_every_block = true;
+      continue;
+    }
     if (arg == "--age-db-path" && i + 1 < argc) {
       age_store.path = argv[++i];
       if (age_store.path.empty()) {
@@ -291,8 +296,11 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     usage(argv);
   }
 
+  if (age_store.path.empty() && (age_db_bytes || age_store.sync_every_block)) {
+    usage(argv);
+  }
   if (age_db_bytes) {
-    if (age_store.path.empty() || *age_db_bytes == 0) {
+    if (*age_db_bytes == 0) {
       usage(argv);
     }
     age_store.capacity_bytes = *age_db_bytes;

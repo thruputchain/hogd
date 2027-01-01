@@ -6,7 +6,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -45,7 +47,10 @@ public:
   // Restore the committed balance set before admitting any transactions.
   void restore_balances(const DbBalancePage &page);
 
-  // The caller waits for all committed transfers before advancing the marker.
+  // Queue under the age guard before releasing the transfer callback.
+  void queue_age_checkpoint(const ConsensusValue &tip,
+                            const x23::CoroGuard &age_guard);
+  // Startup and synchronous mode wait for the checkpoint on the caller.
   bool persistent_ages() const { return age_store_ != nullptr; }
   x23::Async<void> checkpoint_ages(const ConsensusValue &tip);
 
@@ -367,6 +372,7 @@ private:
 
   struct AccountState {
     NativeTokenAge native_token_age{};
+    bool age_dirty = false;
     std::map<TxKey, std::shared_ptr<TxValue>> txs;
   };
 
@@ -422,8 +428,18 @@ private:
       const std::unordered_set<ContractAddress, SipHash24Hasher> &accounts,
       const TxKey &lower_bound);
 
-  void process_transfers_helper(const Delta &delta,
-                                BlockHeight block_height) noexcept;
+  using DirtyAges = std::vector<AccountState *>;
+  void mark_dirty(AccountState &account, DirtyAges &dirty);
+  void process_transfers_helper(const Delta &delta, BlockHeight block_height,
+                                DirtyAges &dirty) noexcept;
+  struct AgeCheckpoint {
+    ConsensusValue tip;
+    std::vector<NativeTokenAge> rows;
+  };
+  x23::Async<std::optional<AgeCheckpoint>> take_age_checkpoint();
+  void flush_age_checkpoint();
+  void collect_dirty_ages(std::vector<NativeTokenAge> &rows);
+
   static bool apply_committed_tx_native_token_age(
       const SignedTransaction &tx, NativeTokenAge &native_token_age,
       uint128_t &native_tokens_spent_by_this_account, BlockHeight block_height);
@@ -508,6 +524,14 @@ private:
   // outcomes at that limit. Keyed hashing distributes transaction hashes.
   std::array<TransactionOutcomeShard, kTransactionOutcomeShards>
       transaction_outcome_shards_;
+
+  // Account nodes survive rehash and stay cached for the scheduler lifetime.
+  // List zero collects scheduling changes, the others belong to transfer
+  // chunks.
+  std::vector<DirtyAges> dirty_ages_{1};
+  std::optional<ConsensusValue> pending_age_tip_;
+  // Join before destroying the accounts, locks or RAMDB.
+  std::jthread age_writer_;
 };
 
 } // namespace hogd

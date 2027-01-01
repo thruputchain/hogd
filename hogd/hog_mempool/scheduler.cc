@@ -4,13 +4,18 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <iterator>
 #include <limits>
 #include <list>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <stop_token>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -128,11 +133,101 @@ Scheduler::checkpoint_ages(const ConsensusValue &tip)
 {
   if (age_store_) {
     co_await default_coropoll().pool_.bg();
-    // All live mutations (including the parallel transfer pass) hold this
-    // lock. RAMDB forbids a put racing with sync.
-    x23::CoroGuard guard;
-    co_await guard(global_lock_);
+    CHECK(!age_writer_.joinable());
+    std::vector<NativeTokenAge> rows;
+    {
+      x23::CoroGuard guard;
+      co_await guard(global_lock_);
+      collect_dirty_ages(rows);
+    }
+    for (const auto &row : rows) {
+      age_store_->stage(row);
+    }
     age_store_->checkpoint(tip);
+  }
+}
+
+void
+Scheduler::mark_dirty(AccountState &account, DirtyAges &dirty)
+{
+  if (age_store_ && !account.age_dirty) {
+    account.age_dirty = true;
+    dirty.push_back(&account);
+  }
+}
+
+void
+Scheduler::collect_dirty_ages(std::vector<NativeTokenAge> &rows)
+{
+  size_t count = 0;
+  for (const auto &list : dirty_ages_) {
+    count += list.size();
+  }
+  rows.reserve(count);
+  for (auto &list : dirty_ages_) {
+    for (auto *account : list) {
+      rows.push_back(account->native_token_age);
+      account->age_dirty = false;
+    }
+    list.clear();
+  }
+}
+
+x23::Async<std::optional<Scheduler::AgeCheckpoint>>
+Scheduler::take_age_checkpoint()
+{
+  x23::CoroGuard age_guard;
+  co_await age_guard(pending_native_token_age_update_lock_);
+  // A commit can have updated gas groups while the corresponding balance
+  // deltas are still on their way from HogDB.
+  if (!pending_age_tip_ || pending_age_tip_->proposal_header.block_height !=
+                               transfer_finished_.load()) {
+    age_guard.reset_no_yield(&default_threadpool());
+    co_return std::nullopt;
+  }
+  x23::CoroGuard global;
+  co_await global(global_lock_);
+  AgeCheckpoint batch{.tip = std::move(*pending_age_tip_)};
+  pending_age_tip_.reset();
+  collect_dirty_ages(batch.rows);
+  global.reset_no_yield(&default_threadpool());
+  age_guard.reset_no_yield(&default_threadpool());
+  co_return batch;
+}
+
+void
+Scheduler::flush_age_checkpoint()
+{
+  auto batch = take_age_checkpoint()();
+  if (batch) {
+    for (const auto &row : batch->rows) {
+      age_store_->stage(row);
+    }
+    age_store_->checkpoint(batch->tip);
+  }
+}
+
+void
+Scheduler::queue_age_checkpoint(const ConsensusValue &tip,
+                                const x23::CoroGuard &age_guard)
+{
+  CHECK(age_guard.lkp_ == &pending_native_token_age_update_lock_);
+  CHECK_PTR(age_store_.get());
+  pending_age_tip_ = tip;
+  if (!age_writer_.joinable()) {
+    age_writer_ = std::jthread([this](const std::stop_token &stop) {
+      std::mutex mutex;
+      std::condition_variable_any wakeup;
+      std::unique_lock lock(mutex);
+      while (!stop.stop_requested()) {
+        wakeup.wait_for(lock, stop, std::chrono::seconds(1),
+                        [] { return false; });
+        if (!stop.stop_requested()) {
+          flush_age_checkpoint();
+        }
+      }
+      flush_age_checkpoint();
+    });
   }
 }
 
@@ -183,9 +278,7 @@ Scheduler::commit_pending_nomination(BlockID block_id)
        pending_nomination_.native_token_ages) {
     auto [account_state, lock] = get_account_state(account);
     account_state->native_token_age = native_token_age;
-    if (age_store_) {
-      age_store_->stage(native_token_age);
-    }
+    mark_dirty(*account_state, dirty_ages_.front());
   }
   refresh_ready_accounts(pending_nomination_.touched_accounts);
   refresh_accounts_excluded_from_block();
@@ -288,9 +381,7 @@ Scheduler::apply_committed_block_native_token_ages(
 
     auto [account_state, lock] = get_account_state(account);
     account_state->native_token_age = native_token_age;
-    if (age_store_) {
-      age_store_->stage(native_token_age);
-    }
+    mark_dirty(*account_state, dirty_ages_.front());
     touched_accounts.insert(account);
   }
   refresh_ready_accounts(touched_accounts);
@@ -913,7 +1004,8 @@ Scheduler::cycle_groups(NativeTokenAge &current_averages)
 
 void
 Scheduler::process_transfers_helper(const Delta &delta,
-                                    BlockHeight block_height) noexcept
+                                    BlockHeight block_height,
+                                    DirtyAges &dirty) noexcept
 {
   const int128_t num_received = from_xdr(delta.native_token_delta);
   const ContractAddress &account = delta.address;
@@ -923,9 +1015,7 @@ Scheduler::process_transfers_helper(const Delta &delta,
     account_state = accounts_.emplace(account, lock);
     account_state->native_token_age.address = account;
     if (num_received == 0) {
-      if (age_store_) {
-        age_store_->stage(account_state->native_token_age);
-      }
+      mark_dirty(*account_state, dirty);
       return;
     }
   }
@@ -986,9 +1076,7 @@ Scheduler::process_transfers_helper(const Delta &delta,
   }
 
   account_state->native_token_age = new_averages;
-  if (age_store_) {
-    age_store_->stage(new_averages);
-  }
+  mark_dirty(*account_state, dirty);
 }
 
 bool
@@ -1071,16 +1159,21 @@ Scheduler::process_transfers(const BlockTransfers &transfers)
   co_await cg(global_lock_);
   std::vector<x23::Async<void>> handles;
   handles.reserve(chunks.size());
+  if (dirty_ages_.size() < chunks.size() + 1) {
+    dirty_ages_.resize(chunks.size() + 1);
+  }
+  size_t index = 0;
   for (const ChunkRange &chunk : chunks) {
     handles.push_back([](ChunkRange chunk, const BlockTransfers *transfers,
-                         Scheduler *scheduler) noexcept -> x23::Async<void> {
+                         Scheduler *scheduler,
+                         DirtyAges &dirty) noexcept -> x23::Async<void> {
       co_await default_coropoll().pool_.bg();
       for (size_t delta_idx = chunk.start; delta_idx < chunk.end; delta_idx++) {
         scheduler->process_transfers_helper(transfers->deltas[delta_idx],
-                                            transfers->block);
+                                            transfers->block, dirty);
       }
       co_return;
-    }(chunk, &transfers, this));
+    }(chunk, &transfers, this, dirty_ages_[++index]));
   }
   co_await AsyncJoin::all(handles);
 }

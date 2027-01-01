@@ -2509,6 +2509,7 @@ check_age_restart(bool persistent)
       ASSERT_EQ(empty.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
       ASSERT_EQ(commit_block(server, next.db_tip(), empty.proposed_block()),
                 SchedulerCommitOutcome::SchedulerCommitOK);
+      server.mempool_coord_rpc().wait_for_transfer_data(funded_height + 1)();
     }
     auto [cached_age, lock] =
         server.mempool_coord_rpc().scheduler()->get_cached_native_token_age(
