@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <ranges>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -916,6 +918,33 @@ TEST(ConcurrentMap, ValuesKeepStateInTheMapsArena)
           visited.fetch_add(1, std::memory_order_relaxed);
         });
     EXPECT_EQ(visited.load(), kEntries);
+  }
+}
+
+// A container with an ArenaAllocator keeps its elements in the arena.
+TEST(ConcurrentMap, ArenaAllocatorKeepsContainersInTheArena)
+{
+  ValueArena arena;
+  auto *before = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+  std::vector<int, ArenaAllocator<int>> values{ArenaAllocator<int>(&arena)};
+  std::unordered_map<int, int, std::hash<int>, std::equal_to<>,
+                     ArenaAllocator<std::pair<const int, int>>>
+      doubled{ArenaAllocator<std::pair<const int, int>>(&arena)};
+  for (int i = 0; i < 100; i++) {
+    values.push_back(i);
+    doubled.emplace(i, 2 * i);
+  }
+  auto *after = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+
+  auto in_arena = [&](const void *p) {
+    return static_cast<const std::byte *>(p) > before &&
+           static_cast<const std::byte *>(p) < after;
+  };
+  EXPECT_TRUE(in_arena(values.data()));
+  EXPECT_TRUE(in_arena(&*doubled.find(7)));
+  for (int i = 0; i < 100; i++) {
+    EXPECT_EQ(values[i], i);
+    EXPECT_EQ(doubled.at(i), 2 * i);
   }
 }
 

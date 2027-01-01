@@ -324,6 +324,11 @@ protected:
   int64_t snapshot_price() { return narrow(snapshot().first); }
 
   LockContext context() { return {&dao_, kHeight, key_, &kCostModel, nullptr}; }
+  // As BlockTX passes it to commit_change(): with the lock map's arena.
+  LockContext commit_context()
+  {
+    return {&dao_, kHeight, key_, &kCostModel, nullptr, &arena_};
+  }
 
   int64_t reserve(ItemLock &lock, const ItemChange &change)
   {
@@ -338,7 +343,7 @@ protected:
 
   int64_t commit(ItemLock &lock, const ItemChange &change)
   {
-    auto charged = lock.commit_change(change, context());
+    auto charged = lock.commit_change(change, commit_context());
     if (!charged.has_value()) {
       ADD_FAILURE() << "commit failed: " << std::format("{}", charged.error());
       return kRefused;
@@ -532,6 +537,7 @@ protected:
 
   HogDbDAO dao_;
   ItemKey key_ = make_item_key(make_address(0x4977), 1);
+  ValueArena arena_;
 };
 
 // Issue #4977. The observer commits first and finalizes the lock: the
@@ -869,7 +875,7 @@ TEST_F(RetrocausalQueueLockTest, SharedCommitRacingAnExclusiveCommit)
       }
       auto reserved = lock->try_atomic_change_lock(nullptr, &shared, context());
       CHECK(reserved.has_value());
-      auto charged = lock->commit_change(shared, context());
+      auto charged = lock->commit_change(shared, commit_context());
       CHECK(charged.has_value());
       shared_charged.store(narrow(*charged), std::memory_order_relaxed);
       waiting.store(false, std::memory_order_release);
@@ -900,7 +906,7 @@ TEST_F(RetrocausalQueueLockTest, SharedCommitRacingAnExclusiveCommit)
     target.store(&lock, std::memory_order_release);
     while (!waiting.load(std::memory_order_acquire)) {
     }
-    auto charged = lock.commit_change(inserted, context());
+    auto charged = lock.commit_change(inserted, commit_context());
     CHECK(charged.has_value());
     while (target.load(std::memory_order_acquire) != nullptr) {
     }

@@ -1,13 +1,18 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "hogd/base/types.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
@@ -40,21 +45,19 @@ inline constexpr uint64_t kRetrocausalQueueLiveEntriesHardCap =
 static_assert(kRetrocausalQueueLiveEntriesHardCap <=
               static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
 
-// Uses the process-wide random-keyed SipHash24 to defend against adversarial
-// hash collision attacks on entry_tracking_.
-struct QueueEntryHasher {
-  size_t operator()(const QueueEntry &entry) const
-  {
-    return SipHash24::get_default()(
-        std::as_bytes(std::span(entry.data(), entry.size())));
-  }
-};
-
 class RetrocausalQueueLock {
 public:
   using change_type = RetrocausalQueueIt;
 
-  RetrocausalQueueLock() = default;
+  // Committed entries go in [arena]; a pending lock has none.
+  explicit RetrocausalQueueLock(ValueArena *arena = nullptr)
+    : added_entries_(ArenaAllocator<EntryBytes>(arena)),
+      entry_tracking_(
+          ArenaAllocator<std::pair<const EntryBytes, EntryTracking>>(arena))
+  {}
+
+  static RetrocausalQueueLock *make_in(ValueArena &arena);
+  RetrocausalQueueLock *copy_into(ValueArena &arena) const;
 
   HogDbStatus<int128_t> try_atomic_change_lock(const change_type *before,
                                                const change_type *after,
@@ -102,11 +105,49 @@ public:
                                                bool keep_metadata = false);
 
 private:
+  // A queue entry's bytes, kept in the block's arena.
+  using EntryBytes = std::span<const std::byte>;
+
+  // Uses the process-wide random-keyed SipHash24 to defend against adversarial
+  // hash collision attacks on entry_tracking_.
+  struct EntryBytesHasher {
+    size_t operator()(EntryBytes bytes) const
+    {
+      return SipHash24::get_default()(bytes);
+    }
+  };
+  struct EntryBytesEqual {
+    bool operator()(EntryBytes a, EntryBytes b) const
+    {
+      return std::ranges::equal(a, b);
+    }
+  };
+
+  struct EntryTracking {
+    uint32_t insert_count = 0;
+    uint32_t consume_count = 0;
+    uint32_t observe_count = 0;
+  };
+
+  struct CommittedConsume {
+    RetrocausalQueuePastBlockConsumeDelta past_block_consume;
+    std::span<const EntryBytes> current_block_consumed;
+  };
+
+  static EntryBytes bytes_of(const QueueEntry &entry);
+  static QueueEntry to_entry(EntryBytes bytes);
+
+  // [entry]'s bytes in the arena and its tracking, inserting it if new. The
+  // tracking is null once too many distinct entries make the block invalid.
+  std::pair<EntryBytes, EntryTracking *>
+  track(EntryBytes entry, ValueArena &arena,
+        const std::unique_lock<x23::TestLock> & /*held*/);
+
   // Base metadata loaded from DAO at prepare_lock_contents time.
   // Contains consume_state (head), max_live_block_num (tail), live_entries.
   mutable std::atomic<RetrocausalQueueMetadata *> meta_;
   mutable std::optional<RetrocausalQueueMetadata> meta_cell_;
-  mutable std::mutex meta_init_mtx_;
+  mutable x23::TestLock meta_init_mtx_;
 
   // Set to true when get_meta() encounters a kTypeMismatch error, indicating
   // the key exists in the DAO as a different type (e.g. bytestring). Used by
@@ -126,8 +167,8 @@ private:
   // Used in commit_change to calculate the cost of the change and
   // stage all changes for writing. Not accessed concurrently, since
   // access is limited to commit_change and stage_committed_changes.
-  std::vector<QueueEntry> added_entries_;
-  std::optional<RetrocausalQueueConsumeDelta> consume_delta_;
+  std::vector<EntryBytes, ArenaAllocator<EntryBytes>> added_entries_;
+  std::optional<CommittedConsume> consume_delta_;
   // Change in entry count in the whole queue over the set of committed deltas.
   // This is used when calculating marginal storage costs for a committing delta
   // in commit_change.
@@ -135,27 +176,26 @@ private:
   // Set by the first commit_change on this lock, under mtx_.
   bool has_committed_{false};
 
-  struct EntryTracking {
-    uint32_t insert_count = 0;
-    uint32_t consume_count = 0;
-    uint32_t observe_count = 0;
-  };
-
   // Tracks per-entry insert, consume, and observe counts across all committed
   // TXs in the current block. insert_count and consume_count are summed across
   // TXs; observe_count is the max per-TX demand (consumes + observations),
   // since a consumed entry cannot also cover an observation within the same TX.
   // At block close, every entry must have insert_count >= consume_count and
   // insert_count >= observe_count.
-  std::unordered_map<QueueEntry, EntryTracking, QueueEntryHasher>
+  std::unordered_map<EntryBytes, EntryTracking, EntryBytesHasher,
+                     EntryBytesEqual,
+                     ArenaAllocator<std::pair<const EntryBytes, EntryTracking>>>
       entry_tracking_;
+  // A block commits at most kRetrocausalQueueBlockEntriesMaxLen inserts on a
+  // queue, so an entry past that many distinct ones has no insert to match.
+  bool too_many_tracked_entries_{false};
 
   // Returns true if any consumed current-block entry was not matched by an
   // insert, or any observed entry was never inserted. Called by
   // stage_committed_changes() at block close time.
   bool has_unmatched_entries() const;
 
-  mutable std::mutex mtx_;
+  mutable x23::TestLock mtx_;
 };
 
 static_assert(item_lock<RetrocausalQueueLock>);
