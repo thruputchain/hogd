@@ -203,27 +203,75 @@ TEST_F(NativeTokenAgeTest, FirstCreditIsAppliedOnce)
   EXPECT_EQ(next.average_ages[kNativeTokenAgeGroupReceived], 13);
 }
 
+void
+nominate_one_transaction(Scheduler &scheduler, const ContractAddress &account)
+{
+  SignedTransaction tx{};
+  tx.tx.invocation.invoked_address = account;
+  tx.tx.invocation.gas_limit = 40;
+  tx.tx.uniquifier.block_expiry_height = 20;
+  const auto outcomes = scheduler.add_txs({tx}, {sha256(tx.tx)})();
+  ASSERT_EQ(outcomes.size(), 1U);
+  ASSERT_EQ(outcomes.front(),
+            SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
+  scheduler.start_pending_nomination(1);
+  x23::XdrVec<TransactionHash> hashes;
+  SignedTransactionHashBatch signed_hashes;
+  x23::XdrVec<SignedTransaction> txs;
+  scheduler.schedule(1, hashes, signed_hashes, txs);
+  ASSERT_EQ(txs.size(), 1U);
+}
+
+TEST(SchedulerAgeStoreTest, RestartAfterLocalNomination)
+{
+  for (const bool commit : {false, true}) {
+    TmpDir dir;
+    const AgeStoreConfig config{.path = dir.directory(),
+                                .capacity_bytes = 64_MiB};
+    const ContractAddress account{2};
+    ConsensusValue tip{};
+    tip.proposal_header.block_height = 10;
+    NativeTokenAge expected{};
+    {
+      auto store = SchedulerAgeStore::open(config, tip);
+      ASSERT_TRUE(store.has_value()) << store.error();
+      Scheduler scheduler(10, std::move(*store));
+      DbBalancePage page{};
+      page.balances.push_back(
+          {.address = account, .amount = to_xdr(uint128_t{100})});
+      scheduler.restore_balances(page);
+      scheduler.checkpoint_ages(tip)();
+      ASSERT_NO_FATAL_FAILURE(nominate_one_transaction(scheduler, account));
+      if (commit) {
+        scheduler.commit_pending_nomination(1);
+      }
+      else {
+        scheduler.abandon_pending_nomination(1);
+      }
+      tip.proposal_header.block_height = 11;
+      scheduler.checkpoint_ages(tip)();
+      auto [age, lock] = scheduler.get_cached_native_token_age(account);
+      expected = *age;
+      EXPECT_EQ(
+          from_xdr(
+              expected.num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled]),
+          commit ? 40U : 0U);
+    }
+    auto store = SchedulerAgeStore::open(config, tip);
+    ASSERT_TRUE(store.has_value()) << store.error();
+    ASSERT_TRUE((*store)->recovered_tip());
+    EXPECT_EQ((*store)->read(account), expected);
+  }
+}
+
 TEST_F(NativeTokenAgeTest, AbandonDiscardsSpeculativeAges)
 {
   DbBalancePage page{};
   page.balances.push_back(
       {.address = account_, .amount = to_xdr(uint128_t{100})});
   scheduler_.restore_balances(page);
-  SignedTransaction tx{};
-  tx.tx.invocation.invoked_address = account_;
-  tx.tx.invocation.gas_limit = 40;
-  tx.tx.uniquifier.block_expiry_height = 20;
-  const auto outcomes = scheduler_.add_txs({tx}, {sha256(tx.tx)})();
-  ASSERT_EQ(outcomes.size(), 1U);
-  ASSERT_EQ(outcomes.front(),
-            SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   const auto before = age();
-  scheduler_.start_pending_nomination(1);
-  x23::XdrVec<TransactionHash> hashes;
-  SignedTransactionHashBatch signed_hashes;
-  x23::XdrVec<SignedTransaction> txs;
-  scheduler_.schedule(1, hashes, signed_hashes, txs);
-  ASSERT_EQ(txs.size(), 1U);
+  ASSERT_NO_FATAL_FAILURE(nominate_one_transaction(scheduler_, account_));
   scheduler_.abandon_pending_nomination(1);
   EXPECT_EQ(age(), before);
 }

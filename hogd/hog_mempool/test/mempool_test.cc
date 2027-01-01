@@ -2465,6 +2465,7 @@ TEST(Mempool, NewlyDeployedContractNativeTokenCount)
             static_cast<uint128_t>(*deployed_address_balance));
 }
 
+namespace {
 void
 check_age_restart(bool persistent)
 {
@@ -2542,6 +2543,8 @@ check_age_restart(bool persistent)
             static_cast<uint128_t>(*balance));
   EXPECT_EQ(*recovered_age, age_before_restart);
 }
+
+} // namespace
 
 TEST(Mempool, RestartSeedsBalanceAsReceivedAtTip)
 {
