@@ -760,7 +760,7 @@ private:
   // The caller holds the proposal lock or has entered the validation gate.
   x23::Async<std::vector<PendingBlock *>> pending_path(BlockID id,
                                                        BlockID ancestor);
-  std::vector<BlockID> pending_subtree(BlockID root) const;
+  void append_descendants(std::vector<BlockID> &blocks) const;
   x23::Async<void> release_validated_suffix();
   x23::Async<EventBlockResult> eventsched_close_block(BlockID block_id,
                                                       BlockHeight block_height);
