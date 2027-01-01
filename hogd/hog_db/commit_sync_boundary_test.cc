@@ -546,8 +546,7 @@ TEST_P(CommitSyncBoundaryTest, CommitOvertakesQueuedAgeWrites)
   EXPECT_EQ(first(), DbSchedResult::DbSchedResultOK);
   EXPECT_EQ(second(), DbSchedResult::DbSchedResultOK);
   ASSERT_EQ(result.result(), DbSchedResult::DbSchedResultOK);
-  ASSERT_TRUE(at_sync);
-  EXPECT_EQ(*at_sync, *initial);
+  EXPECT_EQ(at_sync, *initial);
   EXPECT_EQ(h.ctx->get_db().read_address_average_native_token_age(addr),
             updated);
   EXPECT_EQ(h.ctx->get_db().read_address_average_native_token_age(
