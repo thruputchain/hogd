@@ -117,14 +117,10 @@ dispatch_balance_deltas(
 } // namespace
 
 void
-BackgroundCommitWorker::submit_job(BlockHeight block_height,
-                                   PerThread<KeyChangeBatch> key_changes,
-                                   PerThread<std::vector<Delta>> balance_deltas)
+BackgroundCommitWorker::submit_job(Job job)
 {
   std::unique_lock lock(mutex_);
-  jobs_.emplace(Job{.key_change_batch_ = std::move(key_changes),
-                    .balance_deltas_ = std::move(balance_deltas),
-                    .block_height_ = block_height});
+  jobs_.push(std::move(job));
   cv_.notify_one();
 }
 
@@ -132,9 +128,9 @@ void
 BackgroundCommitWorker::commit_job(Job &job)
 {
   auth_change_subscription_manager_.detached_publish_auth_changes(
-      job.block_height_, std::move(job.key_change_batch_));
+      job.block_height, std::move(job.key_changes));
   if (sched_db_client_) {
-    dispatch_balance_deltas(job.block_height_, std::move(job.balance_deltas_),
+    dispatch_balance_deltas(job.block_height, std::move(job.balance_deltas),
                             max_deltas_per_chunk_, *sched_db_client_);
   }
 }
