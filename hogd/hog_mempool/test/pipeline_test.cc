@@ -2,7 +2,6 @@
 
 #include <array>
 #include <cstddef>
-#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,7 +45,7 @@ protected:
     MempoolTestInfra producer;
     auto client = producer.mempool_coord_client();
     auto tip = client.schedcoord_get_tip()().db_tip();
-    genesis = tip.value;
+    genesis_ = tip.value;
     fib_client_t fib(MempoolTestInfra::kAccountAddresses[0]);
     auto txs = generate_unsigned_txs(fib, count);
     for (size_t i = 0; i < count; ++i) {
@@ -54,7 +53,7 @@ protected:
       // Recovery reconciles the fixture's inflated scheduling credit to the
       // actual balance. Keep the entire window affordable under either view.
       txs[i].tx.invocation.gas_limit = 50'000'000;
-      auto &block = chain.emplace_back();
+      auto &block = chain_.emplace_back();
       block.txs.push_back(txs[i]);
       client.schedulercoord_submit_unvetted(t_to_parallel_batch(block.txs)())();
       ProposalContext context{.block_timepoint = 100 + i};
@@ -84,8 +83,8 @@ protected:
     }
   }
 
-  ConsensusValue genesis;
-  std::vector<Block> chain;
+  ConsensusValue genesis_;
+  std::vector<Block> chain_;
 };
 
 using Window = std::pair<std::string, size_t>;
@@ -99,13 +98,13 @@ TEST_P(PipelineReplay, MatchesSerialProducerWhileAdvancingTip)
   MempoolTestInfra server;
   auto client = server.mempool_coord_client();
   auto tip = client.schedcoord_get_tip()().db_tip();
-  ASSERT_EQ(tip.value, genesis);
+  ASSERT_EQ(tip.value, genesis_);
   const auto initial = server.auth_checks().committed.load();
   std::vector<BlockID> ids{tip.id};
-  for (size_t step = 0; step < chain.size() + depth; ++step) {
+  for (size_t step = 0; step < chain_.size() + depth; ++step) {
     SCOPED_TRACE(step);
-    if (step < chain.size()) {
-      const auto &block = chain[step];
+    if (step < chain_.size()) {
+      const auto &block = chain_[step];
       client.schedulercoord_submit_unvetted(t_to_parallel_batch(block.txs)())();
       SignedTransactionBatch returned;
       if (roles[step % roles.size()] == 'P') {
@@ -142,7 +141,7 @@ TEST_P(PipelineReplay, MatchesSerialProducerWhileAdvancingTip)
 
     if (step < depth)
       continue;
-    const auto &front = chain[step - depth];
+    const auto &front = chain_[step - depth];
     const auto id = ids[step - depth + 1];
     ASSERT_EQ(client.schedulercoord_commit_block(id, front.value)(),
               SchedulerCommitOK);
@@ -158,7 +157,7 @@ TEST_P(PipelineReplay, MatchesSerialProducerWhileAdvancingTip)
     EXPECT_EQ(outcomes.front().status, SchedulerTransactionSucceeded);
     EXPECT_EQ(outcomes.front().height, front.input.block_height);
   }
-  EXPECT_EQ(server.auth_checks().committed.load() - initial, chain.size());
+  EXPECT_EQ(server.auth_checks().committed.load() - initial, chain_.size());
   EXPECT_EQ(server.auth_checks().speculative.load(), 0UL);
 }
 
@@ -177,11 +176,11 @@ TEST_F(Pipeline, ValidationUsesReplayHistoryOfTheNamedParent)
   MempoolTestInfra server;
   auto client = server.mempool_coord_client();
   const auto base = client.schedcoord_get_tip()().db_tip();
-  client.schedulercoord_submit_unvetted(t_to_parallel_batch(chain[0].txs)())();
+  client.schedulercoord_submit_unvetted(t_to_parallel_batch(chain_[0].txs)())();
   const auto full =
-      client.schedulercoord_validate_block(base.id, chain[0].input)();
+      client.schedulercoord_validate_block(base.id, chain_[0].input)();
   ASSERT_EQ(full.outcome(), SchedulerValidationOK);
-  auto empty_input = chain[0].input;
+  auto empty_input = chain_[0].input;
   empty_input.transactions = {};
   const auto empty =
       client.schedulercoord_validate_block(base.id, empty_input)();
@@ -192,49 +191,49 @@ TEST_F(Pipeline, ValidationUsesReplayHistoryOfTheNamedParent)
             empty.block().header.storage_hash);
 
   // The same signed bytes are already consumed on just one fork.
-  auto replay = chain[1].input;
-  replay.transactions = chain[0].input.transactions;
+  auto replay = chain_[1].input;
+  replay.transactions = chain_[0].input.transactions;
   EXPECT_EQ(client.schedulercoord_validate_block(parent, replay)().outcome(),
             SchedulerValidationInvalid);
   const auto alternate =
       client.schedulercoord_validate_block(sibling, replay)();
   ASSERT_EQ(alternate.outcome(), SchedulerValidationOK);
-  auto wrong_network = chain[1].input;
+  auto wrong_network = chain_[1].input;
   wrong_network.network_hash[0] ^= 1;
   EXPECT_EQ(
       client.schedulercoord_validate_block(parent, wrong_network)().outcome(),
       SchedulerValidationInvalid);
-  auto malformed = chain[1].input;
+  auto malformed = chain_[1].input;
   ASSERT_FALSE(malformed.transactions.signed_hash.segment_tokens.empty());
   ++malformed.transactions.signed_hash.segment_tokens.front();
   EXPECT_EQ(client.schedulercoord_validate_block(parent, malformed)().outcome(),
             SchedulerValidationMalformed);
   EXPECT_EQ(client.schedcoord_get_tip()().db_tip(), base);
 
-  client.schedulercoord_submit_unvetted(t_to_parallel_batch(chain[1].txs)())();
+  client.schedulercoord_submit_unvetted(t_to_parallel_batch(chain_[1].txs)())();
   const auto valid =
-      client.schedulercoord_validate_block(parent, chain[1].input)();
+      client.schedulercoord_validate_block(parent, chain_[1].input)();
   ASSERT_EQ(valid.outcome(), SchedulerValidationOK);
-  ASSERT_EQ(valid.block().header, chain[1].value.proposal_header);
+  ASSERT_EQ(valid.block().header, chain_[1].value.proposal_header);
   const auto child = valid.block().block_id;
-  EXPECT_EQ(client.schedulercoord_commit_block(child, chain[1].value)(),
+  EXPECT_EQ(client.schedulercoord_commit_block(child, chain_[1].value)(),
             SchedulerCommitBlockNotFound);
-  ASSERT_EQ(client.schedulercoord_commit_block(parent, chain[0].value)(),
+  ASSERT_EQ(client.schedulercoord_commit_block(parent, chain_[0].value)(),
             SchedulerCommitOK);
   EXPECT_EQ(client.schedulercoord_validate_block(sibling, replay)().outcome(),
             SchedulerValidationUnknownParentBlock);
   EXPECT_TRUE(
       server.db_context().is_snapshot_read_stale(alternate.block().block_id));
-  auto wrong_parent = chain[1].value;
-  wrong_parent.prev_hash = sha256(genesis);
+  auto wrong_parent = chain_[1].value;
+  wrong_parent.prev_hash = sha256(genesis_);
   EXPECT_EQ(client.schedulercoord_commit_block(child, wrong_parent)(),
             SchedulerCommitInvalidConsensusValue);
-  EXPECT_EQ(client.schedcoord_get_tip()().db_tip().value, chain[0].value);
+  EXPECT_EQ(client.schedcoord_get_tip()().db_tip().value, chain_[0].value);
   EXPECT_FALSE(
       server.event_aggregator().get_committed_consensus_value(child)());
-  ASSERT_EQ(client.schedulercoord_commit_block(child, chain[1].value)(),
+  ASSERT_EQ(client.schedulercoord_commit_block(child, chain_[1].value)(),
             SchedulerCommitOK);
-  EXPECT_EQ(client.schedcoord_get_tip()().db_tip().value, chain[1].value);
+  EXPECT_EQ(client.schedcoord_get_tip()().db_tip().value, chain_[1].value);
 }
 
 TEST_F(Pipeline, FailedExtensionAndDiscardReleasePeerReservations)
@@ -244,25 +243,25 @@ TEST_F(Pipeline, FailedExtensionAndDiscardReleasePeerReservations)
   auto client = server.mempool_coord_client();
   const auto base = client.schedcoord_get_tip()().db_tip();
   auto &scheduler = *server.mempool_coord_rpc().scheduler();
-  client.schedulercoord_submit_unvetted(t_to_parallel_batch(chain[0].txs)())();
+  client.schedulercoord_submit_unvetted(t_to_parallel_batch(chain_[0].txs)())();
   const auto root =
-      client.schedulercoord_propose_block(base.id, chain[0].input.context)();
+      client.schedulercoord_propose_block(base.id, chain_[0].input.context)();
   ASSERT_EQ(root.outcome(), SchedulerProposalOK);
   const auto head = root.proposed_block().block_id;
-  for (size_t i = 1; i < chain.size(); ++i) {
+  for (size_t i = 1; i < chain_.size(); ++i) {
     client.schedulercoord_submit_unvetted(
-        t_to_parallel_batch(chain[i].txs)())();
+        t_to_parallel_batch(chain_[i].txs)())();
   }
-  const auto b = client.schedulercoord_validate_block(head, chain[1].input)();
+  const auto b = client.schedulercoord_validate_block(head, chain_[1].input)();
   ASSERT_EQ(b.outcome(), SchedulerValidationOK);
   const auto first_peer = b.block().block_id;
   const auto c =
-      client.schedulercoord_validate_block(first_peer, chain[2].input)();
+      client.schedulercoord_validate_block(first_peer, chain_[2].input)();
   ASSERT_EQ(c.outcome(), SchedulerValidationOK);
   const auto second_peer = c.block().block_id;
   ASSERT_EQ(scheduler.size(), 3);
   server.event_aggregator().fail_next_open_block();
-  const auto &context = chain[3].input.context;
+  const auto &context = chain_[3].input.context;
   EXPECT_EQ(
       client.schedulercoord_propose_block(second_peer, context)().outcome(),
       SchedulerProposalError);
@@ -272,7 +271,7 @@ TEST_F(Pipeline, FailedExtensionAndDiscardReleasePeerReservations)
       client.schedulercoord_propose_block(second_peer, context)();
   ASSERT_EQ(retry.outcome(), SchedulerProposalOK);
   ASSERT_EQ(retry.proposed_block().proposal.header,
-            chain[3].value.proposal_header);
+            chain_[3].value.proposal_header);
   EXPECT_EQ(scheduler.size(), 0);
   EXPECT_TRUE(cache_matches_runqueue(scheduler, 4));
 
@@ -284,14 +283,14 @@ TEST_F(Pipeline, FailedExtensionAndDiscardReleasePeerReservations)
   EXPECT_EQ(
       client.schedulercoord_propose_block(second_peer, context)().outcome(),
       SchedulerProposalError);
-  EXPECT_EQ(client.schedulercoord_validate_block(second_peer, chain[3].input)()
+  EXPECT_EQ(client.schedulercoord_validate_block(second_peer, chain_[3].input)()
                 .outcome(),
             SchedulerValidationUnknownParentBlock);
   EXPECT_EQ(client.schedulercoord_propose_block(base.id,
-                                                chain[0].input.context)(),
+                                                chain_[0].input.context)(),
             root);
   const auto replacement =
-      client.schedulercoord_validate_block(first_peer, chain[2].input)();
+      client.schedulercoord_validate_block(first_peer, chain_[2].input)();
   ASSERT_EQ(replacement.outcome(), SchedulerValidationOK);
   const auto new_peer = replacement.block().block_id;
   ASSERT_NE(new_peer, second_peer);
@@ -301,11 +300,12 @@ TEST_F(Pipeline, FailedExtensionAndDiscardReleasePeerReservations)
   const std::array ids{head, first_peer, new_peer,
                        rebuilt.proposed_block().block_id};
   for (size_t i = 0; i < ids.size(); ++i) {
-    if (i == ids.size() - 1)
+    if (i == ids.size() - 1) {
       EXPECT_EQ(client.schedulercoord_commit_block(
-                    retry.proposed_block().block_id, chain[i].value)(),
+                    retry.proposed_block().block_id, chain_[i].value)(),
                 SchedulerCommitBlockNotFound);
-    ASSERT_EQ(client.schedulercoord_commit_block(ids[i], chain[i].value)(),
+    }
+    ASSERT_EQ(client.schedulercoord_commit_block(ids[i], chain_[i].value)(),
               SchedulerCommitOK);
   }
   EXPECT_EQ(scheduler.tx_cache_size(), 0UL);
@@ -322,25 +322,25 @@ TEST_F(Pipeline, RestartDropsOnlyUncommittedWork)
     auto client = server.mempool_coord_client();
     auto tip = client.schedcoord_get_tip()().db_tip();
     client.schedulercoord_submit_unvetted(
-        t_to_parallel_batch(chain[0].txs)())();
+        t_to_parallel_batch(chain_[0].txs)())();
     auto a =
-        client.schedulercoord_propose_block(tip.id, chain[0].input.context)();
+        client.schedulercoord_propose_block(tip.id, chain_[0].input.context)();
     ASSERT_EQ(a.outcome(), SchedulerProposalOK);
     first = a.proposed_block().block_id;
     client.schedulercoord_submit_unvetted(
-        t_to_parallel_batch(chain[1].txs)())();
-    auto b = client.schedulercoord_validate_block(first, chain[1].input)();
+        t_to_parallel_batch(chain_[1].txs)())();
+    auto b = client.schedulercoord_validate_block(first, chain_[1].input)();
     ASSERT_EQ(b.outcome(), SchedulerValidationOK);
     second = b.block().block_id;
     client.schedulercoord_submit_unvetted(
-        t_to_parallel_batch(chain[2].txs)())();
+        t_to_parallel_batch(chain_[2].txs)())();
     auto c =
-        client.schedulercoord_propose_block(second, chain[2].input.context)();
+        client.schedulercoord_propose_block(second, chain_[2].input.context)();
     ASSERT_EQ(c.outcome(), SchedulerProposalOK);
     third = c.proposed_block().block_id;
     ASSERT_EQ(c.proposed_block().proposal.header,
-              chain[2].value.proposal_header);
-    ASSERT_EQ(client.schedulercoord_commit_block(first, chain[0].value)(),
+              chain_[2].value.proposal_header);
+    ASSERT_EQ(client.schedulercoord_commit_block(first, chain_[0].value)(),
               SchedulerCommitOK);
   }
   MempoolTestInfra restarted(
@@ -351,46 +351,46 @@ TEST_F(Pipeline, RestartDropsOnlyUncommittedWork)
   auto client = restarted.mempool_coord_client();
   const auto recovered = client.schedcoord_get_tip()().db_tip();
   ASSERT_EQ(recovered.id, first);
-  ASSERT_EQ(recovered.value, chain[0].value);
-  EXPECT_EQ(client.schedulercoord_commit_block(first, chain[0].value)(),
+  ASSERT_EQ(recovered.value, chain_[0].value);
+  EXPECT_EQ(client.schedulercoord_commit_block(first, chain_[0].value)(),
             SchedulerCommitOK);
-  EXPECT_EQ(client.schedulercoord_commit_block(second, chain[1].value)(),
+  EXPECT_EQ(client.schedulercoord_commit_block(second, chain_[1].value)(),
             SchedulerCommitBlockNotFound);
-  EXPECT_EQ(client.schedulercoord_commit_block(third, chain[2].value)(),
+  EXPECT_EQ(client.schedulercoord_commit_block(third, chain_[2].value)(),
             SchedulerCommitBlockNotFound);
   EXPECT_EQ(
-      client.schedulercoord_validate_block(second, chain[2].input)().outcome(),
+      client.schedulercoord_validate_block(second, chain_[2].input)().outcome(),
       SchedulerValidationUnknownParentBlock);
   EXPECT_EQ(client
-                .schedulercoord_propose_block(second, chain[2].input.context)()
+                .schedulercoord_propose_block(second, chain_[2].input.context)()
                 .outcome(),
             SchedulerProposalError);
 
-  auto missing = client.schedulercoord_validate_block(first, chain[1].input)();
+  auto missing = client.schedulercoord_validate_block(first, chain_[1].input)();
   ASSERT_EQ(missing.outcome(), SchedulerValidationMissingTxs);
   EXPECT_EQ(missing.missing_signed_tx_hashes(),
-            SignedTransactionHashBatch{sha256(chain[1].txs.front())});
+            SignedTransactionHashBatch{sha256(chain_[1].txs.front())});
   client.schedulercoord_submit_vetted(ValidatorID{},
-                                      t_to_parallel_batch(chain[1].txs)())();
+                                      t_to_parallel_batch(chain_[1].txs)())();
   const auto peer =
-      client.schedulercoord_validate_block(first, chain[1].input)();
+      client.schedulercoord_validate_block(first, chain_[1].input)();
   ASSERT_EQ(peer.outcome(), SchedulerValidationOK);
-  ASSERT_EQ(peer.block().header, chain[1].value.proposal_header);
+  ASSERT_EQ(peer.block().header, chain_[1].value.proposal_header);
   const auto parent = peer.block().block_id;
-  client.schedulercoord_submit_unvetted(t_to_parallel_batch(chain[2].txs)())();
+  client.schedulercoord_submit_unvetted(t_to_parallel_batch(chain_[2].txs)())();
   const auto local =
-      client.schedulercoord_propose_block(parent, chain[2].input.context)();
+      client.schedulercoord_propose_block(parent, chain_[2].input.context)();
   ASSERT_EQ(local.outcome(), SchedulerProposalOK);
   ASSERT_EQ(local.proposed_block().proposal.transactions,
-            chain[2].input.transactions);
+            chain_[2].input.transactions);
   ASSERT_EQ(local.proposed_block().proposal.header,
-            chain[2].value.proposal_header);
-  ASSERT_EQ(client.schedulercoord_commit_block(parent, chain[1].value)(),
+            chain_[2].value.proposal_header);
+  ASSERT_EQ(client.schedulercoord_commit_block(parent, chain_[1].value)(),
             SchedulerCommitOK);
   ASSERT_EQ(client.schedulercoord_commit_block(local.proposed_block().block_id,
-                                               chain[2].value)(),
+                                               chain_[2].value)(),
             SchedulerCommitOK);
-  EXPECT_EQ(client.schedcoord_get_tip()().db_tip().value, chain[2].value);
+  EXPECT_EQ(client.schedcoord_get_tip()().db_tip().value, chain_[2].value);
 }
 
 } // namespace
