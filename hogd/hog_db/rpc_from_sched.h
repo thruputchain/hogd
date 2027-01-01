@@ -96,7 +96,7 @@ private:
   // active reference to the block transaction.
   HogDbStatus<void> commit_block(BlockID id, ConsensusValue value,
                                  PerThreadARC<BlockTX> *btx,
-                                 const StorageLongHash &db_hash);
+                                 const StorageLongHash &db_hash) noexcept;
 };
 static_assert(is_DbSched1<HogDbSchedRpc *, x23::MaybeAsync>);
 

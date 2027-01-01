@@ -19,9 +19,11 @@
 #include <unordered_map>
 #include <utility>
 
+#include "db_sched.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
+#include "hogd/base/types.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/db_shard_routing/shard_routing.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
@@ -116,9 +118,14 @@ public:
     return auth_change_subscription_manager_;
   }
 
-  // RAMDB sync excludes other writes. Suspend age writers so the same RPC
-  // connection can still serve the next proposal while a commit syncs.
-  x23::CoroLock &ramdb_write_pass_lock() { return ramdb_write_pass_lock_; }
+  BackgroundCommitWorker &background_commit_worker()
+  {
+    return background_commit_worker_;
+  }
+
+  x23::Async<void> acquire_commit_pass(x23::CoroGuard &pass);
+  x23::Async<HogDbStatus<void>>
+  write_native_token_ages(NativeTokenAgeBatch ages);
 
   // Get the committed block height, when exact synchronization with DbTip is
   // not required. current_committed_height_ is updated when a block is
@@ -328,8 +335,11 @@ private:
   const ShardIdentity shard_identity_{kSingleShardIdentity};
   // protects block_txes_.
   std::mutex lock_;
-  // see ramdb_write_pass_lock().
+  // RAMDB sync excludes all writes. Only one age RPC at a time can
+  // contend for a write pass, preserving order across its yields.
   x23::CoroLock ramdb_write_pass_lock_;
+  x23::CoroLock age_writers_;
+  std::atomic<size_t> waiting_commits_{0};
   std::atomic<bool> commit_publishing_{false};
 
   // Bumped and broadcast by finish_commit_publication() so

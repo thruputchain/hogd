@@ -664,6 +664,61 @@ TEST_P(CommitSyncBoundaryTest, FailedSyncFailStopsAndRestartRecoversPriorHeight)
   EXPECT_EQ(*rec_bal, int128_t{1000});
 }
 
+TEST_P(CommitSyncBoundaryTest, CommitOvertakesQueuedAgeWrites)
+{
+  CommitHarness h(GetParam());
+  const auto addr = make_addr(3);
+  h.commit_genesis(addr, 1000);
+  const auto block = h.prepare_block1(addr, 1500);
+  const auto initial =
+      h.ctx->get_db().read_address_average_native_token_age(addr);
+  ASSERT_TRUE(initial);
+  std::optional<NativeTokenAge> at_sync;
+  h.ctx->get_db().get_ramdb().set_sync_hook_for_test(
+      [&]() -> std::optional<HogDbStatus<uint64_t>> {
+        auto row = h.ctx->get_db().read_address_average_native_token_age(addr);
+        if (row)
+          at_sync = *row;
+        return std::nullopt;
+      });
+
+  // Queue age RPCs before the commit. The first spans multiple write passes
+  // and the second must still win for a shared address.
+  NativeTokenAgeBatch ages;
+  auto updated = *initial;
+  for (BlockHeight i = 1; i <= 513; ++i) {
+    updated.average_ages[kNativeTokenAgeGroupToSchedule] = i;
+    ages.push_back(updated);
+  }
+  auto treasury = h.ctx->get_db().read_address_average_native_token_age(
+      CommitHarness::treasury_addr());
+  ASSERT_TRUE(treasury);
+  ++treasury->average_ages[kNativeTokenAgeGroupToSchedule];
+  ages.push_back(*treasury);
+  ++updated.average_ages[kNativeTokenAgeGroupToSchedule];
+
+  x23::CoroGuard held;
+  h.ctx->acquire_commit_pass(held)();
+  auto first = h.sched->dbsched_write_native_token_ages(std::move(ages));
+  auto second = h.sched->dbsched_write_native_token_ages({updated});
+  default_threadpool().drain();
+  auto commit =
+      h.sched->dbsched_commit_snapshot(block, make_consensus_value(1));
+  held.reset_no_yield(&default_threadpool());
+
+  const auto result = commit();
+  EXPECT_EQ(first(), DbSchedResult::DbSchedResultOK);
+  EXPECT_EQ(second(), DbSchedResult::DbSchedResultOK);
+  ASSERT_EQ(result.result(), DbSchedResult::DbSchedResultOK);
+  ASSERT_TRUE(at_sync);
+  EXPECT_EQ(*at_sync, *initial);
+  EXPECT_EQ(h.ctx->get_db().read_address_average_native_token_age(addr),
+            updated);
+  EXPECT_EQ(h.ctx->get_db().read_address_average_native_token_age(
+                CommitHarness::treasury_addr()),
+            treasury);
+}
+
 // Native-token age writes are visible live immediately and persist with the
 // next block commit.
 TEST_P(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
