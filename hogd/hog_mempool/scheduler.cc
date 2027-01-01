@@ -34,6 +34,7 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/hog_db/native_token_age_batch.h"
 #include "hogd/hog_mempool/block_transfers.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/xdr/signed_transaction_hash.h"
@@ -172,12 +173,12 @@ Scheduler::write_dirty_native_token_ages_to_db()
   if (parts.empty()) {
     co_return;
   }
-  // Commits share this connection. Keep at most one 104 KiB age payload
-  // ahead of them, even when a flush covers many accounts.
-  constexpr size_t kMaxAgesPerWrite = 1024;
-  ChunkRunSender sender(
-      parts, std::min(kMaxAgesPerWrite, max_native_token_ages_per_record_),
-      WriteNativeTokenAgeRecord{.client = db_sched_client_.get()});
+  // Commits share this connection. Keep at most one write ahead of them.
+  ChunkRunSender sender(parts,
+                        std::min(kNativeTokenAgesPerWrite,
+                                 max_native_token_ages_per_record_),
+                        WriteNativeTokenAgeRecord{.client =
+                                                      db_sched_client_.get()});
   if (auto status = co_await sender.try_send(/*max_in_flight=*/1); !status) {
     panic("writing native-token ages to the database failed: {}",
           status.error());

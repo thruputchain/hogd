@@ -16,11 +16,13 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_db/block_tx.h"
 #include "hogd/hog_db/hog_types.h"
+#include "hogd/hog_db/native_token_age_batch.h"
 #include "hogd/hog_db/status.h"
 #include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
 #include "x23/corosync.h"
+#include "x23/threadpool.h"
 
 namespace hogd {
 
@@ -35,16 +37,21 @@ RPCContext::acquire_commit_pass(x23::CoroGuard &pass)
 x23::Async<HogDbStatus<void>>
 RPCContext::write_native_token_ages(NativeTokenAgeBatch ages)
 {
-  constexpr size_t kRowsPerPass = 64;
+  // Leave the RPC worker free to register commits during a full loglet.
+  static x23::ThreadPool age_writer{1};
   x23::CoroGuard order;
   co_await order(age_writers_);
   size_t next = 0;
   while (next < ages.size()) {
-    co_await default_threadpool().bg();
+    co_await age_writer.bg();
     x23::CoroGuard pass;
     co_await pass(ramdb_write_pass_lock_);
+    // A commit hands off on the RPC pool. Drop the pass before switching back.
+    if (x23::ThreadPool::get_thread_pool() != &age_writer)
+      continue;
     // A commit arriving mid-pass waits only for the current put.
-    for (size_t i = 0; i < kRowsPerPass && next < ages.size(); ++i) {
+    for (size_t i = 0; i < kNativeTokenAgesPerWrite && next < ages.size();
+         ++i) {
       if (waiting_commits_.load() != 0)
         break;
       if (auto r = db_.write_address_average_native_token_age(ages[next]); !r)
