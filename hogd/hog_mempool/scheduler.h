@@ -139,6 +139,8 @@ public:
                 x23::XdrVec<SignedTransaction> &txs,
                 AuthChecks *checks = nullptr);
 
+  void reserve_validated_txs(const SignedTransactionBatch &txs,
+                             const TransactionHashBatch &hashes);
   void start_pending_nomination(BlockID block_id);
   void commit_pending_nomination(BlockID block_id);
   void abandon_pending_nomination(BlockID block_id);

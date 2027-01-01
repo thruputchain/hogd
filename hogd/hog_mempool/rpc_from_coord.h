@@ -534,6 +534,12 @@ private:
     SchedulerProposalResult proposal_result{
         SchedulerProposalOutcome::SchedulerProposalError};
 
+    bool proposed_here() const
+    {
+      return proposal_result.outcome() ==
+             SchedulerProposalOutcome::SchedulerProposalOK;
+    }
+
     void clear_nomination()
     {
       block_id = 0;
@@ -733,7 +739,8 @@ private:
   x23::Async<RPCError> eventsched_commit_block(BlockID block_id,
                                                const ConsensusValue &value);
   x23::Async<RPCError> eventsched_abandon_block(BlockID block_id);
-  x23::Async<DbBlockResult> close_snapshot(BlockID block_id);
+  x23::Async<DbBlockResult> close_snapshot(PendingBlock &block);
+  x23::Async<void> release_validated_parent(const x23::CoroGuard &nominated);
   x23::Async<EventBlockResult> eventsched_close_block(BlockID block_id,
                                                       BlockHeight block_height);
   x23::Async<DbBlockResult> commit_snapshot(BlockID block_id,
@@ -948,7 +955,8 @@ private:
   // authentication without requiring asynchronous cleanup.
   std::vector<std::weak_ptr<SubmissionAuth>> submission_auth_;
   x23::CoroFutex<ValidationGate> validation_gate_{ValidationGate{}};
-  // Oldest first. Each entry reserves its attempted bodies off the runqueue.
+  // One chain, oldest first. A validated parent can precede local proposals.
+  // Each entry reserves its attempted bodies off the runqueue.
   std::deque<PendingBlock> nominations_;
   // Protected with the deque by [nominated_block_cache_lock_].
   Scheduler::AuthChecks pending_auth_;

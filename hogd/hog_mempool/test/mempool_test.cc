@@ -6552,6 +6552,68 @@ threshold_change_txs(MempoolTestInfra &server)
 }
 } // namespace
 
+TEST(Mempool, ExtendsValidatedParentBeforeCommit)
+{
+  MempoolTestInfra server;
+  auto &rpc = server.mempool_coord_rpc();
+  const auto txs = threshold_change_txs(server);
+  const auto base = rpc.schedcoord_get_tip()().db_tip();
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+  const auto proposed = propose_block(server, base, {.block_timepoint = 10});
+  ASSERT_EQ(proposed.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  const auto &root = proposed.proposed_block();
+  const auto validated = validate_block(rpc, base.id, root.proposal);
+  ASSERT_EQ(validated.outcome(),
+            SchedulerValidationOutcome::SchedulerValidationOK);
+  const DbTip peer{.id = validated.block().block_id,
+                   .value = consensus_value(base, root.proposal)};
+  // Keep only the validation, as on a node taking over leadership.
+  rpc.schedulercoord_discard_block(root.block_id)();
+  rpc.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[1], txs[2]})())();
+  ASSERT_EQ(rpc.scheduler()->size(), 3UL);
+  EXPECT_EQ(propose_block(server, peer, {.block_timepoint = 9}).outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
+  EXPECT_EQ(rpc.scheduler()->size(), 3UL);
+
+  const ProposalContext ctx{.block_timepoint = 11};
+  server.auth_checks().truncate_next_reply = true;
+  EXPECT_EQ(propose_block(server, peer, ctx).outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
+  EXPECT_EQ(rpc.scheduler()->size(), 3UL);
+  const auto child = propose_block(server, peer, ctx);
+  ASSERT_EQ(child.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_EQ(nominated_hashes(child.proposed_block().proposal),
+            SignedTransactionHashBatch{sha256(txs[2])});
+  EXPECT_EQ(rpc.scheduler()->size(), 1UL);
+  EXPECT_EQ(rpc.schedcoord_get_tip()().db_tip(), base);
+  EXPECT_EQ(propose_block(server, peer, ctx), child);
+  EXPECT_EQ(propose_block(server, base, {.block_timepoint = 10}).outcome(),
+            SchedulerProposalOutcome::SchedulerProposalError);
+
+  rpc.schedulercoord_discard_block(child.proposed_block().block_id)();
+  ASSERT_EQ(rpc.scheduler()->size(), 3UL);
+  const auto replacement = propose_block(server, peer, ctx);
+  ASSERT_EQ(replacement.outcome(),
+            SchedulerProposalOutcome::SchedulerProposalOK);
+  const auto &next = replacement.proposed_block();
+  EXPECT_NE(next.block_id, child.proposed_block().block_id);
+  EXPECT_EQ(next.proposal, child.proposed_block().proposal);
+  ASSERT_EQ(rpc.schedulercoord_commit_block(peer.id, peer.value)(),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  EXPECT_EQ(propose_block(server, peer, ctx), replacement);
+  ASSERT_EQ(commit_block(server, peer, next),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  EXPECT_EQ(rpc.schedcoord_get_tip()().db_tip().value,
+            consensus_value(peer, next.proposal));
+  const auto outcomes = rpc.schedcoord_lookup_transaction_outcomes(
+      {sha256(txs[0].tx), sha256(txs[2].tx)});
+  ASSERT_EQ(outcomes.size(), 2UL);
+  EXPECT_EQ(outcomes[0].height, peer.value.proposal_header.block_height);
+  EXPECT_EQ(outcomes[1].height, next.proposal.header.block_height);
+}
+
 TEST(Mempool, FailedParentAuthLookupKeepsParentAndRestoresChild)
 {
   MempoolTestInfra server;

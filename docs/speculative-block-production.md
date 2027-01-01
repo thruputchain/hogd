@@ -47,6 +47,11 @@ propose(B, newCtx43) -> E       A            [B, E]
   hash of the proposal transactions and `prev_hash = sha256(parent.value)`.
   Retain the **complete** parent value locally. Reading the public tip for
   every proposal would bind all descendants to the same predecessor.
+* Start a chain at the committed tip or a peer block validated directly
+  above it. Use the local ID returned by validation. The first proposed
+  child reserves the peer block's transactions and uses its staged keys.
+  Losing or dropping the last child releases those reservations. The
+  peer block can still commit unless it too was discarded.
 * Extend only the local tail. Retrying the same parent, protocol, proposer
   and timepoint returns the original pending block, even after a child
   closes. A changed request for that parent fails. To replace a suffix,
@@ -56,8 +61,9 @@ propose(B, newCtx43) -> E       A            [B, E]
   `SchedulerCommitBlockNotFound`. An incorrect value for the front returns
   `SchedulerCommitInvalidConsensusValue` and leaves the chain intact.
   Retrying the current committed ID with its exact value is safe.
-* Validation still targets the immediate child of the committed tip. A
-  competing validated winner discards the **entire** local branch, even
+* Validation still targets the immediate child of the committed tip.
+  Committing a validated parent at the front preserves its children.
+  A competing validated winner discards the **entire** local branch, even
   for an identical header with a different local ID. Its included bodies
   are removed and the other reservations become schedulable again.
 * If consensus changes any field of a proposed predecessor, including
@@ -103,7 +109,7 @@ layers in the same service. Each layer holds the local block ID, parent ID,
 height and the auth rows or tombstones written by that block. Siblings at
 the same height can authorize different signers.
 
-1. At **proposal close**, the DB queues a background send to each auth
+1. At **proposal or validation close**, the DB queues a send to each auth
    subscriber. The close reply contains the changed addresses and can
    return before the first chunk arrives at auth. An empty layer still
    records the parent link. The scheduler counts pending writes to each
@@ -139,7 +145,8 @@ the same height can authorize different signers.
 
 The scheduler stores no speculative key material or second fork tree.
 For W pending account writes across K blocks and U distinct affected
-accounts, the existing address lists and count index cost O(K + W + U).
+accounts, the active chain's address lists and count index cost O(K + W + U).
+Each competing validation also retains its own list until commit or discard.
 On the 64-bit libc++ build the lists use 24 bytes per block and 32 bytes
 per address slot. The shared index uses 56 bytes per distinct account
 plus 8 bytes per bucket. With 10,000 distinct addresses written once,
@@ -178,7 +185,20 @@ committed auth paths remain available to existing callers.
 | Scheduler to DB | `dbsched_close_snapshot_with_auth(id)` returns the normal close result and the addresses written by this block. An oversized reply fails the proposal. | Stream large change lists and negotiate limits. |
 | Scheduler to auth | `authmempool_verify_snapshot_transactions({tip, parent, tip_height}, txs)` checks the affected subset in batches. | Negotiate support before enabling speculative verification. |
 | DB to auth | `authdb_stage_snapshot_auth(id, parent, chunk)` pushes tentative writes. `authdb_discard_snapshot_auth(id, height)` releases a subtree. | Replay pending layers after reconnect or discard and rebuild the branch. Bound the memory and latency of stalled subscribers. |
-| Peer validation | Peers replay once the parent commits | Carry a stable parent value hash across nodes, resolve it to a local snapshot and authenticate repair traffic against that branch before validating ahead. |
+| Peer validation | Peers replay once the parent commits | Resolve the supplied local parent ID, use its execution and auth views, and preserve validated descendants of the winner. |
+
+### Coordinator integration
+
+The [Rust coordinator](https://github.com/thruputchain/coordinator/blob/main/backend/src/backend.rs)
+already maps a consensus value to a local ID. Its
+[proposer](https://github.com/thruputchain/coordinator/blob/main/baton/src/propose.rs)
+defaults to waiting for a committed parent. Keep that default on live
+networks. The scheduler can produce several heights on one branch, but
+`schedulercoord_validate_block` returns `SchedulerValidationUnknownParentBlock`
+above tip + 1. A peer then waits for commit before retrying. Switching to
+another parent while a local chain exists also requires explicit discard.
+The coordinator can treat an unexpected proposal refusal as a disconnect.
+A deployment needs matching protocol revisions at registration.
 
 The scheduler uses committed balances and age priorities to select work.
 Once a chain is extended it recomputes age charges from each winner's
@@ -199,7 +219,7 @@ After the normal test build, run these filters from the repository root.
 
 ```sh
 build/hogd/hog_mempool/test/mempool_test \
-  --gtest_filter='Mempool.Repropose*:Mempool.ProducesThree*:Mempool.DiscardSuffix*:Mempool.*Speculative*:Mempool.FailedParent*:Mempool.CommittedChange*'
+  --gtest_filter='Mempool.Repropose*:Mempool.ExtendsValidated*:Mempool.ProducesThree*:Mempool.DiscardSuffix*:Mempool.*Speculative*:Mempool.FailedParent*:Mempool.CommittedChange*'
 build/hogd/hog_auth/hog_auth_test \
   --gtest_filter='AuthVerifyTest.Snapshot*'
 build/hogd/hog_db/hog_db_test \
@@ -208,14 +228,16 @@ build/hogd/hog_db/hog_db_test \
 
 The three-height test checks both published tips before the first commit,
 retries the exact requests, tries an out-of-order commit and extends the
-tail as the front advances.
-It runs each proposal again through validation on the committed parent
+tail as the front advances. It runs each proposal again through validation
+on the committed parent
 and compares the **whole header**, including the storage hash. The tests count
 transactions sent to the auth service, including zero speculative checks
 on an unchanged chain. One test withholds tentative key delivery while
 an unrelated child closes. A grandchild needs the pending threshold and
-must wait. Other cases cover a truncated auth reply, rollback, stale reads
-and a weaker alternate signing of a reserved body.
+must wait. The leadership handoff test keeps just a validated block, builds
+a child, discards and rebuilds it, then commits both. Other cases cover a
+truncated auth reply, rollback, stale reads and a weaker alternate signing
+of a reserved body.
 The auth tests exercise two sibling key rotations, incomplete transfers,
 explicit deletion, missing parents and promotion with zero DB lookups.
 The DB test forks two parents at the same height and compares their

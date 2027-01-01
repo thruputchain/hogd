@@ -145,7 +145,8 @@ contract-wallet addresses.
 
 ## Pipelined block production
 
-After height one, pass each proposed block's ID to the next
+After height one, start from the committed tip or a locally validated
+child of the tip. Pass each proposed block's ID to the next
 `schedulercoord_propose_block` call. A coordinator can finish blocks N
 through N+K before sending the first commit. Commit in order or call
 `schedulercoord_discard_block` on the first unwanted proposal to release

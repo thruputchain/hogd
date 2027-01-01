@@ -219,6 +219,28 @@ Scheduler::get_account_state(const ContractAddress &address)
 }
 
 void
+Scheduler::reserve_validated_txs(const SignedTransactionBatch &txs,
+                                 const TransactionHashBatch &hashes)
+{
+  CHECK_EQ(txs.size(), hashes.size());
+  size_t removed = 0;
+  for (size_t i = 0; i < txs.size(); ++i) {
+    const auto &tx = txs[i].tx;
+    const auto &account = tx.invocation.invoked_address;
+    const TxKey key{.expiry_block_height = tx.uniquifier.block_expiry_height,
+                    .tx_hash = hashes[i]};
+    auto [state, lock] = get_account_state(account);
+    removed += state->txs.erase(key);
+    if (state->txs.empty()) {
+      lock.unlock();
+      ready_accounts_.erase(get_account_key(account));
+    }
+  }
+  size_.fetch_sub(removed, std::memory_order_release);
+  MempoolMetrics::instance().scheduler_pending_tx_count.record(size());
+}
+
+void
 Scheduler::start_pending_nomination(BlockID block_id)
 {
   CHECK_EQ(pending_nomination_.block_id, 0UL);
