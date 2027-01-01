@@ -80,11 +80,9 @@ TEST_F(SyscallAuthConfigTest, WriteAddressRequiredWeightSuccess)
                             .uniquifier = make_new_uniquifier()}},
       *context);
 
-  // Invoke the contract method which calls the syscall
   auto root_res = handler.root_invoke()();
   ASSERT_TRUE(root_res.is_root_success());
 
-  // Commit the transaction
   auto commit_res = handler.try_commit_transaction()();
   ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
 
@@ -105,7 +103,6 @@ TEST_F(SyscallAuthConfigTest, BothAuthConfigSyscalls)
   auto contract_addr = make_contract_address(0);
   setup_grant_storage_token(contract_addr, 1'000'000'000);
 
-  // Generate an Ed25519 key pair
   auto [public_key, _] = ed25519_keygen();
 
   // Create a native contract with a method that calls both syscalls
@@ -163,11 +160,9 @@ TEST_F(SyscallAuthConfigTest, BothAuthConfigSyscalls)
                             .uniquifier = make_new_uniquifier()}},
       *context);
 
-  // Invoke the contract method which calls both syscalls
   auto root_res = handler.root_invoke()();
   ASSERT_TRUE(root_res.is_root_success());
 
-  // Commit the transaction
   auto commit_res = handler.try_commit_transaction()();
   ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
 
@@ -184,7 +179,6 @@ TEST_F(SyscallAuthConfigTest, BothAuthConfigSyscalls)
   ASSERT_EQ(auth_data.public_keys[0]->key.ed25519(), public_key);
   ASSERT_EQ(auth_data.public_keys[0]->max_weight, Weight{5});
 
-  // Verify required weight was set
   ASSERT_EQ(auth_data.required_weight, Weight{3});
 }
 

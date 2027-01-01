@@ -156,8 +156,8 @@ TEST_F(RcqObservationOnFaultTest, HonestObservationOnFaultClosesBlock)
               ExecResult::ExecResultTxDeterministicError);
   }
 
-  ASSERT_NO_THROW(
-      advance_block(BlockExecutionMode::kBlockExecutionModeValidation));
+  ASSERT_TRUE(
+      try_advance_block(BlockExecutionMode::kBlockExecutionModeValidation));
 }
 
 // A forged observation (a value never inserted in the block) on a faulting

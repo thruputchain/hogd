@@ -69,8 +69,9 @@ class BytestringLimitTest : public ::testing::Test,
 protected:
   BytestringLimitTest()
     : NativeContractTestFramework(
-          false, BlockExecutionMode::kBlockExecutionModeProposal, true,
-          std::nullopt, genesis_network_config())
+          /*log=*/false, BlockExecutionMode::kBlockExecutionModeProposal,
+          /*empty_genesis=*/true, /*genesis_cost_model=*/std::nullopt,
+          genesis_network_config())
   {}
 
   void SetUp() override
@@ -215,15 +216,13 @@ TEST_F(BytestringLimitTest, WriteChecksGasBeforeCopying)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
-  ASSERT_TRUE(
-      handler
-          .start_frame(Invocation{.invoked_address = make_contract_address(0),
-                                  .entrypoint = {},
-                                  .gas_limit = kDefaultMaxTxGas,
-                                  .calldata = {}},
-                       std::to_underlying(InvokeFlag::None),
-                       ValidatedAuthTokens{})
-          .has_value());
+  (void)handler.start_frame(Invocation{.invoked_address =
+                                           make_contract_address(0),
+                                       .entrypoint = {},
+                                       .gas_limit = kDefaultMaxTxGas,
+                                       .calldata = {}},
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   const GasAmount cost =
       kSyscallBaseCost + GasCost::bytestring_set(kMaxBytestringLen);

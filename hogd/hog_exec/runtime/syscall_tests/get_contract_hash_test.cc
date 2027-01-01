@@ -232,7 +232,8 @@ TEST_F(GetContractHashTest, SeesDeploymentsOfItsTransaction)
                     co_await deploy(ctx);
                     EXPECT_EQ(co_await get_contract_hash(ctx, &deployed),
                               found(rv32_hash_));
-                    ctx.handler().set_return_buffer(ReturnBuffer{}, true, {});
+                    ctx.handler().set_return_buffer(ReturnBuffer{},
+                                                    /*revert_frame=*/true, {});
                     co_return InvokeStatus<void>{};
                   });
   run(std::move(methods), kCallerAddress, 0);

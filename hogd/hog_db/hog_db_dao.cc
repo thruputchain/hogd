@@ -106,11 +106,11 @@ StorageLongHash
 HogDbDAO::compute_full_db_hash()
 {
   PerThread<LtHash16> per_thread_hash;
-  for_each_state_item([&per_thread_hash](std::span<const std::byte> key,
-                                         uint8_t type,
-                                         std::span<const std::byte> value) {
-    lthash_add_item(*per_thread_hash, key, type, value);
-  });
+  for_each_state_item(
+      [&per_thread_hash](std::span<const std::byte> key, uint8_t type,
+                         std::span<const std::byte> value) noexcept {
+        lthash_add_item(*per_thread_hash, key, type, value);
+      });
 
   LtHash16 db_hash;
   auto ul = per_thread_hash.lock_threads();
@@ -124,7 +124,7 @@ void
 HogDbDAO::for_each_state_item(GetEachCallback fn)
 {
   db_.get_each_parallel([&fn](std::span<const std::byte> key, uint8_t type,
-                              std::span<const std::byte> value) {
+                              std::span<const std::byte> value) noexcept {
     if (is_state_item(key))
       fn(key, type, value);
   });
@@ -139,9 +139,7 @@ HogDbDAO::read_dbtip()
     return raw.error();
 
   DbTip tip;
-  try {
-    x23::deserialize(&tip, x23::BufViewEnd(*raw));
-  } catch (x23::XdrException &e) {
+  if (!x23::try_deserialize(&tip, x23::BufViewEnd(*raw))) [[unlikely]] {
     return HogDbError(HogDbCode::kInternal);
   }
   return tip;
@@ -175,9 +173,7 @@ HogDbDAO::read_cost_model()
   if (!raw)
     return raw.error();
   StorageCostModelXdr cost_model{};
-  try {
-    x23::deserialize(&cost_model, x23::BufViewEnd(*raw));
-  } catch (x23::XdrException &e) {
+  if (!x23::try_deserialize(&cost_model, x23::BufViewEnd(*raw))) [[unlikely]] {
     return HogDbError(HogDbCode::kInternal);
   }
   return StorageCostModel(cost_model);
@@ -221,9 +217,8 @@ HogDbDAO::read_address_average_native_token_age(const Address &addr)
   std::ranges::copy(stored, std::begin(out) + kAddressSize);
 
   NativeTokenAge age;
-  try {
-    x23::deserialize(&age, x23::BufViewEnd(std::span(full)));
-  } catch (x23::XdrException &e) {
+  if (!x23::try_deserialize(&age, x23::BufViewEnd(std::span(full))))
+      [[unlikely]] {
     return HogDbError(HogDbCode::kInternal);
   }
   return age;
@@ -239,9 +234,7 @@ HogDbDAO::read_address_replay_cache_meta(Address const &addr)
     return raw.error();
 
   ReplayCacheMetadata meta;
-  try {
-    x23::deserialize(&meta, x23::BufViewEnd(*raw));
-  } catch (x23::XdrException &e) {
+  if (!x23::try_deserialize(&meta, x23::BufViewEnd(*raw))) [[unlikely]] {
     return HogDbError(HogDbCode::kInternal);
   }
   return meta;
@@ -258,9 +251,7 @@ HogDbDAO::read_address_replay_cache_data(Address const &addr,
     return raw.error();
 
   ReplayCacheData data;
-  try {
-    x23::deserialize(&data, x23::BufViewEnd(*raw));
-  } catch (x23::XdrException &e) {
+  if (!x23::try_deserialize(&data, x23::BufViewEnd(*raw))) [[unlikely]] {
     return HogDbError(HogDbCode::kInternal);
   }
   return data;
@@ -277,9 +268,7 @@ HogDbDAO::read_address_auth_data(const Address &addr)
     return raw.error();
 
   AddressAuthData auth;
-  try {
-    x23::deserialize(&auth, x23::BufViewEnd(*raw));
-  } catch (x23::XdrException &e) {
+  if (!x23::try_deserialize(&auth, x23::BufViewEnd(*raw))) [[unlikely]] {
     return HogDbError(HogDbCode::kInternal);
   }
   return auth;
@@ -297,10 +286,8 @@ HogDbDAO::read_address_metadata(const Address &addr)
     return ret.error();
 
   DeployedContractHash deployed_contract_hash;
-  try {
-    x23::deserialize(&deployed_contract_hash,
-                     x23::BufViewEnd(std::span(encoded)));
-  } catch (x23::XdrException &e) {
+  if (!x23::try_deserialize(&deployed_contract_hash,
+                            x23::BufViewEnd(std::span(encoded)))) [[unlikely]] {
     return HogDbError(HogDbCode::kInternal);
   }
   if (auto v = validate_address_metadata(deployed_contract_hash); !v)
@@ -328,9 +315,8 @@ HogDbDAO::read_contract_code(const SHA256Hash &hash)
   if (item->value.size() != sizeof(uint32_t))
     return HogDbError(HogDbCode::kCorruption);
   uint32_t total = 0;
-  try {
-    x23::deserialize(&total, x23::BufViewEnd(std::span(item->value)));
-  } catch (x23::XdrException &) {
+  if (!x23::try_deserialize(&total, x23::BufViewEnd(std::span(item->value))))
+      [[unlikely]] {
     return HogDbError(HogDbCode::kCorruption);
   }
 
@@ -493,9 +479,7 @@ HogDbDAO::read_retrocausal_queue_block(const ItemKey &key,
     return raw.error();
 
   RetrocausalQueueBlock block;
-  try {
-    x23::deserialize(&block, x23::BufViewEnd(*raw));
-  } catch (x23::XdrException &e) {
+  if (!x23::try_deserialize(&block, x23::BufViewEnd(*raw))) [[unlikely]] {
     return HogDbError(HogDbCode::kInternal);
   }
   // Staging writes a block under its own number with 1 to
@@ -549,9 +533,7 @@ HogDbDAO::read_retrocausal_queue_metadata(const ItemKey &key)
     return raw.error();
 
   RetrocausalQueueMetadata metadata;
-  try {
-    x23::deserialize(&metadata, x23::BufViewEnd(*raw));
-  } catch (x23::XdrException &e) {
+  if (!x23::try_deserialize(&metadata, x23::BufViewEnd(*raw))) [[unlikely]] {
     return HogDbError(HogDbCode::kInternal);
   }
   if (auto v = validate_rcq_metadata(metadata); !v)
@@ -711,7 +693,7 @@ HogDbDAO::get_charged_storage_cost_and_cache_data(
         }
       }
       return std::make_pair(cost_model->get_auth_data_cost(active_keys),
-                            ItemLockCacheData::from_none());
+                            ItemLockCacheData::from_auth_row(std::move(*r)));
     }
   case ItemKeyType::kItemKeyTypeReplayCache:
     assert(key.is_replay_cache());
@@ -737,11 +719,12 @@ HogDbDAO::get_charged_storage_cost_and_cache_data(
         return HogDbError(HogDbCode::kNotFound);
       }
       DeployedContractHash deployed_contract_hash;
-      try {
-        x23::deserialize(&deployed_contract_hash,
-                         x23::BufViewEnd(item.value().value));
-      } catch (x23::XdrException &e) {
-        error("failed to deserialize deployed contract hash: {}", e.what());
+      if (auto decoded =
+              x23::try_deserialize(&deployed_contract_hash,
+                                   x23::BufViewEnd(item.value().value));
+          !decoded) [[unlikely]] {
+        error("failed to deserialize deployed contract hash: {}",
+              decoded.error());
         return HogDbError(HogDbCode::kInternal);
       }
       if (auto v = validate_address_metadata(deployed_contract_hash); !v)
@@ -777,10 +760,10 @@ HogDbDAO::get_charged_storage_cost_and_cache_data(
     case kRetrocausalQueue:
     {
       RetrocausalQueueMetadata meta;
-      try {
-        x23::deserialize(&meta, x23::BufViewEnd(item.value().value));
-      } catch (x23::XdrException &e) {
-        error("failed to deserialize rcq metadata: {}", e.what());
+      if (auto decoded =
+              x23::try_deserialize(&meta, x23::BufViewEnd(item.value().value));
+          !decoded) [[unlikely]] {
+        error("failed to deserialize rcq metadata: {}", decoded.error());
         return HogDbError(HogDbCode::kInternal);
       }
       if (auto v = validate_rcq_metadata(meta); !v)

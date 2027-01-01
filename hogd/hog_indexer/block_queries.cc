@@ -3,10 +3,8 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
-#include <exception>
 #include <memory>
 #include <optional>
-#include <rocksdb/db.h> // NOLINT(misc-header-include-cycle)
 #include <rocksdb/iterator.h>
 #include <span>
 #include <string>
@@ -18,6 +16,7 @@
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_indexer/key_format.h"
+#include "hogd/hog_indexer/rocks_db.h"
 #include "hogd/hog_indexer/status.h"
 #include "indexer.hh"
 #include "pagination.hh"
@@ -71,7 +70,7 @@ IndexDB::block_query_tip() const
   }
   if (!block_queries_ready_.load(std::memory_order_acquire)) {
     // Existing indexes without a complete projection remain unavailable.
-    return IndexerError(IndexerErrorCode::kQueryNotReady);
+    return IndexerError(IndexerErrorCode::kQueryNotSupported);
   }
   return tip;
 }
@@ -99,23 +98,27 @@ IndexDB::read_block_query_record(BlockHeight height) const
   if (!identity_status.ok()) {
     return IndexerError(IndexerErrorCode::kInternal);
   }
-  try {
-    BlockQueryRecord record;
-    IndexerCommittedBlockIdentity identity;
-    x23::deserialize(&record, bytes(stored));
-    x23::deserialize(&identity, bytes(identity_bytes));
-    const auto hash = sha256(record.value);
-    if (record.value.proposal_header.block_height != height ||
-        hash != identity.consensus_hash) {
-      error("block query metadata at {} disagrees with its committed identity",
-            height);
-      return IndexerError(IndexerErrorCode::kInternal);
-    }
-    return VerifiedBlockQueryRecord{.record = std::move(record), .hash = hash};
-  } catch (const std::exception &e) {
-    error("cannot decode block query metadata at {}: {}", height, e.what());
+  BlockQueryRecord record;
+  IndexerCommittedBlockIdentity identity;
+  if (auto decoded = x23::try_deserialize(&record, bytes(stored)); !decoded) {
+    error("cannot decode block query metadata at {}: {}", height,
+          decoded.error());
     return IndexerError(IndexerErrorCode::kInternal);
   }
+  if (auto decoded = x23::try_deserialize(&identity, bytes(identity_bytes));
+      !decoded) {
+    error("cannot decode block query metadata at {}: {}", height,
+          decoded.error());
+    return IndexerError(IndexerErrorCode::kInternal);
+  }
+  const auto hash = sha256(record.value);
+  if (record.value.proposal_header.block_height != height ||
+      hash != identity.consensus_hash) {
+    error("block query metadata at {} disagrees with its committed identity",
+          height);
+    return IndexerError(IndexerErrorCode::kInternal);
+  }
+  return VerifiedBlockQueryRecord{.record = std::move(record), .hash = hash};
 }
 
 IndexerStatus<std::optional<IndexedBlock>>
@@ -152,11 +155,9 @@ IndexDB::get_transactions_by_block(const BlockTransactionQuery &query) const
     if (query.cursor.size() > kMaxBlockCursorBytes) {
       return IndexerError(IndexerErrorCode::kInvalidCursor);
     }
-    try {
-      cursor.emplace();
-      x23::deserialize(&*cursor,
-                       x23::BufView(query.cursor.data(), query.cursor.size()));
-    } catch (const x23::XdrException &) {
+    if (!x23::try_deserialize(&cursor.emplace(),
+                              x23::BufView(query.cursor.data(),
+                                           query.cursor.size()))) {
       return IndexerError(IndexerErrorCode::kInvalidCursor);
     }
     if (cursor->format != kBlockCursorFormat ||
@@ -207,8 +208,8 @@ IndexDB::get_transactions_by_block(const BlockTransactionQuery &query) const
   options.iterate_upper_bound = &upper;
   // Indexed blocks are immutable and never pruned today. The acquired tip
   // precedes this iterator and only exposes completed atomic batches.
-  std::unique_ptr<rocksdb::Iterator> iter(
-      db_->NewIterator(options, db_->DefaultColumnFamily()));
+  std::unique_ptr<rocksdb::Iterator> iter =
+      db_->NewIterator(options, db_->DefaultColumnFamily());
   const auto transaction_count = record->record.transaction_count;
   uint64_t remaining = transaction_count;
   if (cursor) {
@@ -276,7 +277,9 @@ IndexDB::get_transactions_by_block(const BlockTransactionQuery &query) const
                           .block_hash = block_hash,
                           .order = order,
                           .last_hash = page.refs.back().tx_hash};
-    const auto encoded = x23::serialize(next);
+    x23::Buf encoded;
+    const auto encoded_status = x23::try_serialize_to(&encoded, next);
+    CHECK(encoded_status.has_value());
     page.cursor.append_range(
         std::span<const uint8_t>(encoded.data(), encoded.size()));
   }

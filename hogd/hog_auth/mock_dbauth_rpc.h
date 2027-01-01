@@ -126,9 +126,7 @@ private:
 
   void check_should_be_cached(ContractAddress address) const
   {
-    if (addresses_that_should_be_cached_.contains(address)) {
-      throw std::runtime_error("Address should be cached but is not");
-    }
+    CHECK(!addresses_that_should_be_cached_.contains(address));
   }
 
   std::unordered_map<ContractAddress, AddressAuthData, SipHash24Hasher>

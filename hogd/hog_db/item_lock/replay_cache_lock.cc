@@ -138,7 +138,7 @@ ReplayCacheLock::get_base(const LockContext &ctx,
     }
   }
 
-  std::unique_lock<x23::TestLock> ul(bases_lock_);
+  std::unique_lock<x23::SharedLock> ul(bases_lock_);
 
   // Seems dumb to double check, but x23::SharedLock doesn't support upgrades,
   // and I'd rather not have wasted accesses to the db.

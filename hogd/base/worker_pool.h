@@ -100,25 +100,33 @@ public:
         [p = std::move(promise), fn = std::forward<Func>(func)] mutable {
           // handle void return values
           if constexpr (std::is_void_v<Ret>) {
+#ifdef __cpp_exceptions
             try {
+#endif
               fn();
+#ifdef __cpp_exceptions
             } catch (...) {
               warn("exception in worker_pool::submit(); rethrowing");
               p.set_exception(std::current_exception());
               return;
             }
+#endif
             p.set_value();
           }
           // otherwise handle the general return value case
           else {
             Ret ret;
+#ifdef __cpp_exceptions
             try {
+#endif
               ret = fn();
+#ifdef __cpp_exceptions
             } catch (...) {
               warn("exception in worker_pool::submit(); rethrowing");
               p.set_exception(std::current_exception());
               return;
             }
+#endif
             p.set_value(ret);
           }
         });

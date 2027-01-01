@@ -20,14 +20,13 @@
 
 #include "event.hh"
 #include "event_outbox_internal.hh"
+#include "event_rpc.hh"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/perthread.h"
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
-#include "hogd/container/merkle/allocator.h"
-#include "hogd/container/merkle/merkle_trie.h"
-#include "hogd/container/merkle/node.h"
 #include "hogd/container/merkle/outbound_tree.h"
+#include "hogd/xdr/events_hasher.h"
 #include "indexer.hh"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
@@ -62,14 +61,14 @@ struct EventWithBody {
 using EventWithBodyBatch = std::vector<detail::EventWithBody>;
 
 struct ReusableEventBlockContextData {
-  ReusableEventBlockContextData(std::unique_ptr<MerkleTriePrefix> trie,
+  ReusableEventBlockContextData(PerThread<EventsHasher> events_hasher,
                                 std::unique_ptr<OutboundTree> outbound_tree,
                                 PerThread<detail::EventContext> buffers)
-    : trie(std::move(trie)), outbound_tree(std::move(outbound_tree)),
-      buffers(std::move(buffers))
+    : events_hasher(std::move(events_hasher)),
+      outbound_tree(std::move(outbound_tree)), buffers(std::move(buffers))
   {}
 
-  std::unique_ptr<MerkleTriePrefix> trie;
+  PerThread<EventsHasher> events_hasher;
   std::unique_ptr<OutboundTree> outbound_tree;
   PerThread<detail::EventContext> buffers;
 
@@ -199,9 +198,7 @@ public:
   // block.
   EventBlockContext(std::string_view work_directory, BlockID block_id,
                     x23::UniqueFd events_file)
-    : trie_(std::make_unique<MerkleTriePrefix>(
-          /*alocator_type=*/Allocator<Node>::Type::kBump)),
-      outbound_tree_(std::make_unique<OutboundTree>()),
+    : outbound_tree_(std::make_unique<OutboundTree>()),
       work_directory_(work_directory), block_id_(block_id),
       events_file_(std::move(events_file))
   {
@@ -231,16 +228,15 @@ public:
   // was not called). Events must only be emitted while an executor handle is
   // held.
   //
-  // Keep [body] paired with its event log for the durable indexer outbox. Its
-  // nondeterministic proposal data, but not its signature wrapper, is hashed
-  // into the consensus event trie.
+  // [event]'s lengths must fit its pair, which goes to the events file as it
+  // is.
   //
   // [outbound] is the transaction's outbound messages, for the block's
   // outbound tree, which finish_file() writes beside the events file.
-  x23::MaybeAsync<bool> add_event(const TxEventLog &event,
-                                  const ProposedTransaction &body,
+  x23::MaybeAsync<bool> add_event(const EncodedTxEvent &event,
                                   std::span<const OutboundMessage> outbound);
-  SHA256Hash get_root_hash();
+  // ProposalHeader::events_hash, over every event add_event() was given.
+  EventsHash get_events_hash();
   // The root of the block's outbound tree (ProposalHeader::outbound_hash):
   // every message add_event() was given, each once.
   OutboundHash get_outbound_hash() const;
@@ -311,7 +307,7 @@ private:
   // wins.
   //
   // The name is many-to-one over blocks, not one-to-one: every empty block
-  // shares one name (the empty-trie root is a constant), and two identical
+  // shares one name (the hash of no events is a constant), and two identical
   // nominations share one.  So the file is not owned by the block that created
   // it, and a link() that treats EEXIST as success is what keeps it immutable
   // once published -- a rename would let a later block silently replace an
@@ -345,7 +341,7 @@ private:
 
   x23::Async<void> await_pending_writes_done();
 
-  std::unique_ptr<MerkleTriePrefix> trie_;
+  PerThread<EventsHasher> events_hasher_;
   std::unique_ptr<OutboundTree> outbound_tree_;
   std::string work_directory_;
   BlockID block_id_;

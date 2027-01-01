@@ -20,6 +20,7 @@
 #include "x23/corosync.h"
 #include "x23/refcnt.h"
 #include "x23/rpc.h"
+#include "x23/serialize.h"
 #include "x23/sockio.h"
 
 namespace hogd {
@@ -61,8 +62,8 @@ private:
     auth_db_client_t client;
     BlockHeight height;
 
-    x23::Async<void> operator()(ChunkPosition position,
-                                ChunkItems<KeyChange> changes);
+    [[nodiscard]] x23::Async<x23::XdrStatus<void>>
+    operator()(ChunkPosition position, ChunkItems<KeyChange> changes);
   };
   using KeyChangeRunSender = ChunkRunSender<KeyChange, ForwardKeyChangeChunk>;
 
@@ -73,7 +74,7 @@ private:
     AuthCard card;
     client_ref_t client_ref;
     std::unique_ptr<KeyChangeRunSender> sender;
-    x23::Async<void> future;
+    x23::Async<x23::XdrStatus<void>> future;
   };
 
   static x23::Async<std::optional<auth_db_client_t>>

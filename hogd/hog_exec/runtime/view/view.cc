@@ -67,31 +67,27 @@ View::run_view_transaction(StorageSnapshotCache &snapshot_cache,
     };
 
     auto r = syscall_handler.start_frame(parent_frame_invocation, 0, {});
-    if (!r.has_value()) {
-      co_return ExpectedViewResult{TransactionViewStatus::InternalError};
-    }
     // the stashed parent trace is only non-null if tracing is on
-    CHECK(!r.value());
+    CHECK(!r);
   }
 
   // Forwarded tokens arrive serialized; decode them under the chain's depth
   // limit, as MintAuthToken decodes the tokens it mints.
   std::vector<RegisteredAuthToken> forwarded_tokens;
-  try {
-    for (auto const &token : query.forwarded_tokens) {
-      x23::deserialize(
-          &forwarded_tokens.emplace_back(),
-          x23::BufView{token.bytes.data(), token.bytes.size()},
-          size_t{syscall_handler.config_params().max_auth_token_depth});
+  for (auto const &token : query.forwarded_tokens) {
+    if (auto status = x23::try_deserialize(
+            &forwarded_tokens.emplace_back(),
+            x23::BufView{token.bytes.data(), token.bytes.size()},
+            size_t{syscall_handler.config_params().max_auth_token_depth});
+        !status) [[unlikely]] {
+      if (status.error() != x23::XdrErrorCode::kMalformed) {
+        co_return ExpectedViewResult{TransactionViewStatus::InternalError};
+      }
+      ExpectedViewResult result(TransactionViewStatus::InvalidInput);
+      result.error_code() =
+          SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput;
+      co_return result;
     }
-  } catch (x23::XdrException const &) {
-    ExpectedViewResult result(TransactionViewStatus::InvalidInput);
-    result.error_code() =
-        SyscallErrorCode::kSyscallErrorCodeInvalidSyscallInput;
-    co_return result;
-  } catch (...) {
-    error("unrecoverable: failed to decode forwarded auth tokens");
-    co_return ExpectedViewResult{TransactionViewStatus::InternalError};
   }
 
   // No expiry_height validation here: a token that expired before the current

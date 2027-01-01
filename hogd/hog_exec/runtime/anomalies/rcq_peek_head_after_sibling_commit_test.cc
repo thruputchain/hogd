@@ -330,9 +330,9 @@ TEST_F(RcqPeekHeadAfterSiblingCommitTest,
             SyscallErrorCode::kSyscallErrorCodeNoRetrocausalQueueEntry);
   EXPECT_EQ(consumed_entry_, (std::vector<uint8_t>{77}));
 
-  std::optional<StorageShortHash> validation_hash;
-  ASSERT_NO_THROW(validation_hash = advance_block(
-                      BlockExecutionMode::kBlockExecutionModeValidation))
+  const auto validation_hash =
+      try_advance_block(BlockExecutionMode::kBlockExecutionModeValidation);
+  ASSERT_TRUE(validation_hash)
       << "value-based reconciliation accepts the consume because {77} was "
          "inserted by a committing sibling in the same block";
   EXPECT_TRUE(proposal_hash == *validation_hash)
@@ -417,9 +417,9 @@ TEST_F(RcqPeekHeadAfterSiblingCommitTest,
   EXPECT_EQ(peek_entry_, (std::vector<uint8_t>{10}));
   EXPECT_EQ(consumed_entry_, (std::vector<uint8_t>{10}));
 
-  std::optional<StorageShortHash> validation_hash;
-  ASSERT_NO_THROW(validation_hash = advance_block(
-                      BlockExecutionMode::kBlockExecutionModeValidation));
+  const auto validation_hash =
+      try_advance_block(BlockExecutionMode::kBlockExecutionModeValidation);
+  ASSERT_TRUE(validation_hash);
   EXPECT_TRUE(proposal_hash == *validation_hash);
 
   auto result =

@@ -20,6 +20,7 @@ SyscallBridgeHost::SyscallBridgeHost(ExternHostCallContext context,
 {}
 
 HostResult
+// NOLINTNEXTLINE(bugprone-exception-escape): allocation failure is fatal.
 SyscallBridgeHost::ecall(MachineView view, const EcallArgs &args) noexcept
 {
   last_result_.reset();
@@ -32,12 +33,7 @@ SyscallBridgeHost::ecall(MachineView view, const EcallArgs &args) noexcept
   // guest memory to syscall_entry; this rollback is specific to the test
   // bridge.
   const std::span<const uint8_t> view_memory = view.memory();
-  std::vector<uint8_t> scratch;
-  try {
-    scratch.assign(view_memory.begin(), view_memory.end());
-  } catch (...) {
-    return HostResult::trap();
-  }
+  std::vector<uint8_t> scratch(view_memory.begin(), view_memory.end());
   const std::span<uint8_t> memory(scratch.data(), scratch.size());
   ExecutionContext context{
       .memory = std::as_writable_bytes(memory),
@@ -46,13 +42,8 @@ SyscallBridgeHost::ecall(MachineView view, const EcallArgs &args) noexcept
 
   // This bridge drives the non-suspending Machine, whose run loop has no way
   // to yield, so it blocks on the syscall result rather than awaiting it.
-  SyscallResult result = {};
-  try {
-    result = entry_(context_, context, args.a0, args.a1, args.a2, args.a3,
-                    args.a4, args.a5, args.a6, args.a7)();
-  } catch (...) {
-    return HostResult::trap();
-  }
+  auto result = entry_(context_, context, args.a0, args.a1, args.a2, args.a3,
+                       args.a4, args.a5, args.a6, args.a7)();
   last_result_ = result;
 
   if (result.first.has_value()) {

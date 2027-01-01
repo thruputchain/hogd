@@ -165,7 +165,8 @@ template<typename Ret, typename... Args>
 class UniqueFunction<Ret(Args...) const noexcept> {
 public:
   UniqueFunction() = default;
-  template<typename F> requires invocable_r<Ret, F, Args...>
+  template<typename F>
+  requires std::is_nothrow_invocable_r_v<Ret, const std::decay_t<F> &, Args...>
   UniqueFunction(F &&func)
   {
     using Invoker = detail::Invoker<std::decay_t<F>, Ret, Args...>;
@@ -193,7 +194,7 @@ public:
 
   explicit operator bool() const noexcept { return !!invoker_; }
 
-  Ret operator()(Args &&...args) const noexcept
+  Ret operator()(Args... args) const noexcept
   {
     return invoker_->operator()(std::forward<Args>(args)...);
   }

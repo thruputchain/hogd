@@ -318,7 +318,7 @@ protected:
       EXPECT_EQ(charged.error(), HogDbError{HogDbCode::kNotFound});
       return {0, ItemLockCacheData::from_none()};
     }
-    return *charged;
+    return std::move(*charged);
   }
 
   int64_t snapshot_price() { return narrow(snapshot().first); }
@@ -853,7 +853,6 @@ TEST_F(RetrocausalQueueLockTest, SharedCommitRacingAnExclusiveCommit)
   }
   seed_bytestring(40);
   ASSERT_EQ(snapshot_price(), 12400);
-  const auto block_start = snapshot();
   const ItemChange shared = insert({0xb2});
 
   // The other transaction: waits for each lock to be finalized, then takes it
@@ -892,7 +891,7 @@ TEST_F(RetrocausalQueueLockTest, SharedCommitRacingAnExclusiveCommit)
   for (size_t i = 0; i < attempts && overtaken.empty() &&
                      std::chrono::steady_clock::now() < deadline;
        ++i) {
-    ItemLock lock(block_start);
+    ItemLock lock(snapshot());
     ItemChange deletion{Deletion{}};
     CHECK(
         lock.try_atomic_change_lock(nullptr, &deletion, context()).has_value());

@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <memory>
 #include <mutex>
 #include <stop_token>
@@ -51,13 +50,6 @@ struct TransferChunkView {
   ChunkItems<Delta> deltas;
 };
 
-size_t
-xdr_size(const TransferChunkView &view)
-{
-  return x23::xdr_size(view.block) + x23::xdr_size(view.chunk_index) +
-         x23::xdr_size(view.chunk_count) + xdr_size(view.deltas);
-}
-
 void
 xdr_serialize(auto &serializer, const TransferChunkView &view)
 {
@@ -77,7 +69,7 @@ namespace hogd {
 namespace {
 // Issues one chunk of [block_height]'s run. The record is serialized from
 // [deltas] in place, before the call first suspends.
-x23::Async<void>
+[[nodiscard]] x23::Async<x23::XdrStatus<void>>
 send_transfer_chunk(BackgroundCommitWorker::sched_db_client_t *sched_db_client,
                     BlockHeight block_height, ChunkPosition position,
                     ChunkItems<Delta> deltas)
@@ -86,7 +78,8 @@ send_transfer_chunk(BackgroundCommitWorker::sched_db_client_t *sched_db_client,
                                .chunk_index = position.index,
                                .chunk_count = position.count,
                                .deltas = deltas};
-  co_await sched_db_client->scheddb_native_tokens_transferred_chunk(view);
+  return SchedDb1::try_client{sched_db_client->__send_call}
+      .scheddb_native_tokens_transferred_chunk(view);
 }
 
 // Sends a committed block's balance deltas to the scheduler as a run of
@@ -115,7 +108,11 @@ dispatch_balance_deltas(
                                                      block_height, position,
                                                      deltas);
                         });
-  sender.send()();
+  if (auto status = sender.try_send()(); !status) {
+    panic("background commit of block {} failed; its scheduler callback is "
+          "lost: {}",
+          block_height, status.error());
+  }
 }
 } // namespace
 
@@ -134,31 +131,11 @@ BackgroundCommitWorker::submit_job(BlockHeight block_height,
 void
 BackgroundCommitWorker::commit_job(Job &job)
 {
-  // This runs on a std::jthread, where an escaping throw is std::terminate
-  // with no message. The scheduler callback is a post-commit side effect the
-  // mempool gates the next block on, so once it fails the chain stalls either
-  // way; fail stop with the height and the cause instead (issue #2332). The
-  // noexcept wrappers keep a throw from panic()'s own formatting inside the
-  // fail stop.
-  try {
-    auth_change_subscription_manager_.detached_publish_auth_changes(
-        job.block_height_, std::move(job.key_change_batch_));
-    if (sched_db_client_) {
-      dispatch_balance_deltas(job.block_height_, std::move(job.balance_deltas_),
-                              max_deltas_per_chunk_, *sched_db_client_);
-    }
-  } catch (const std::exception &e) {
-    [&]() noexcept {
-      panic("background commit of block {} failed; its scheduler callback is "
-            "lost: {}",
-            job.block_height_, e.what());
-    }();
-  } catch (...) {
-    [&]() noexcept {
-      panic("background commit of block {} failed; its scheduler callback is "
-            "lost",
-            job.block_height_);
-    }();
+  auth_change_subscription_manager_.detached_publish_auth_changes(
+      job.block_height_, std::move(job.key_change_batch_));
+  if (sched_db_client_) {
+    dispatch_balance_deltas(job.block_height_, std::move(job.balance_deltas_),
+                            max_deltas_per_chunk_, *sched_db_client_);
   }
 }
 

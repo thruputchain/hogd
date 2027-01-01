@@ -49,7 +49,7 @@ public:
     return SchedGatewayIntroOutcome::SchedGatewayIntroSuccess;
   }
 
-  x23::Async<SchedGatewaySubmitOutcomeBatch>
+  x23::Async<SchedGatewaySubmitBatchResult>
   schedgateway_submit_tx_batch(ParallelSignedTransactionBatch batch)
   {
     return coord_->submit_unvetted_with_outcomes(std::move(batch));

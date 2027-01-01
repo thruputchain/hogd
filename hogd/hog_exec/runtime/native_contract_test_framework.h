@@ -78,7 +78,7 @@ public:
   CoordWrapper(uint16_t port)
     : coord_client_([port] {
         return make_srpc_client<DbSched1>(x23::HostPort{"localhost", port},
-                                          false);
+                                          /*retry=*/false);
       }())
   {}
 
@@ -105,7 +105,7 @@ private:
 
   static client_t connect_to_event_sched_server(uint16_t port)
   {
-    auto server_addr = x23::HostPort{"localhost", port}.to_addr(true);
+    auto server_addr = x23::HostPort{"localhost", port}.to_addr(/*dns=*/true);
     if (!server_addr) {
       panic("Failed to connect to event server");
     }
@@ -194,7 +194,7 @@ public:
     if (logging_enabled) {
       enable_logging();
     }
-    BlockIDStateManager::throw_on_error_ = true;
+    BlockIDStateManager::panic_on_error_ = true;
     initialize(mode, empty_genesis, genesis_cost_model, genesis_network_config,
                db_max_message_size);
     if (logging_enabled) {

@@ -13,7 +13,6 @@
 #include <ranges>
 #include <set>
 #include <span>
-#include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -341,33 +340,20 @@ struct IntHasher {
 
 } // namespace
 
-TEST(ConcurrentMap, DestructiveIterationDoubleDestroyOnException)
+TEST(ConcurrentMap, DestructiveIterationDestroysEachValueOnce)
 {
-
   destroy_count.store(0, std::memory_order_relaxed);
-
   constexpr int kNumEntries = 4;
-  constexpr int kThrowAfter = 2;
-
   {
-    ConcurrentMap<int, DestroyCounter, IntHasher> map(16);
-
+    // One bucket, so the walk follows a chain.
+    ConcurrentMap<int, DestroyCounter, IntHasher> map(1);
     for (int i = 0; i < kNumEntries; i++) {
       map.insert_or_get(i, i);
     }
-
-    std::atomic<int> callback_count{0};
-    EXPECT_THROW(map.for_each_parallel_destructive(
-                     [&](std::pair<const int &, DestroyCounter &>) {
-                       if (callback_count.fetch_add(
-                               1, std::memory_order_relaxed) >= kThrowAfter) {
-                         throw std::runtime_error(
-                             "simulated exception in destructive callback");
-                       }
-                     }),
-                 std::runtime_error);
+    map.for_each_parallel_destructive(
+        [](std::pair<const int &, DestroyCounter &>) {});
+    EXPECT_EQ(destroy_count.load(std::memory_order_relaxed), kNumEntries);
   }
-
   EXPECT_EQ(destroy_count.load(std::memory_order_relaxed), kNumEntries);
 }
 
@@ -760,41 +746,6 @@ TEST(ConcurrentMap, SkipDestructorsRecyclesAnEmptyBucketArray)
     }
   }
   EXPECT_EQ(counts.frees_since(), 0U);
-  EXPECT_EQ(skipped_destroy_count.load(std::memory_order_relaxed), 0);
-}
-
-TEST(ConcurrentMap, SkipDestructorsRecyclesAfterAThrowingIteration)
-{
-  using map_t = skip_map_t<2>;
-  constexpr size_t kBuckets = 16;
-  constexpr int kNumEntries = 50;
-  constexpr int kThrowAfter = 2;
-
-  skipped_destroy_count.store(0, std::memory_order_relaxed);
-  {
-    map_t map(kBuckets);
-    for (int i = 0; i < kNumEntries; i++) {
-      ASSERT_NE(map.insert_or_get(i, i), nullptr);
-    }
-    std::atomic<int> callback_count{0};
-    EXPECT_THROW(map.for_each_parallel_destructive(
-                     [&](std::pair<const int &, SkippedValue<2> &>) {
-                       if (callback_count.fetch_add(
-                               1, std::memory_order_relaxed) >= kThrowAfter) {
-                         throw std::runtime_error(
-                             "simulated exception in destructive callback");
-                       }
-                     }),
-                 std::runtime_error);
-  }
-  {
-    BucketArrayCounts before_map;
-    map_t map(kBuckets);
-    EXPECT_EQ(before_map.allocs_since(), 0U); // reused
-    for (int i = 0; i < kNumEntries; i++) {
-      EXPECT_EQ(map.get(i), nullptr);
-    }
-  }
   EXPECT_EQ(skipped_destroy_count.load(std::memory_order_relaxed), 0);
 }
 
