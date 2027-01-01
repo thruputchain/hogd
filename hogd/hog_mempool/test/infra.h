@@ -99,6 +99,7 @@ public:
     // directory that outlives the instance to restart a stack over the
     // database an earlier instance committed to.
     std::string db_directory;
+    std::string age_db_directory;
   };
 
   // Brings up the whole stack and registers every subsystem with the mempool.

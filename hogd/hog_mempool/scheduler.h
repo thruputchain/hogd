@@ -12,11 +12,13 @@
 #include <utility>
 #include <vector>
 
+#include "consensus.hh"
 #include "db_sched.hh"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/hog_mempool/age_store.h"
 #include "hogd/hog_mempool/block_transfers.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/xdr/signed_transaction_hash.h"
@@ -35,11 +37,17 @@ public:
   static constexpr BlockHeight kTransactionOutcomeBlockLifetime = 50;
   static constexpr size_t kMaxTransactionOutcomes = 50'000'000;
 
-  explicit Scheduler(BlockHeight current_block) : current_block_(current_block)
+  explicit Scheduler(BlockHeight current_block,
+                     std::unique_ptr<SchedulerAgeStore> store = nullptr)
+    : age_store_(std::move(store)), current_block_(current_block)
   {}
 
   // Restore the committed balance set before admitting any transactions.
   void restore_balances(const DbBalancePage &page);
+
+  // The caller waits for all committed transfers before advancing the marker.
+  bool persistent_ages() const { return age_store_ != nullptr; }
+  x23::Async<void> checkpoint_ages(const ConsensusValue &tip);
 
   // Which submission path a batch for [add_txs()] came from, which decides
   // what happens to a submission whose body is already cached under a
@@ -420,6 +428,10 @@ private:
       const SignedTransaction &tx, NativeTokenAge &native_token_age,
       uint128_t &native_tokens_spent_by_this_account, BlockHeight block_height);
 
+  // Load dormant accounts under the same bucket lock as first funding.
+  std::pair<AccountState *, std::unique_lock<std::mutex>>
+  find_account(const ContractAddress &address);
+
   std::pair<AccountState *, std::unique_lock<std::mutex>>
   get_account_state(const ContractAddress &address);
 
@@ -474,6 +486,8 @@ private:
       txs_;
   SynchronizedMap<TransactionHash, std::shared_ptr<TxValue>, SipHash24Hasher>
       txs_by_body_;
+  std::unique_ptr<SchedulerAgeStore> age_store_;
+
   // Per-account scheduler state, including native-token ages and the account
   // runqueue.
   SynchronizedMap<ContractAddress, AccountState, SipHash24Hasher> accounts_;

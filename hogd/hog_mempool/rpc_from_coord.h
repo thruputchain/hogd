@@ -34,6 +34,7 @@
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/genesis/genesis_constants.h"
+#include "hogd/hog_mempool/age_store.h"
 #include "hogd/hog_mempool/config_hash.h"
 #include "hogd/hog_mempool/registration.h"
 #include "hogd/hog_mempool/rpc_from_auth.h"
@@ -85,11 +86,12 @@ public:
 
   MempoolCoordinatorRpc(MempoolDbRpc *db_rpc, MempoolAuthRpc *auth_rpc,
                         NetworkHash network_hash, size_t mempool_tx_size_limit,
-                        size_t num_exec_shards = 1)
+                        size_t num_exec_shards = 1,
+                        AgeStoreConfig age_store = {})
     : db_rpc_(db_rpc), auth_rpc_(auth_rpc),
       network_hash_(std::move(network_hash)),
       mempool_tx_size_limit_(static_cast<ssize_t>(mempool_tx_size_limit)),
-      num_exec_shards_(num_exec_shards)
+      num_exec_shards_(num_exec_shards), age_store_config_(std::move(age_store))
   {
     Health::instance().set_status(Health::Status::kStarting)();
   }
@@ -301,6 +303,10 @@ public:
       DbBalancePage root{};
       root.balances.push_back({.address = kGenesisRootContractAddress});
       scheduler_->restore_balances(root);
+      if (scheduler_->persistent_ages()) {
+        co_await wait_for_transfer_data(0);
+        co_await scheduler_->checkpoint_ages(last_committed_block_.value);
+      }
       co_await Health::instance().set_current_block_height(0);
       MempoolMetrics::instance().current_block_height.record(0);
       MempoolMetrics::instance().scheduler_pending_tx_count.record(
@@ -698,8 +704,21 @@ private:
 
     const BlockHeight height =
         last_committed_block_.value.proposal_header.block_height;
-    auto scheduler = std::make_shared<Scheduler>(height);
-    if (height >= 0) {
+    std::unique_ptr<SchedulerAgeStore> store;
+    if (!age_store_config_.path.empty()) {
+      co_await default_coropoll().pool_.bg();
+      auto opened = SchedulerAgeStore::open(age_store_config_,
+                                            last_committed_block_.value);
+      if (!opened) {
+        X23_THROW_OR_ABORT(std::runtime_error(opened.error()));
+      }
+      store = std::move(*opened);
+      info("scheduler age RAMDB '{}' at height {}: {}", age_store_config_.path,
+           height, store->recovered_tip() ? "recovered" : "initializing");
+    }
+    const bool recovered = store && store->recovered_tip();
+    auto scheduler = std::make_shared<Scheduler>(height, std::move(store));
+    if (height >= 0 && !recovered) {
       uint64_t remaining = 0;
       do {
         auto result =
@@ -715,6 +734,7 @@ private:
         scheduler->restore_balances(page);
         remaining = page.remaining;
       } while (remaining != 0);
+      co_await scheduler->checkpoint_ages(last_committed_block_.value);
     }
     scheduler_ = std::move(scheduler);
     Registration::registration().publish_event_canonical_tip(
@@ -951,6 +971,7 @@ private:
   const NetworkHash network_hash_;
   const ssize_t mempool_tx_size_limit_;
   const size_t num_exec_shards_;
+  const AgeStoreConfig age_store_config_;
 
   std::unique_ptr<coord_sched_client_t> coord_client_;
   std::shared_ptr<db_sched_client_t> db_sched_client_;

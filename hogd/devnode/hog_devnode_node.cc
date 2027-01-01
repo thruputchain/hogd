@@ -64,7 +64,6 @@
 #include "hogd/hog_indexer/status.h"
 #include "hogd/hog_mempool/registration.h"
 #include "hogd/hog_mempool/rpc_from_coord.h"
-#include "hogd/hog_mempool/scheduler.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/ramdb/constants.h"
 #include "hogd/ramdb/loglet.h"
@@ -426,7 +425,7 @@ preflight_data_dir_metadata(
     }
     // Directory setup runs before this preflight. Empty subsystem directories
     // are a fresh skeleton; any persisted file requires compatible metadata.
-    for (const auto *name : {"ramdb", "events", "indexer"}) {
+    for (const auto *name : {"ramdb", "events", "indexer", "scheduler"}) {
       const auto subsystem = *data_dir / name;
       if (!std::filesystem::exists(subsystem, ec)) {
         if (ec) {

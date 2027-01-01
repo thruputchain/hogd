@@ -3037,6 +3037,13 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         // before clearing the caches because [committed_cache] may point into
         // [validated_block_cache_].
         CHECK_PTR(commit_plan.committed_cache);
+        if (scheduler_->persistent_ages()) {
+          // The DB reports balance deltas asynchronously. The age guard was
+          // released above so that callback can finish before we sync.
+          const auto &tip = commit_plan.committed_cache->db_tip.value;
+          co_await wait_for_transfer_data(tip.proposal_header.block_height);
+          co_await scheduler_->checkpoint_ages(tip);
+        }
         last_committed_block_ = commit_plan.committed_cache->db_tip;
         const size_t committed_tx_count =
             commit_plan.committed_cache->txs.size();

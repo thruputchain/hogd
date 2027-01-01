@@ -2,6 +2,7 @@ add_subdirectory(test)
 
 add_library(
   hog_mempool
+  age_store.cc
   rpc_from_coord.cc
   scheduler.cc
 )
@@ -16,6 +17,7 @@ target_link_libraries(
   merkle
   metrics
   protocol
+  ramdb
   runtime
 )
 

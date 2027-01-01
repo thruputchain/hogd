@@ -2465,9 +2465,12 @@ TEST(Mempool, NewlyDeployedContractNativeTokenCount)
             static_cast<uint128_t>(*deployed_address_balance));
 }
 
-TEST(Mempool, RestartSeedsBalanceAsReceivedAtTip)
+void
+check_age_restart(bool persistent)
 {
   TmpDir db_dir;
+  TmpDir age_dir;
+  const std::string age_path = persistent ? age_dir.directory() : std::string{};
   const auto [tx, deployed_address] =
       make_deploy_and_transfer_tx(/*amount=*/100'000'000);
 
@@ -2475,7 +2478,8 @@ TEST(Mempool, RestartSeedsBalanceAsReceivedAtTip)
   NativeTokenAge age_before_restart{};
   {
     MempoolTestInfra server(
-        MempoolTestInfra::Options{.db_directory = db_dir.directory()});
+        MempoolTestInfra::Options{.db_directory = db_dir.directory(),
+                                  .age_db_directory = age_path});
     server.deploy_built_contract_to_address(kDeployAndTransferAddress,
                                             "deploy_and_transfer.rv32a");
     server.mempool_coord_rpc().schedulercoord_submit_vetted(
@@ -2495,6 +2499,16 @@ TEST(Mempool, RestartSeedsBalanceAsReceivedAtTip)
     // The scheduler has applied the funding transfer to its cache: every
     // token received at the funding height.
     server.mempool_coord_rpc().wait_for_transfer_data(funded_height)();
+    if (persistent) {
+      // Advance past funding so a balance-only rebuild cannot pass as a
+      // successful recovery of the original receipt height.
+      const auto next = server.mempool_coord_rpc().schedcoord_get_tip()();
+      ASSERT_EQ(next.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
+      const auto empty = propose_block(server, next.db_tip());
+      ASSERT_EQ(empty.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+      ASSERT_EQ(commit_block(server, next.db_tip(), empty.proposed_block()),
+                SchedulerCommitOutcome::SchedulerCommitOK);
+    }
     auto [cached_age, lock] =
         server.mempool_coord_rpc().scheduler()->get_cached_native_token_age(
             deployed_address);
@@ -2506,14 +2520,15 @@ TEST(Mempool, RestartSeedsBalanceAsReceivedAtTip)
               funded_height);
   }
 
-  // Stopping commits nothing more, so the funding block is the recovered tip.
   MempoolTestInfra restarted(
       MempoolTestInfra::Options{.skip_genesis_block = true,
-                                .db_directory = db_dir.directory()});
+                                .db_directory = db_dir.directory(),
+                                .age_db_directory = age_path});
   const SchedulerGetTipResult tip =
       restarted.mempool_coord_rpc().schedcoord_get_tip()();
   ASSERT_EQ(tip.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
-  ASSERT_EQ(tip.db_tip().value.proposal_header.block_height, funded_height);
+  ASSERT_EQ(tip.db_tip().value.proposal_header.block_height,
+            funded_height + (persistent ? 1 : 0));
 
   const HogDbStatus<int128_t> balance =
       restarted.read_address_balance(deployed_address);
@@ -2526,6 +2541,16 @@ TEST(Mempool, RestartSeedsBalanceAsReceivedAtTip)
                 recovered_age->num_native_tokens[kNativeTokenAgeGroupReceived]),
             static_cast<uint128_t>(*balance));
   EXPECT_EQ(*recovered_age, age_before_restart);
+}
+
+TEST(Mempool, RestartSeedsBalanceAsReceivedAtTip)
+{
+  check_age_restart(/*persistent=*/false);
+}
+
+TEST(Mempool, SchedulerRamdbPreservesReceiptHeightAcrossRestart)
+{
+  check_age_restart(/*persistent=*/true);
 }
 
 TEST(Mempool, CommitBlockNotFound)

@@ -477,9 +477,9 @@ TEST_P(CommitSyncBoundaryTest, BalanceRecoveryRejectsCorruptBalance)
   EXPECT_EQ(h.sched->dbsched_get_balance_page(0, 0).result(),
             DbSchedResult::DbSchedResultError);
   const auto key = make_address_key(account, Prefix::kBalance);
-  constexpr std::array<std::byte, 1> truncated{};
+  constexpr std::array<std::byte, 1> kTruncated{};
   ASSERT_TRUE(
-      db.get_ramdb().put(std::as_bytes(std::span(key)), kNNInt128, truncated));
+      db.get_ramdb().put(std::as_bytes(std::span(key)), kNNInt128, kTruncated));
   EXPECT_EQ(h.sched->dbsched_get_balance_page(0, 0).result(),
             DbSchedResult::DbSchedResultError);
 }

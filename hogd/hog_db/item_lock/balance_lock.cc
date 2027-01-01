@@ -13,7 +13,6 @@
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/status.h"
-#include "types.hh"
 
 namespace hogd {
 

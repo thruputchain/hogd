@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "consensus.hh"
 #include "db_sched.hh"
 #include "hogd/base/async_join.h"
 #include "hogd/base/average_age.h"
@@ -27,6 +28,7 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/hog_mempool/age_store.h"
 #include "hogd/hog_mempool/block_transfers.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/xdr/signed_transaction_hash.h"
@@ -37,7 +39,6 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/corosync.h"
-#include "x23/serialize.h"
 #include "x23/vec.h"
 #include "x23/x23/async.h"
 
@@ -112,10 +113,41 @@ Scheduler::restore_balances(const DbBalancePage &page)
     NativeTokenAge age{.address = row.address};
     age.num_native_tokens[kNativeTokenAgeGroupReceived] = row.amount;
     age.average_ages[kNativeTokenAgeGroupReceived] = height;
+    if (age_store_) {
+      age_store_->stage(age);
+      continue;
+    }
     auto [state, lock] =
         accounts_.insert(row.address, AccountState{.native_token_age = age});
     CHECK_PTR(state);
   }
+}
+
+x23::Async<void>
+Scheduler::checkpoint_ages(const ConsensusValue &tip)
+{
+  if (age_store_) {
+    co_await default_coropoll().pool_.bg();
+    // All live mutations (including the parallel transfer pass) hold this
+    // lock. RAMDB forbids a put racing with sync.
+    x23::CoroGuard guard;
+    co_await guard(global_lock_);
+    age_store_->checkpoint(tip);
+  }
+}
+
+std::pair<Scheduler::AccountState *, std::unique_lock<std::mutex>>
+Scheduler::find_account(const ContractAddress &address)
+{
+  auto [state, lock] = accounts_.find(address);
+  if (!state && age_store_) {
+    if (auto age = age_store_->read(address)) {
+      state = accounts_.emplace(address, lock,
+                                AccountState{.native_token_age = *age});
+      CHECK_PTR(state);
+    }
+  }
+  return {state, std::move(lock)};
 }
 
 std::pair<NativeTokenAge *, std::unique_lock<std::mutex>>
@@ -129,7 +161,7 @@ Scheduler::get_cached_native_token_age(const ContractAddress &address)
 std::pair<Scheduler::AccountState *, std::unique_lock<std::mutex>>
 Scheduler::get_account_state(const ContractAddress &address)
 {
-  auto [value_ptr, lock] = accounts_.find(address);
+  auto [value_ptr, lock] = find_account(address);
   CHECK_PTR(value_ptr);
   return {value_ptr, std::move(lock)};
 }
@@ -151,6 +183,9 @@ Scheduler::commit_pending_nomination(BlockID block_id)
        pending_nomination_.native_token_ages) {
     auto [account_state, lock] = get_account_state(account);
     account_state->native_token_age = native_token_age;
+    if (age_store_) {
+      age_store_->stage(native_token_age);
+    }
   }
   refresh_ready_accounts(pending_nomination_.touched_accounts);
   refresh_accounts_excluded_from_block();
@@ -253,6 +288,9 @@ Scheduler::apply_committed_block_native_token_ages(
 
     auto [account_state, lock] = get_account_state(account);
     account_state->native_token_age = native_token_age;
+    if (age_store_) {
+      age_store_->stage(native_token_age);
+    }
     touched_accounts.insert(account);
   }
   refresh_ready_accounts(touched_accounts);
@@ -266,7 +304,7 @@ Scheduler::funded_senders(const x23::XdrVec<SignedTransaction> &txs)
     senders.insert(tx.tx.invocation.invoked_address);
   }
   std::erase_if(senders, [this](const ContractAddress &address) {
-    return accounts_.find(address).first == nullptr;
+    return find_account(address).first == nullptr;
   });
   return senders;
 }
@@ -879,12 +917,15 @@ Scheduler::process_transfers_helper(const Delta &delta,
 {
   const int128_t num_received = from_xdr(delta.native_token_delta);
   const ContractAddress &account = delta.address;
-  auto [account_state, lock] = accounts_.find(account);
+  auto [account_state, lock] = find_account(account);
   if (!account_state) {
     CHECK_GE(num_received, 0);
     account_state = accounts_.emplace(account, lock);
     account_state->native_token_age.address = account;
     if (num_received == 0) {
+      if (age_store_) {
+        age_store_->stage(account_state->native_token_age);
+      }
       return;
     }
   }
@@ -944,10 +985,10 @@ Scheduler::process_transfers_helper(const Delta &delta,
         to_xdr(received_native_tokens);
   }
 
-  // I really want [averages] to be a const so that I do not accidentally
-  // mutate it above. Thus, I keep it const and I do a const cast below since
-  // I am sure I want to write it here.
-  *const_cast<NativeTokenAge *>(averages) = new_averages;
+  account_state->native_token_age = new_averages;
+  if (age_store_) {
+    age_store_->stage(new_averages);
+  }
 }
 
 bool

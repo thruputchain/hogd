@@ -55,7 +55,7 @@ public:
   }
 
   static DbSchedResult
-  dbsched_write_native_token_ages(const NativeTokenAgeBatch &)
+  dbsched_write_native_token_ages(const NativeTokenAgeBatch & /*ages*/)
   {
     return DbSchedResult::DbSchedResultError;
   }

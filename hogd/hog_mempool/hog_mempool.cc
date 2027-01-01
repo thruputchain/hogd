@@ -17,6 +17,7 @@
 #include "hogd/base/rpc_message_size.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/types.h"
+#include "hogd/hog_mempool/age_store.h"
 #include "hogd/hog_mempool/registration.h"
 #include "hogd/hog_mempool/rpc_from_auth.h"
 #include "hogd/hog_mempool/rpc_from_coord.h"
@@ -42,7 +43,7 @@ mempool_init(size_t num_db_shards, size_t num_exec_shards,
              uint16_t db_port, uint16_t event_port, uint16_t executor_port,
              uint16_t auth_port, uint16_t coordinator_port,
              uint16_t gateway_port, uint16_t metrics_port,
-             uint16_t operator_port)
+             uint16_t operator_port, AgeStoreConfig age_store)
 {
   Registration &registration = Registration::registration();
 
@@ -113,7 +114,8 @@ mempool_init(size_t num_db_shards, size_t num_exec_shards,
   // TODO(jhumphri): Make [mempool_tx_size_limit] a command line arg.
   RpcServer<MempoolCoordinatorRpc> coord(
       db->impl(), auth->impl(), std::move(network_hash),
-      MempoolCoordinatorRpc::kDefaultMempoolTxSizeLimit, num_exec_shards);
+      MempoolCoordinatorRpc::kDefaultMempoolTxSizeLimit, num_exec_shards,
+      std::move(age_store));
   coord->max_message_size_ = kBulkRpcMaxMessageSize;
   uint16_t actual_coordinator_port =
       coord.start_server(make_bind_host_port(bind_ip, coordinator_port));
@@ -161,7 +163,8 @@ print_usage(char *argv[])
 {
   std::println(
       "usage: {} --bind-ip <ip> --num-db-shards <n> --num-exec-shards <n> "
-      "--network-hash <base58> [--db-port <port>] [--event-port <port>] "
+      "--network-hash <base58> [--age-db-path <path> [--age-db-bytes <bytes>]] "
+      "[--db-port <port>] [--event-port <port>] "
       "[--executor-port <port>] [--auth-port <port>] "
       "[--coordinator-port <port>] [--gateway-port <port>] "
       "[--metrics-port <port>] [--operator-port <port>] [-h|--help] "
@@ -194,6 +197,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   hogd::info("starting mempool!");
 
   std::string bind_ip;
+  hogd::AgeStoreConfig age_store;
+  std::optional<size_t> age_db_bytes;
   std::optional<size_t> num_db_shards;
   std::optional<size_t> num_exec_shards;
   std::optional<hogd::NetworkHash> network_hash;
@@ -208,6 +213,18 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
+    if (arg == "--age-db-path" && i + 1 < argc) {
+      age_store.path = argv[++i];
+      if (age_store.path.empty()) {
+        usage(argv);
+      }
+      continue;
+    }
+    if (arg == "--age-db-bytes" && i + 1 < argc) {
+      age_db_bytes = hogd::parse_integer_arg<size_t>("--age-db-bytes",
+                                                     argv[++i], argv, usage);
+      continue;
+    }
     if (arg == "--metrics-port" && i + 1 < argc) {
       metrics_port =
           hogd::parse_port_arg("--metrics-port", argv[++i], argv, usage);
@@ -274,6 +291,12 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     usage(argv);
   }
 
+  if (age_db_bytes) {
+    if (age_store.path.empty() || *age_db_bytes == 0) {
+      usage(argv);
+    }
+    age_store.capacity_bytes = *age_db_bytes;
+  }
   if (*num_db_shards == 0) {
     std::println("[num_db_shards] must be greater than 0.");
     return EXIT_FAILURE;
@@ -288,5 +311,5 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
                             std::move(*network_hash), bind_ip, db_port,
                             event_port, executor_port, auth_port,
                             coordinator_port, gateway_port, metrics_port,
-                            operator_port);
+                            operator_port, std::move(age_store));
 }

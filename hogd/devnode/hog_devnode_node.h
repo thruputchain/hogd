@@ -30,6 +30,7 @@
 #include "hogd/hog_indexer/pull_controller.h"
 #include "hogd/hog_indexer/recent_tx_failure_cache.h"
 #include "hogd/hog_indexer/rpc_from_block_explorer.h"
+#include "hogd/hog_mempool/age_store.h"
 #include "hogd/hog_mempool/rpc_from_auth.h"
 #include "hogd/hog_mempool/rpc_from_coord.h"
 #include "hogd/hog_mempool/rpc_from_db.h"
@@ -206,7 +207,10 @@ private:
   RpcServer<MempoolCoordinatorRpc> mempool_coord_server_ =
       RpcServer<MempoolCoordinatorRpc>(
           sched_db_server_->impl(), mempool_auth_server_->impl(), network_hash_,
-          MempoolCoordinatorRpc::kDefaultMempoolTxSizeLimit);
+          MempoolCoordinatorRpc::kDefaultMempoolTxSizeLimit,
+          /*num_exec_shards=*/1,
+          AgeStoreConfig{.path = data_dir_ ? (*data_dir_ / "scheduler").string()
+                                           : std::string{}});
   MempoolGatewayServer mempool_gateway_server_{mempool_coord_server_.impl()};
   RpcServer<MempoolEventRpc> sched_event_server_;
   RpcServer<MempoolExecutorRpc> sched_exec_server_;

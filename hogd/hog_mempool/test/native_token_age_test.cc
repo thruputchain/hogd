@@ -3,14 +3,16 @@
 #include <utility>
 #include <vector>
 
+#include "consensus.hh"
 #include "db_sched.hh"
 #include "hogd/base/chunked_vector.h"
+#include "hogd/base/test.h"
 #include "hogd/base/types.h"
 #include "hogd/base/xdr_util.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/hog_mempool/age_store.h"
 #include "hogd/hog_mempool/block_transfers.h"
 #include "hogd/hog_mempool/scheduler.h"
-#include "hogd/xdr/signed_transaction_hash.h"
 #include "sched_db.hh"
 #include "sched_gateway.hh"
 #include "transaction.hh"
@@ -19,25 +21,142 @@
 namespace hogd {
 namespace {
 
+void
+apply_delta(Scheduler &scheduler, const ContractAddress &account,
+            BlockHeight height, int128_t delta)
+{
+  std::vector<DeltaChunk> chunks;
+  chunks.push_back(
+      {Delta{.address = account, .native_token_delta = to_xdr(delta)}});
+  scheduler.process_transfers(
+      BlockTransfers{.block = height,
+                     .deltas = ChunkedVector<DeltaChunk>(std::move(chunks))})();
+}
+
+TEST(SchedulerAgeStoreTest, RecoversAllGroupsAndDiscardsUncheckpointedWrites)
+{
+  TmpDir dir;
+  const AgeStoreConfig config{.path = dir.directory(),
+                              .capacity_bytes = 64_MiB};
+  const ContractAddress account{1};
+  const ContractAddress zero{2};
+  ConsensusValue tip{};
+  tip.proposal_header.block_height = 10;
+  NativeTokenAge expected{};
+  {
+    auto store = SchedulerAgeStore::open(config, tip);
+    ASSERT_TRUE(store.has_value()) << store.error();
+    ASSERT_FALSE((*store)->recovered_tip());
+    Scheduler scheduler(10, std::move(*store));
+    DbBalancePage page{};
+    page.balances.push_back(
+        {.address = account, .amount = to_xdr(uint128_t{100})});
+    scheduler.restore_balances(page);
+    scheduler.checkpoint_ages(tip)();
+
+    SignedTransaction tx{};
+    tx.tx.invocation.invoked_address = account;
+    tx.tx.invocation.gas_limit = 40;
+    scheduler.apply_committed_block_native_token_ages({tx}, 11)();
+    apply_delta(scheduler, account, 11, 25);
+    apply_delta(scheduler, zero, 11, 0);
+    tip.prev_hash = sha256(tip);
+    tip.proposal_header.block_height = 11;
+    scheduler.checkpoint_ages(tip)();
+    {
+      auto [age, lock] = scheduler.get_cached_native_token_age(account);
+      expected = *age;
+    }
+    EXPECT_EQ(from_xdr(
+                  expected.num_native_tokens[kNativeTokenAgeGroupToSchedule]),
+              60U);
+    EXPECT_EQ(
+        from_xdr(
+            expected.num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled]),
+        40U);
+    EXPECT_EQ(from_xdr(
+                  expected.num_native_tokens[kNativeTokenAgeGroupReceived]),
+              25U);
+    EXPECT_EQ(expected.average_ages[kNativeTokenAgeGroupToSchedule], 10);
+    apply_delta(scheduler, account, 12, -5);
+  }
+  auto store = SchedulerAgeStore::open(config, tip);
+  ASSERT_TRUE(store.has_value()) << store.error();
+  ASSERT_TRUE((*store)->recovered_tip());
+  EXPECT_EQ((*store)->read(zero), (NativeTokenAge{.address = zero}));
+  Scheduler scheduler(11, std::move(*store));
+  {
+    auto [age, lock] = scheduler.get_cached_native_token_age(account);
+    EXPECT_EQ(*age, expected);
+  }
+  apply_delta(scheduler, account, 12, -25);
+  auto [age, lock] = scheduler.get_cached_native_token_age(account);
+  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]), 0U);
+  EXPECT_EQ(from_xdr(
+                age->num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled]),
+            40U);
+}
+
+TEST(SchedulerAgeStoreTest, MismatchedTipReplacesRowsOnlyAfterCompleteRebuild)
+{
+  TmpDir dir;
+  const AgeStoreConfig config{.path = dir.directory(),
+                              .capacity_bytes = 64_MiB};
+  ConsensusValue first{};
+  first.proposal_header.block_height = 7;
+  ConsensusValue other = first;
+  other.proposal_header.storage_hash[0] = 1;
+  const NativeTokenAge stale{.address = ContractAddress{1}};
+  const NativeTokenAge replacement{.address = ContractAddress{2}};
+  {
+    auto store = SchedulerAgeStore::open(config, first);
+    ASSERT_TRUE(store.has_value()) << store.error();
+    auto second_writer = SchedulerAgeStore::open(config, first);
+    EXPECT_FALSE(second_writer.has_value());
+    (*store)->stage(stale);
+    (*store)->checkpoint(first);
+  }
+  {
+    auto store = SchedulerAgeStore::open(config, other);
+    ASSERT_TRUE(store.has_value()) << store.error();
+    EXPECT_FALSE((*store)->recovered_tip());
+    EXPECT_FALSE((*store)->read(stale.address));
+    (*store)->stage(replacement);
+    // Interrupt the rebuild before the last page and the marker are synced.
+  }
+  {
+    auto store = SchedulerAgeStore::open(config, first);
+    ASSERT_TRUE(store.has_value()) << store.error();
+    EXPECT_TRUE((*store)->recovered_tip());
+    EXPECT_EQ((*store)->read(stale.address), stale);
+    EXPECT_FALSE((*store)->read(replacement.address));
+  }
+  {
+    auto store = SchedulerAgeStore::open(config, other);
+    ASSERT_TRUE(store.has_value()) << store.error();
+    (*store)->stage(replacement);
+    (*store)->checkpoint(other);
+  }
+  auto store = SchedulerAgeStore::open(config, other);
+  ASSERT_TRUE(store.has_value()) << store.error();
+  EXPECT_TRUE((*store)->recovered_tip());
+  EXPECT_FALSE((*store)->read(stale.address));
+  EXPECT_EQ((*store)->read(replacement.address), replacement);
+}
+
 class NativeTokenAgeTest : public testing::Test {
 protected:
-  Scheduler scheduler{10};
-  const ContractAddress account{1};
+  Scheduler scheduler_{10};
+  const ContractAddress account_{1};
 
   void transfer(BlockHeight height, int128_t delta)
   {
-    std::vector<DeltaChunk> chunks;
-    chunks.push_back(
-        {Delta{.address = account, .native_token_delta = to_xdr(delta)}});
-    scheduler.process_transfers(
-        BlockTransfers{.block = height,
-                       .deltas =
-                           ChunkedVector<DeltaChunk>(std::move(chunks))})();
+    apply_delta(scheduler_, account_, height, delta);
   }
 
   NativeTokenAge age()
   {
-    auto [cached, lock] = scheduler.get_cached_native_token_age(account);
+    auto [cached, lock] = scheduler_.get_cached_native_token_age(account_);
     return *cached;
   }
 };
@@ -46,8 +165,8 @@ TEST_F(NativeTokenAgeTest, OnlyCommittedDeltasChangeRecoveredBalance)
 {
   DbBalancePage page{};
   page.balances.push_back(
-      {.address = account, .amount = to_xdr(uint128_t{100})});
-  scheduler.restore_balances(page);
+      {.address = account_, .amount = to_xdr(uint128_t{100})});
+  scheduler_.restore_balances(page);
   transfer(14, 100);
   auto current = age();
   EXPECT_EQ(from_xdr(current.num_native_tokens[kNativeTokenAgeGroupReceived]),
@@ -55,9 +174,9 @@ TEST_F(NativeTokenAgeTest, OnlyCommittedDeltasChangeRecoveredBalance)
   EXPECT_EQ(current.average_ages[kNativeTokenAgeGroupReceived], 12);
 
   SignedTransaction tx{};
-  tx.tx.invocation.invoked_address = account;
+  tx.tx.invocation.invoked_address = account_;
   tx.tx.invocation.gas_limit = 40;
-  scheduler.apply_committed_block_native_token_ages({tx}, 15)();
+  scheduler_.apply_committed_block_native_token_ages({tx}, 15)();
   transfer(15, -10);
   current = age();
   EXPECT_EQ(from_xdr(current.num_native_tokens[kNativeTokenAgeGroupToSchedule]),
@@ -72,7 +191,7 @@ TEST_F(NativeTokenAgeTest, FirstCreditIsAppliedOnce)
 {
   transfer(11, 100);
   const auto first = age();
-  EXPECT_EQ(first.address, account);
+  EXPECT_EQ(first.address, account_);
   EXPECT_EQ(from_xdr(first.num_native_tokens[kNativeTokenAgeGroupReceived]),
             100U);
   EXPECT_EQ(first.average_ages[kNativeTokenAgeGroupReceived], 11);
@@ -88,33 +207,33 @@ TEST_F(NativeTokenAgeTest, AbandonDiscardsSpeculativeAges)
 {
   DbBalancePage page{};
   page.balances.push_back(
-      {.address = account, .amount = to_xdr(uint128_t{100})});
-  scheduler.restore_balances(page);
+      {.address = account_, .amount = to_xdr(uint128_t{100})});
+  scheduler_.restore_balances(page);
   SignedTransaction tx{};
-  tx.tx.invocation.invoked_address = account;
+  tx.tx.invocation.invoked_address = account_;
   tx.tx.invocation.gas_limit = 40;
   tx.tx.uniquifier.block_expiry_height = 20;
-  const auto outcomes = scheduler.add_txs({tx}, {sha256(tx.tx)})();
+  const auto outcomes = scheduler_.add_txs({tx}, {sha256(tx.tx)})();
   ASSERT_EQ(outcomes.size(), 1U);
   ASSERT_EQ(outcomes.front(),
             SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
   const auto before = age();
-  scheduler.start_pending_nomination(1);
+  scheduler_.start_pending_nomination(1);
   x23::XdrVec<TransactionHash> hashes;
   SignedTransactionHashBatch signed_hashes;
   x23::XdrVec<SignedTransaction> txs;
-  scheduler.schedule(1, hashes, signed_hashes, txs);
+  scheduler_.schedule(1, hashes, signed_hashes, txs);
   ASSERT_EQ(txs.size(), 1U);
-  scheduler.abandon_pending_nomination(1);
+  scheduler_.abandon_pending_nomination(1);
   EXPECT_EQ(age(), before);
 }
 
 TEST_F(NativeTokenAgeTest, ZeroBalanceIsDistinctFromMissing)
 {
   SignedTransaction tx{};
-  tx.tx.invocation.invoked_address = account;
+  tx.tx.invocation.invoked_address = account_;
   tx.tx.uniquifier.block_expiry_height = 20;
-  auto submit = [&] { return scheduler.add_txs({tx}, {sha256(tx.tx)})(); };
+  auto submit = [&] { return scheduler_.add_txs({tx}, {sha256(tx.tx)})(); };
   const auto missing = submit();
   ASSERT_EQ(missing.size(), 1U);
   EXPECT_EQ(missing.front(),
@@ -124,7 +243,7 @@ TEST_F(NativeTokenAgeTest, ZeroBalanceIsDistinctFromMissing)
   ASSERT_EQ(funded.size(), 1U);
   EXPECT_EQ(funded.front(),
             SchedGatewaySubmitOutcome::SchedGatewaySubmitAdmitted);
-  EXPECT_EQ(age(), (NativeTokenAge{.address = account}));
+  EXPECT_EQ(age(), (NativeTokenAge{.address = account_}));
 }
 
 } // namespace

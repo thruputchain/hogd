@@ -15,12 +15,10 @@
 #include "contract.hh"
 #include "db_conflict.hh"
 #include "hogd/base/io.h"
-#include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/status.h"
 #include "hogd/base/types.h"
-#include "hogd/base/xdr_util.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "hogd/hog_db/background_commit_worker.h"
 #include "hogd/hog_db/block_tx.h"
@@ -195,9 +193,9 @@ TEST(RecoveryTests, RecoveryVaryingItems)
     // Ignore retired scheduler rows in an existing database.
     auto age_key =
         make_address_key(Address(ContractAddress{}), Prefix::kNativeTokenAge);
-    constexpr std::array<std::byte, 1> stale{};
+    constexpr std::array<std::byte, 1> kStale{};
     ASSERT_TRUE(
-        dao.get_ramdb().put(std::as_bytes(std::span(age_key)), 0, stale));
+        dao.get_ramdb().put(std::as_bytes(std::span(age_key)), 0, kStale));
     EXPECT_EQ(dao.compute_full_db_hash(), StorageLongHash{});
 
     RPCContext ctx(std::move(dao), nullptr);
