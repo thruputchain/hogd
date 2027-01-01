@@ -494,9 +494,10 @@ ItemLock::prepare_lock_contents(const ItemChange *after,
   CHECK_PTR(after);
   CHECK(ul.owns_lock());
 
-  if (auto const *bytes = after->get_inner<Bytes>()) {
-    // Copy before emplace so allocation failure preserves an exclusive lock.
-    lock_contents_.emplace<BytestringLock>(Bytes(*bytes));
+  if (after->is_bytes()) {
+    auto const *bytes = after->get_inner<Bytes>();
+    CHECK_PTR(bytes);
+    lock_contents_.emplace<BytestringLock>(*bytes);
     return;
   }
 

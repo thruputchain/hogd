@@ -620,6 +620,7 @@ public:
   std::optional<NewContractData> to_new_contract() const;
   std::optional<DeployedContractData> to_new_deployment() const;
   std::optional<Balance> to_balance() const;
+  bool is_bytes() const { return std::holds_alternative<Bytes>(type_); }
   bool is_deletion() const { return std::holds_alternative<Deletion>(type_); }
   bool is_nnint128() const { return std::holds_alternative<NNInt128>(type_); }
   bool is_exclusive() const { return exclusive_; }

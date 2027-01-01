@@ -29,7 +29,10 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
   // TODO(geoff): This should be contained inside ItemChange;
   // but I do not want to mess storage accounting inside ItemChange yet
 
-  if (auto const *bytes = after->get_inner<Bytes>()) {
+  if (after->is_bytes()) {
+    // Read the size in place to avoid copying the whole bytestring.
+    auto const *bytes = after->get_inner<Bytes>();
+    CHECK_PTR(bytes);
     return ctx.cost_model->get_bytestring_cost(bytes->value_view().size());
   }
   if (after->is_nnint128()) {
