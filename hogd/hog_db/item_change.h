@@ -34,7 +34,6 @@
 #include "auth_claim.hh"
 #include "contract.hh"
 #include "hogd/base/compiler.h"
-#include "hogd/base/span.h"
 #include "hogd/base/string.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/hog_db_dao.h"
@@ -248,13 +247,6 @@ public:
 
   HogDbStatus<bool> narrow(const Bytes &bytes) { return buf_ == bytes.buf_; }
 
-  OwningSpan<const std::byte> value() const
-  {
-    std::vector<std::byte> buf(buf_);
-    auto span = std::span<const std::byte>(buf);
-    return OwningSpan(span, [ref = std::move(buf)] {});
-  }
-
   std::span<const std::byte> value_view() const
   {
     return std::span<const std::byte>(buf_);
@@ -271,8 +263,7 @@ template<> struct std::formatter<hogd::Bytes> {
 
   static auto format(const hogd::Bytes &bytes, auto &ctx)
   {
-    auto value = bytes.value();
-    auto hex = hogd::encode_hex(value);
+    auto hex = hogd::encode_hex(bytes.value_view());
     return format_to(ctx.out(), "Bytes{{hex:{}}}", hex);
   }
 };
@@ -623,14 +614,12 @@ public:
 
   // getters
   std::optional<int128_t> to_nnint128() const;
-  OwningSpan<const std::byte> to_bytes() const;
   std::optional<AuthDataItem> to_auth_data() const;
   std::optional<ReplayCacheIt> to_replay_cache() const;
   std::optional<RetrocausalQueueIt> to_retrocausal_queue() const;
   std::optional<NewContractData> to_new_contract() const;
   std::optional<DeployedContractData> to_new_deployment() const;
   std::optional<Balance> to_balance() const;
-  bool is_bytes() const { return std::holds_alternative<Bytes>(type_); }
   bool is_deletion() const { return std::holds_alternative<Deletion>(type_); }
   bool is_nnint128() const { return std::holds_alternative<NNInt128>(type_); }
   bool is_exclusive() const { return exclusive_; }
@@ -702,14 +691,6 @@ ItemChange::to_nnint128() const
   if (const auto *tmp = std::get_if<NNInt128>(&type_); tmp)
     return tmp->value();
   return std::nullopt;
-}
-
-inline OwningSpan<const std::byte>
-ItemChange::to_bytes() const
-{
-  if (const auto *tmp = std::get_if<Bytes>(&type_); tmp)
-    return tmp->value();
-  return {};
 }
 
 inline std::optional<AuthDataItem>
