@@ -2,11 +2,10 @@
 
 ## What changes
 
-Suppose the committed tip is height 40. A coordinator can ask this node to
-produce 41, then use the returned **local block ID** to produce 42, and use
-42's ID to produce 43. It has yet to send a commit request for 41. All three
-proposals already contain executed transactions and storage and event roots.
-The public tip still says 40.
+Suppose the committed tip is height 40. This node can propose 41, validate
+a peer's 42 on its **local block ID** for 41, validate 43 on 42 and propose
+44 on 43. None of those blocks has committed. Each already has executed
+transactions and storage and event roots. The public tip still says 40.
 
 The important dependency is **close before extend**. Closing 41 fixes its
 writes and proposal. This lets 42 read the results of 41 while consensus is
@@ -35,50 +34,59 @@ uses its own proposer and nondecreasing timepoint.
 call                            committed    pending local IDs
 get_tip() -> T                  T            []
 propose(T, ctx41) -> A          T            [A]
-propose(A, ctx42) -> B          T            [A, B]
-propose(B, ctx43) -> C          T            [A, B, C]
-commit(A, valueA)               A            [B, C]
-propose(C, ctx44) -> D          A            [B, C, D]
-discard(C)                      A            [B]
-propose(B, newCtx43) -> E       A            [B, E]
+validate(A, input42) -> B       T            [A, B]
+validate(B, input43) -> C       T            [A, B, C]
+propose(C, ctx44) -> D          T            [A, B, C, D]
+commit(A, valueA)               A            [B, C, D]
+validate(B, alternate43) -> E   A            [B, C, D, E]
+discard(C)                      A            [B, E]
+propose(E, newCtx44) -> F       A            [B, E, F]
 ```
 
 * Form each consensus value with the proposal header, the compatibility
   hash of the proposal transactions and `prev_hash = sha256(parent.value)`.
   Retain the **complete** parent value locally. Reading the public tip for
   every proposal would bind all descendants to the same predecessor.
-* Start a chain at the committed tip or a peer block validated directly
-  above it. Use the local ID returned by validation. The first proposed
-  child reserves the peer block's transactions and uses its staged keys.
-  Losing or dropping the last child releases those reservations. The
-  peer block can still commit unless it too was discarded.
-* Extend only the local tail. Retrying the same parent, protocol, proposer
-  and timepoint returns the original pending block, even after a child
-  closes. A changed request for that parent fails. To replace a suffix,
-  discard its first ID. Unknown or already released IDs are harmless.
-  Block IDs are local to one node.
+* Both calls take a local parent ID. Validation accepts the committed tip
+  or any live closed parent. Check the returned header against the peer's
+  proposal before extending or committing it. Discard that ID on mismatch.
+  A missing parent or height gap returns `SchedulerValidationUnknownParentBlock`.
+  Block timepoints must be nondecreasing along the selected path.
+* Local proposals extend one path. The next proposal can follow any number
+  of peer blocks descending from the last local proposal, or from the tip
+  if there is no local proposal. It reserves those peer transactions until
+  commit or until the last local descendant goes away. Other validated
+  branches have no effect on selection.
+* Retrying the same parent, protocol, proposer and timepoint returns the
+  original pending proposal even after a child closes. To switch branches,
+  discard the first unwanted ID. This drops its entire subtree and releases
+  any reservations on surviving peer ancestors after the last local proposal.
+  Unknown or already released IDs are harmless.
 * Commit from the front, one at a time. A premature child commit returns
   `SchedulerCommitBlockNotFound`. An incorrect value for the front returns
   `SchedulerCommitInvalidConsensusValue` and leaves the chain intact.
   Retrying the current committed ID with its exact value is safe.
-* Validation still targets the immediate child of the committed tip.
-  Committing a validated parent at the front preserves its children.
-  A competing validated winner discards the **entire** local branch, even
-  for an identical header with a different local ID. Its included bodies
-  are removed and the other reservations become schedulable again.
+* Commit preserves every descendant of the winning local ID and drops
+  competing branches, including copies with identical headers but different
+  IDs. Transactions from a losing path return to the queue unless included
+  by the winner or evicted from the mempool.
 * If consensus changes any field of a proposed predecessor, including
   upgrades, rebuild its descendants against the actual selected value.
   This prototype produces protocol 0 with no upgrades.
 
 ## Where the state lives
 
-**Scheduler.** A deque holds the pending values, transactions and outcomes.
-Scheduled bodies stay off the runqueue across heights. A transaction in 41
-cannot also be selected for 42 by resubmission. Only a commit publishes
-outcomes. To support retries, each pending block keeps the signed hashes,
-nondeterministic data and batch layout needed to reconstruct its reply.
-Discard releases snapshots and event blocks from the tail back to
-the fork point and restores the affected accounts to the ready set.
+**Scheduler.** One table holds closed blocks keyed by local ID, linked by
+parent ID. A deque points into that table along the path reserved by local
+production. Scheduled bodies stay off the runqueue across heights, even
+on resubmission. Local proposals retain their exact signed hashes,
+nondeterministic data and batch layout for retries.
+
+Validation reads the parent path while a gate protects it from removal.
+Several validations can run concurrently. Commit and discard drain the gate
+before pruning the tree. Commit opens it once the scheduler has advanced,
+so both proposal and validation can overlap DB sync. A separate reservation
+prevents a second commit until the public tip is updated.
 
 **Database.** Each closed block has a materialized change set. On first use
 as an ancestor, the DB indexes its key and value spans and keeps the arenas
@@ -113,7 +121,8 @@ the same height can authorize different signers.
    subscriber. The close reply contains the changed addresses and can
    return before the first chunk arrives at auth. An empty layer still
    records the parent link. The scheduler counts pending writes to each
-   address across its deque.
+   address along the reserved path. Validation independently gathers the
+   changed addresses along the requested path, including peer ancestors.
 2. Before execution the scheduler sends `hog_auth` only the signed
    transactions affected by pending writes, along with the committed tip
    height, tip ID and immediate parent ID. Expired checks with no pending
@@ -123,9 +132,10 @@ the same height can authorize different signers.
    between the tip and parent. It pins this path and uses the newest write
    per account. Only a tombstone proves absence for a standalone pubkey
    claim. A stale tip, broken path, missing row, timeout (five seconds by
-   default), failed RPC or partial reply aborts the proposal. A bad
-   signature defers just that transaction because another branch may
-   accept it. Speculative checks issue **zero DB reads**.
+   default), failed RPC or partial reply aborts proposal or returns
+   `SchedulerValidationDbFailed` during validation. A rejected signature
+   defers the transaction during proposal and invalidates a peer block
+   naming that exact encoding. Speculative checks issue **zero DB reads**.
 4. At **discard**, the DB tells auth to drop the named layer and its
    descendants. Auth remembers discarded IDs until their height commits
    so a late chunk cannot restore them. The scheduler removes the
@@ -141,12 +151,32 @@ the same height can authorize different signers.
    Reserved or displaced signings get checked on demand. Only a committed
    success renews the check for that exact signed hash.
 
+### Repair after a key change
+
+A peer may have admitted a transaction after committing a key change that
+is still pending here. Validation requests the missing signed hash using
+the ordinary `SchedulerValidationMissingTxs` response. For a path with
+pending key writes, the scheduler records the request on that exact parent.
+
+`schedulercoord_submit_vetted` has no parent field. If committed admission
+rejects a signing, the scheduler matches its hash against outstanding
+requests, then asks `hog_auth` about each matching parent whose path
+changed the account. A successful result supplies the exact transaction
+only for validation on that parent. It never authorizes admission, local
+selection or a sibling. An unavailable or truncated response leaves the
+transaction missing. Committing or dropping the parent frees its repairs.
+If the parent commits before retry, ordinary committed repair can run again.
+
 ### Cost
 
-The scheduler stores no speculative key material or second fork tree.
 For W pending account writes across K blocks and U distinct affected
 accounts, the active chain's address lists and count index cost O(K + W + U).
-Each competing validation also retains its own list until commit or discard.
+Each competing validation retains its own list until commit or discard.
+A validator temporarily builds the count index for its path. Per parent,
+the scheduler tracks up to one block's worth of requested signed hashes
+and stores the matching authorized repairs. Production needs a byte budget
+and an eviction policy across parents. The scheduler stores no key material.
+
 On the 64-bit libc++ build the lists use 24 bytes per block and 32 bytes
 per address slot. The shared index uses 56 bytes per distinct account
 plus 8 bytes per bucket. With 10,000 distinct addresses written once,
@@ -162,10 +192,8 @@ fails, the DB tries to discard that layer at the affected subscriber.
 The scheduler can still extend the chain with unrelated accounts.
 A verification that needs the missing layer must fail closed.
 
-A transaction signed only by a newly installed key must still wait for that
-key to commit before admission. Letting it in earlier would require branch
-identity in admission and transaction repair. A deferred signing can also
-be checked again at each descendant while its account remains changed. If
+Normal admission still requires committed keys. Deferred signings can be
+checked again at each descendant while their accounts remain changed. If
 that proves expensive, cache results at `hog_auth` keyed by the exact signed
 hash, network and effective auth row, including the absence case.
 
@@ -179,26 +207,27 @@ committed auth paths remain available to existing callers.
 
 | Interface | Prototype behavior | Production change |
 | --- | --- | --- |
-| Scheduler proposal and discard | Extend the local tail or truncate a nominated suffix by ID | Advertise support and depth limits. Add a way to enumerate or reset pending work after a coordinator reconnect. |
+| Scheduler proposal and discard | Extend one path or discard a subtree by ID | Advertise support and depth limits. Add a way to enumerate or reset pending work after a coordinator reconnect. |
 | DB snapshot lifecycle | Open on a closed parent, commit direct children, invalidate losing subtrees | Specify snapshot leases and memory limits. Tie a closed parent to its full consensus value or digest. |
 | Executor `get_db_tip` | The child ID selects an execution view. For uncommitted parents only identity, height, long hash and immutable network fields are supplied. | Give execution a dedicated parent context or register the full value at close. Do not use the partial value for consensus hashing. |
 | Scheduler to DB | `dbsched_close_snapshot_with_auth(id)` returns the normal close result and the addresses written by this block. An oversized reply fails the proposal. | Stream large change lists and negotiate limits. |
 | Scheduler to auth | `authmempool_verify_snapshot_transactions({tip, parent, tip_height}, txs)` checks the affected subset in batches. | Negotiate support before enabling speculative verification. |
 | DB to auth | `authdb_stage_snapshot_auth(id, parent, chunk)` pushes tentative writes. `authdb_discard_snapshot_auth(id, height)` releases a subtree. | Replay pending layers after reconnect or discard and rebuild the branch. Bound the memory and latency of stalled subscribers. |
-| Peer validation | Peers replay once the parent commits | Resolve the supplied local parent ID, use its execution and auth views, and preserve validated descendants of the winner. |
+| Peer validation | Validate on any live parent and preserve all winning descendants | Bound simultaneous forks and add a parent ID to transaction repair to avoid matching requests across branches. |
 
 ### Coordinator integration
 
 The [Rust coordinator](https://github.com/thruputchain/coordinator/blob/main/backend/src/backend.rs)
-already maps a consensus value to a local ID. Its
+already maps a consensus value to a local ID and attempts validation on
+an executed parent above its tip. It compares the returned header and
+retries a missing transaction after repair. Its
 [proposer](https://github.com/thruputchain/coordinator/blob/main/baton/src/propose.rs)
-defaults to waiting for a committed parent. Keep that default on live
-networks. The scheduler can produce several heights on one branch, but
-`schedulercoord_validate_block` returns `SchedulerValidationUnknownParentBlock`
-above tip + 1. A peer then waits for commit before retrying. Switching to
-another parent while a local chain exists also requires explicit discard.
-The coordinator can treat an unexpected proposal refusal as a disconnect.
-A deployment needs matching protocol revisions at registration.
+defaults to waiting for a committed parent. This prototype leaves that
+default in place. To exercise mixed production, the coordinator must retain
+the local ID for each chosen value, compare peer headers and explicitly
+discard conflicting local work before switching proposal paths. It can
+treat an unexpected proposal refusal or a validation service error as
+a disconnect. A deployment needs matching protocol revisions at registration.
 
 The scheduler uses committed balances and age priorities to select work.
 Once a chain is extended it recomputes age charges from each winner's
@@ -219,19 +248,24 @@ After the normal test build, run these filters from the repository root.
 
 ```sh
 build/hogd/hog_mempool/test/mempool_test \
-  --gtest_filter='Mempool.Repropose*:Mempool.ExtendsValidated*:Mempool.ProducesThree*:Mempool.DiscardSuffix*:Mempool.*Speculative*:Mempool.FailedParent*:Mempool.CommittedChange*'
+  --gtest_filter='Mempool.MixedParents*:Mempool.ValidatedFork*:Mempool.ValidationChecks*:Mempool.RepairsSigning*:Mempool.DiscardDrains*:Mempool.Repropose*:Mempool.ExtendsValidated*:Mempool.ProducesThree*:Mempool.DiscardSuffix*:Mempool.*Speculative*:Mempool.FailedParent*:Mempool.CommittedChange*'
 build/hogd/hog_auth/hog_auth_test \
   --gtest_filter='AuthVerifyTest.Snapshot*'
 build/hogd/hog_db/hog_db_test \
   --gtest_filter='*SpeculativeReadsFollowParentAndSurvivePromotion*'
 ```
 
+The mixed path test alternates roles across seven heights. The fork test
+commits a peer root with two validated descendants and checks that a
+discarded sibling and its child disappear. The auth tests include a higher
+threshold, a lower one, a failed repair, and a discard racing validation.
+
 The three-height test checks both published tips before the first commit,
 retries the exact requests, tries an out-of-order commit and extends the
 tail as the front advances. It runs each proposal again through validation
-on the committed parent
-and compares the **whole header**, including the storage hash. The tests count
-transactions sent to the auth service, including zero speculative checks
+on the committed parent and compares the **whole header**, including
+the storage hash. The tests count transactions sent to the auth service,
+including zero speculative checks
 on an unchanged chain. One test withholds tentative key delivery while
 an unrelated child closes. A grandchild needs the pending threshold and
 must wait. The leadership handoff test keeps just a validated block, builds
