@@ -204,6 +204,16 @@ test_dao()
   return &*dao;
 }
 
+// [ctx] as BlockTX passes it to commit_change(): with the lock map's arena,
+// which this shared one stands in for.
+inline LockContext
+committing(LockContext ctx)
+{
+  static ValueArena shared_arena;
+  ctx.arena = &shared_arena;
+  return ctx;
+}
+
 inline LockContext
 make_rcq_context()
 {
@@ -896,6 +906,69 @@ as_entry(x23::BufView view)
 } // namespace
 
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
+// Whether [p] was allocated from the arena between the two probe allocations,
+// which bracket everything allocated on this thread in between.
+bool
+allocated_between(const void *p, const std::byte *before,
+                  const std::byte *after)
+{
+  return static_cast<const std::byte *>(p) > before &&
+         static_cast<const std::byte *>(p) < after;
+}
+
+// A pending RCQ lock lives on the heap; its first commit moves it, and the
+// entries it commits, into the arena.
+TEST(ItemLockTest, RCQCommitKeepsTheLockAndItsEntriesInTheArena)
+{
+  ValueArena arena;
+  auto lock_ctx = make_rcq_context();
+  ItemLock lock(0);
+  auto change = make_rcq_insert_change(0x42);
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &change, lock_ctx).has_value());
+
+  auto *before = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+  auto ctx = lock_ctx;
+  ctx.arena = &arena;
+  ASSERT_TRUE(lock.commit_change(change, ctx).has_value());
+  auto *after = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+
+  auto const *inner = lock.get_inner<PointerLock<RetrocausalQueueLock>>();
+  ASSERT_NE(inner, nullptr);
+  EXPECT_TRUE(allocated_between(inner->get(), before, after));
+  auto entry = lock.get_concurrent_entry(0);
+  ASSERT_TRUE(entry.has_value());
+  EXPECT_TRUE(allocated_between(entry->data(), before, after));
+  EXPECT_EQ(std::vector<uint8_t>(entry->begin(), entry->end()),
+            std::vector<uint8_t>{0x42});
+}
+
+// An exclusive commit builds the RCQ lock straight in the arena.
+TEST(ItemLockTest, ExclusiveRCQCommitBuildsTheLockInTheArena)
+{
+  ValueArena arena;
+  auto lock_ctx = make_rcq_context();
+  ItemLock lock(0);
+  auto deletion = make_deletion_change();
+  auto inserted = make_rcq_insert_change(0x42);
+  ASSERT_TRUE(inserted.narrow(deletion).has_value());
+  ASSERT_TRUE(inserted.is_exclusive());
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &deletion, lock_ctx).has_value());
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(&deletion, &inserted, lock_ctx).has_value());
+
+  auto *before = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+  auto ctx = lock_ctx;
+  ctx.arena = &arena;
+  ASSERT_TRUE(lock.commit_change(inserted, ctx).has_value());
+  auto *after = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+
+  auto const *inner = lock.get_inner<PointerLock<RetrocausalQueueLock>>();
+  ASSERT_NE(inner, nullptr);
+  EXPECT_TRUE(allocated_between(inner->get(), before, after));
+}
+
 TEST(ItemLockTest, ConcurrentRCQReadReturnsNulloptUntilCommit)
 {
   ItemLock lock(0);
@@ -910,7 +983,7 @@ TEST(ItemLockTest, ConcurrentRCQReadReturnsNulloptUntilCommit)
   EXPECT_EQ(lock.get_concurrent_entry(0), std::nullopt);
   EXPECT_EQ(lock.get_concurrent_entry(1), std::nullopt);
 
-  EXPECT_EQ(lock.commit_change(first, make_rcq_context()),
+  EXPECT_EQ(lock.commit_change(first, committing(make_rcq_context())),
             kTestCostModel.get_retrocausal_queue_cost(1));
 
   auto entry0 = lock.get_concurrent_entry(0);
@@ -918,7 +991,7 @@ TEST(ItemLockTest, ConcurrentRCQReadReturnsNulloptUntilCommit)
   EXPECT_EQ(as_entry(*entry0), QueueEntry{0x01});
   EXPECT_EQ(lock.get_concurrent_entry(1), std::nullopt);
 
-  EXPECT_EQ(lock.commit_change(second, make_rcq_context()), 1);
+  EXPECT_EQ(lock.commit_change(second, committing(make_rcq_context())), 1);
 
   auto entry0_after = lock.get_concurrent_entry(0);
   ASSERT_TRUE(entry0_after.has_value());
@@ -943,7 +1016,7 @@ TEST(ItemLockTest, ConcurrentRCQReadHidesPermanentExclusiveInsert)
   insert.set_permanent_exclusive();
 
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &insert, ctx).has_value());
-  ASSERT_TRUE(lock.commit_change(insert, ctx).has_value());
+  ASSERT_TRUE(lock.commit_change(insert, committing(ctx)).has_value());
 
   EXPECT_EQ(lock.get_concurrent_entry(0), std::nullopt)
       << "no later transaction in the block can observe this entry";
@@ -970,7 +1043,7 @@ TEST(ItemLockTest, ConcurrentRCQReadShowsOrdinaryExclusiveInsert)
   ASSERT_TRUE(lock.try_atomic_change_lock(nullptr, &flagged, ctx).has_value());
   ASSERT_TRUE(
       lock.try_atomic_change_lock(&flagged, &narrowed, ctx).has_value());
-  ASSERT_TRUE(lock.commit_change(narrowed, ctx).has_value());
+  ASSERT_TRUE(lock.commit_change(narrowed, committing(ctx)).has_value());
 
   auto entry0 = lock.get_concurrent_entry(0);
   ASSERT_TRUE(entry0.has_value());
@@ -1037,7 +1110,7 @@ TEST(ItemLockTest, FinalizedFastPathRelaxedLoadDataRace)
       auto res = lock.try_atomic_change_lock(nullptr, &change_a, ctx);
       if (res.has_value()) {
         committed.store(true, std::memory_order_relaxed);
-        ASSERT_TRUE(lock.commit_change(change_a, ctx).has_value());
+        ASSERT_TRUE(lock.commit_change(change_a, committing(ctx)).has_value());
       }
       finalized_ready.store(true, std::memory_order_relaxed);
     });
@@ -1071,7 +1144,7 @@ TEST(ItemLockTest, EmptyRCQEntryCommitDoesNotCrash)
   auto lock_status = lock.try_atomic_change_lock(nullptr, &change, ctx);
   ASSERT_TRUE(lock_status.has_value());
 
-  auto cost = lock.commit_change(change, ctx);
+  auto cost = lock.commit_change(change, committing(ctx));
   EXPECT_EQ(cost, kTestCostModel.get_retrocausal_queue_cost(1));
 }
 
@@ -1289,7 +1362,7 @@ TEST(ItemLockTest, RCQDroppedConsumeKeepsConsumerSlotUntilCommit)
   ItemChange root_again = make_dropped(child);
   ASSERT_TRUE(
       lock.try_atomic_change_lock(&child, &root_again, ctx).has_value());
-  ASSERT_TRUE(lock.commit_change(root_again, ctx).has_value());
+  ASSERT_TRUE(lock.commit_change(root_again, committing(ctx)).has_value());
 
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &other, ctx).has_value())
       << "a transaction that committed without consuming kept the slot";
@@ -2044,7 +2117,7 @@ sweep_first_admission_allocation_faults(MakeChange make_change,
                     << retried.error();
       return faulted;
     }
-    EXPECT_TRUE(lock.commit_change(retry, ctx).has_value())
+    EXPECT_TRUE(lock.commit_change(retry, committing(ctx)).has_value())
         << "commit after faulting allocation " << nth;
   }
 }
@@ -2175,7 +2248,7 @@ TEST(ItemLockTest, ExclusiveCommitIsFirstOnTheTypedLock)
       auto shared = make_rcq_insert_change(0xb2);
       auto reserved = lock->try_atomic_change_lock(nullptr, &shared, ctx);
       CHECK(reserved.has_value());
-      auto charged = lock->commit_change(std::move(shared), ctx);
+      auto charged = lock->commit_change(std::move(shared), committing(ctx));
       CHECK(charged.has_value());
       shared_charged.store(static_cast<int64_t>(*charged),
                            std::memory_order_relaxed);
@@ -2207,7 +2280,7 @@ TEST(ItemLockTest, ExclusiveCommitIsFirstOnTheTypedLock)
     target.store(&lock, std::memory_order_release);
     while (!waiting.load(std::memory_order_acquire)) {
     }
-    auto charged = lock.commit_change(inserted, ctx);
+    auto charged = lock.commit_change(inserted, committing(ctx));
     CHECK(charged.has_value());
     while (target.load(std::memory_order_acquire) != nullptr) {
     }
@@ -2266,7 +2339,7 @@ TEST(ItemLockTest, ExclusiveCommitAllocationFailureLeavesLockUnpublished)
 
     try {
       test::ScopedAllocationFailure fail_nth_allocation(nth);
-      auto charged = lock.commit_change(std::move(inserted), ctx);
+      auto charged = lock.commit_change(std::move(inserted), committing(ctx));
       // The commit made fewer than nth+1 allocations: each has now failed
       // once.
       ASSERT_TRUE(charged.has_value());

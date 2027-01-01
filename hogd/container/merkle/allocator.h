@@ -218,6 +218,37 @@ private:
 // ConcurrentMap::value_arena().
 using ValueArena = BumpAllocator<std::byte, 64 * 1024>;
 
+// A std allocator over a ValueArena: memory lasts until the arena is reset, so
+// deallocate() does nothing. Each allocation must fit in one arena chunk.
+template<typename T> class ArenaAllocator {
+public:
+  using value_type = T;
+
+  explicit ArenaAllocator(ValueArena *arena) noexcept : arena_(arena) {}
+  template<typename U>
+  ArenaAllocator(const ArenaAllocator<U> &other) noexcept
+    : arena_(other.arena())
+  {}
+
+  T *allocate(size_t n)
+  {
+    CHECK_PTR(arena_);
+    CHECK_LE(n, ValueArena::kPerThreadAllocLength / sizeof(T));
+    return static_cast<T *>(arena_->alloc_bytes(n * sizeof(T), alignof(T)));
+  }
+  void deallocate(T * /*p*/, size_t /*n*/) noexcept {}
+
+  ValueArena *arena() const noexcept { return arena_; }
+
+  template<typename U> bool operator==(const ArenaAllocator<U> &other) const
+  {
+    return arena_ == other.arena();
+  }
+
+private:
+  ValueArena *arena_;
+};
+
 template<typename T> class Allocator {
 public:
   enum Type {

@@ -1,39 +1,73 @@
 #pragma once
 
+#include <concepts>
 #include <memory>
+#include <utility>
 
 #include "hogd/base/types.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 
 namespace hogd {
 
-template<item_lock_unsized T> class PointerLock : public std::unique_ptr<T> {
+// Lock state that can live in the block's arena once committed: make_in()
+// builds a fresh one there, and copy_into() copies a pending one there.
+template<typename T>
+concept arena_placeable = requires(const T &pending, ValueArena &arena) {
+  { T::make_in(arena) } -> std::same_as<T *>;
+  { pending.copy_into(arena) } -> std::same_as<T *>;
+};
+
+template<item_lock_unsized T> class PointerLock {
 public:
   using change_type = typename T::change_type;
 
-  template<typename... Args>
+  template<typename... Args> requires std::constructible_from<T, Args...>
   PointerLock(Args &&...args)
-    : std::unique_ptr<T>(std::make_unique<T>(std::forward<Args>(args)...))
+    : owned_(std::make_unique<T>(std::forward<Args>(args)...)),
+      ptr_(owned_.get())
   {}
+
+  // Keeps T in ctx.arena if it has one, else owns it until publish().
+  explicit PointerLock(const LockContext &ctx) requires arena_placeable<T>
+    : owned_(ctx.arena != nullptr ? nullptr : std::make_unique<T>()),
+      ptr_(ctx.arena != nullptr ? T::make_in(*ctx.arena) : owned_.get())
+  {}
+
+  T *get() const noexcept { return ptr_; }
+
+  // Under ItemLock's mutex, before readers stop taking it: switches to a copy
+  // of T in the arena and returns the owned T to free.
+  std::unique_ptr<T> publish(const change_type & /*change*/,
+                             const LockContext &ctx) requires arena_placeable<T>
+  {
+    CHECK_PTR(ctx.arena);
+    ptr_ = ptr_->copy_into(*ctx.arena);
+    return std::move(owned_);
+  }
 
   HogDbStatus<int128_t> try_atomic_change_lock(const change_type *before,
                                                const change_type *after,
                                                const LockContext &ctx)
   {
-    return this->get()->try_atomic_change_lock(before, after, ctx);
+    return ptr_->try_atomic_change_lock(before, after, ctx);
   }
   int128_t commit_change(bool did_finalize, int128_t snapshot_cost,
                          change_type &after, const LockContext &ctx)
   {
-    return this->get()->commit_change(did_finalize, snapshot_cost, after, ctx);
+    return ptr_->commit_change(did_finalize, snapshot_cost, after, ctx);
   }
   HogDbStatus<void> stage_committed_changes(const LockContext &ctx,
                                             ChangeSet &changes) const
   {
-    return this->get()->stage_committed_changes(ctx, changes);
+    return ptr_->stage_committed_changes(ctx, changes);
   }
+
+private:
+  std::unique_ptr<T> owned_;
+  T *ptr_;
 };
 
 } // namespace hogd

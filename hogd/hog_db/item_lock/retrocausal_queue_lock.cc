@@ -7,7 +7,9 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <utility>
@@ -87,6 +89,70 @@ private:
 
 } // namespace
 
+// Every committed entry, consumed entry and tracked key fits in one arena
+// allocation, and so do the arrays of them.
+static_assert(kQueueEntryMaxLen <= ValueArena::kPerThreadAllocLength);
+static_assert(2 * kRetrocausalQueueBlockEntriesMaxLen *
+                  sizeof(std::span<const std::byte>) <=
+              ValueArena::kPerThreadAllocLength);
+
+RetrocausalQueueLock *
+RetrocausalQueueLock::make_in(ValueArena &arena)
+{
+  void *p = arena.alloc_bytes(sizeof(RetrocausalQueueLock),
+                              alignof(RetrocausalQueueLock));
+  return new (p) RetrocausalQueueLock(&arena);
+}
+
+RetrocausalQueueLock *
+RetrocausalQueueLock::copy_into(ValueArena &arena) const
+{
+  // Only admission has run: commit_change() runs on the copy.
+  CHECK(!has_committed_);
+  auto *copy = make_in(arena);
+  if (auto const *meta = meta_.load(std::memory_order_acquire)) {
+    copy->meta_cell_ = *meta;
+    copy->meta_.store(&*copy->meta_cell_, std::memory_order_release);
+  }
+  copy->base_was_different_type_ = base_was_different_type_;
+  copy->consumed_.store(consumed_.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+  copy->reserved_entry_count_.store(reserved_entry_count_.load(
+                                        std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  return copy;
+}
+
+RetrocausalQueueLock::EntryBytes
+RetrocausalQueueLock::bytes_of(const QueueEntry &entry)
+{
+  return std::as_bytes(std::span(entry.data(), entry.size()));
+}
+
+QueueEntry
+RetrocausalQueueLock::to_entry(EntryBytes bytes)
+{
+  auto const *data = reinterpret_cast<const uint8_t *>(bytes.data());
+  return QueueEntry(data, data + bytes.size());
+}
+
+std::pair<RetrocausalQueueLock::EntryBytes,
+          RetrocausalQueueLock::EntryTracking *>
+RetrocausalQueueLock::track(EntryBytes entry, ValueArena &arena,
+                            const std::unique_lock<x23::TestLock> & /*held*/)
+{
+  if (auto it = entry_tracking_.find(entry); it != entry_tracking_.end()) {
+    return {it->first, &it->second};
+  }
+  auto bytes = arena.alloc_copy(entry);
+  if (entry_tracking_.size() >= kRetrocausalQueueBlockEntriesMaxLen) {
+    too_many_tracked_entries_ = true;
+    return {bytes, nullptr};
+  }
+  auto [it, inserted] = entry_tracking_.emplace(bytes, EntryTracking{});
+  return {it->first, &it->second};
+}
+
 // TODO(stutsman): almost identical to ReplayCacheLock::get_meta. Factor out
 // similar to Rust.
 HogDbStatus<RetrocausalQueueMetadata *>
@@ -97,7 +163,7 @@ RetrocausalQueueLock::get_meta(const LockContext *ctx) const
     return meta;
   }
 
-  std::unique_lock<std::mutex> lock(meta_init_mtx_);
+  std::unique_lock<x23::TestLock> lock(meta_init_mtx_);
   meta = meta_.load(std::memory_order_acquire);
   if (meta) {
     return meta;
@@ -431,7 +497,8 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
     ++per_tx_demand[&entry];
   }
 
-  std::unique_lock<std::mutex> lock(mtx_);
+  CHECK_PTR(ctx.arena);
+  std::unique_lock<x23::TestLock> lock(mtx_);
 
   auto r = get_meta(nullptr);
   CHECK(r.has_value());
@@ -487,32 +554,38 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
     consumed_.store(false, std::memory_order_relaxed);
   }
 
-  // Track per-entry accounting while entries are still readable.
+  // Copy inserts and the consume into the block's arena, counting each entry.
+  auto &arena = *ctx.arena;
   for (auto const &entry : delta.insert.added_entries) {
-    ++entry_tracking_[entry].insert_count;
-  }
-  if (has_consume) {
-    for (auto const &entry : consume->current_block_consumed) {
-      ++entry_tracking_[entry].consume_count;
+    auto [bytes, tracking] = track(bytes_of(entry), arena, lock);
+    added_entries_.push_back(bytes);
+    if (tracking != nullptr) {
+      ++tracking->insert_count;
     }
   }
-  for (auto const &[entry, count] : per_tx_demand) {
-    auto &t = entry_tracking_[*entry];
-    t.observe_count = std::max(t.observe_count, count);
-  }
-
-  // Move inserts into lock-owned state.
-  if (!delta.insert.added_entries.empty()) {
-    added_entries_.insert(
-        added_entries_.end(),
-        std::make_move_iterator(delta.insert.added_entries.begin()),
-        std::make_move_iterator(delta.insert.added_entries.end()));
-  }
-
-  // Move consume delta into lock-owned state.
   if (has_consume) {
     CHECK(!consume_delta_.has_value());
-    consume_delta_.emplace(std::move(*consume));
+    auto const &consumed = consume->current_block_consumed;
+    auto *consumed_bytes = static_cast<EntryBytes *>(
+        arena.alloc_bytes(consumed.size() * sizeof(EntryBytes),
+                          alignof(EntryBytes)));
+    for (size_t i = 0; i < consumed.size(); ++i) {
+      auto [bytes, tracking] = track(bytes_of(consumed[i]), arena, lock);
+      std::construct_at(&consumed_bytes[i], bytes);
+      if (tracking != nullptr) {
+        ++tracking->consume_count;
+      }
+    }
+    consume_delta_.emplace(
+        CommittedConsume{.past_block_consume = consume->past_block_consume,
+                         .current_block_consumed = {consumed_bytes,
+                                                    consumed.size()}});
+  }
+  for (auto const &[entry, count] : per_tx_demand) {
+    auto [bytes, tracking] = track(bytes_of(*entry), arena, lock);
+    if (tracking != nullptr) {
+      tracking->observe_count = std::max(tracking->observe_count, count);
+    }
   }
 
   int64_t element_delta = static_cast<int64_t>(elements_added) -
@@ -530,6 +603,9 @@ RetrocausalQueueLock::commit_change(bool /*did_finalize*/,
 bool
 RetrocausalQueueLock::has_unmatched_entries() const
 {
+  if (too_many_tracked_entries_) {
+    return true;
+  }
   return std::ranges::any_of(entry_tracking_, [](auto const &kv) {
     auto const &t = kv.second;
     return t.consume_count > t.insert_count || t.observe_count > t.insert_count;
@@ -575,13 +651,18 @@ RetrocausalQueueLock::stage_committed_changes(const LockContext &ctx,
   // leaves the survivors sorted, so the block needs no separate sort.
   x23::Vec<QueueEntry> remaining_entries;
   if (consume_delta_ && !consume_delta_->current_block_consumed.empty()) {
-    std::vector<QueueEntry> sorted_added(added_entries_.begin(),
-                                         added_entries_.end());
+    std::vector<QueueEntry> sorted_added;
+    sorted_added.reserve(added_entries_.size());
+    for (auto bytes : added_entries_) {
+      sorted_added.push_back(to_entry(bytes));
+    }
     std::ranges::sort(sorted_added);
 
-    std::vector<QueueEntry> sorted_consumed(
-        consume_delta_->current_block_consumed.begin(),
-        consume_delta_->current_block_consumed.end());
+    std::vector<QueueEntry> sorted_consumed;
+    sorted_consumed.reserve(consume_delta_->current_block_consumed.size());
+    for (auto bytes : consume_delta_->current_block_consumed) {
+      sorted_consumed.push_back(to_entry(bytes));
+    }
     std::ranges::sort(sorted_consumed);
 
     // has_unmatched_entries() guarantees consumed is a sub-multiset of added,
@@ -602,8 +683,10 @@ RetrocausalQueueLock::stage_committed_changes(const LockContext &ctx,
     remaining_entries.append(added_it, sorted_added.end());
   }
   else {
-    remaining_entries =
-        x23::Vec<QueueEntry>(added_entries_.begin(), added_entries_.end());
+    remaining_entries.reserve(added_entries_.size());
+    for (auto bytes : added_entries_) {
+      remaining_entries.push_back(to_entry(bytes));
+    }
     std::ranges::sort(remaining_entries);
   }
 
@@ -666,8 +749,8 @@ RetrocausalQueueLock::stage_committed_changes(const LockContext &ctx,
 std::optional<x23::BufView>
 RetrocausalQueueLock::get_concurrent_entry(uint32_t index) const
 {
-  // Safe past the unlock: QueueEntry's buffer is heap-owned, so appending to
-  // added_entries_ relocates the QueueEntry objects but never the bytes.
+  // Safe past the unlock: the bytes live in the block's arena, so appending to
+  // added_entries_ moves the spans but never the bytes.
   std::lock_guard lock(mtx_);
 
   if (index < added_entries_.size()) {
