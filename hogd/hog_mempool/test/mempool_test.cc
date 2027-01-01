@@ -6486,12 +6486,12 @@ TEST(Mempool, MixedParentsSurviveOrderedCommit)
   auto &rpc = server.mempool_coord_rpc();
   const auto base = rpc.schedcoord_get_tip()().db_tip();
   fib_client_t fib(MempoolTestInfra::kAccountAddresses[0]);
-  constexpr std::array peer{false, true, true, false, true, false, true};
-  const auto txs = generate_unsigned_txs(fib, peer.size());
+  constexpr std::array kPeer{false, true, true, false, true, false, true};
+  const auto txs = generate_unsigned_txs(fib, kPeer.size());
   std::vector<DbTip> chain{base};
   std::vector<SchedulerProposedBlock> proposals;
   const auto initial = server.auth_checks().committed.load();
-  for (size_t i = 0; i < peer.size(); ++i) {
+  for (size_t i = 0; i < kPeer.size(); ++i) {
     SCOPED_TRACE(i);
     rpc.schedulercoord_submit_unvetted(
         t_to_parallel_batch(SignedTransactionBatch{txs[i]})())();
@@ -6504,7 +6504,7 @@ TEST(Mempool, MixedParentsSurviveOrderedCommit)
               SignedTransactionHashBatch{sha256(txs[i])});
     DbTip next{.id = local.block_id,
                .value = consensus_value(chain.back(), local.proposal)};
-    if (peer[i]) {
+    if (kPeer[i]) {
       // Keep the peer copy as the only way to reach the next height.
       auto validation = validate_block(rpc, chain.back().id, local.proposal);
       ASSERT_EQ(validation.outcome(),
@@ -6519,9 +6519,9 @@ TEST(Mempool, MixedParentsSurviveOrderedCommit)
   }
   EXPECT_EQ(rpc.schedulercoord_commit_block(chain[2].id, chain[2].value)(),
             SchedulerCommitOutcome::SchedulerCommitBlockNotFound);
-  for (size_t i = 0; i < peer.size(); ++i) {
+  for (size_t i = 0; i < kPeer.size(); ++i) {
     SCOPED_TRACE(i);
-    if (!peer[i]) {
+    if (!kPeer[i]) {
       auto retry = propose_block(server, chain[i], {.block_timepoint = 10 + i});
       ASSERT_EQ(retry.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
       EXPECT_EQ(retry.proposed_block(), proposals[i]);
@@ -6664,9 +6664,10 @@ threshold_change_txs(MempoolTestInfra &server)
     tx.tx.auth_claim.source_address_claim().required_weight = 1;
     tx.signatures.push_back(
         make_signature(a, tx.tx, 0, MempoolTestInfra::kNetworkHash));
-    if (i != 1)
+    if (i != 1) {
       tx.signatures.push_back(
           make_signature(b, tx.tx, 1, MempoolTestInfra::kNetworkHash));
+    }
   }
   return txs;
 }
