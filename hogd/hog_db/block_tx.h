@@ -3,7 +3,6 @@
 #pragma once
 
 #include <atomic>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <type_traits>
@@ -82,11 +81,13 @@ public:
   void poison() { poisoned_.store(true, std::memory_order_release); }
   bool is_poisoned() const { return poisoned_.load(std::memory_order_acquire); }
 
-  // Apply the closed ChangeSet and publish the tip before notifying
-  // subscribers.
-  HogDbStatus<void> commit(
-      WorkerPool &pool = WorkerPool::get_default_pool(),
-      const std::function<void()> &publish_tip = [] {}) noexcept;
+  // The DB publishes the new tip before submitting this job.
+  HogDbStatus<BackgroundCommitWorker::Job>
+  apply_and_collect(WorkerPool &pool) noexcept;
+
+  // Standalone callers have no DbTip to publish.
+  HogDbStatus<void>
+  commit(WorkerPool &pool = WorkerPool::get_default_pool()) noexcept;
 
   // lock reserves the right to apply change to an item.
   // Lock returns the amount of storage tokens at least as large as what will
