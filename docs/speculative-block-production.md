@@ -247,6 +247,8 @@ waiting for consensus before choosing K.
 After the normal test build, run these filters from the repository root.
 
 ```sh
+ctest --test-dir build/hogd/hog_mempool/test --output-on-failure \
+  -R 'PipelineReplay|Pipeline\.|SpeculativeRepair|CommitDrainsConcurrent'
 build/hogd/hog_mempool/test/mempool_test \
   --gtest_filter='Mempool.MixedParents*:Mempool.ValidatedFork*:Mempool.ValidationChecks*:Mempool.RepairsSigning*:Mempool.DiscardDrains*:Mempool.Repropose*:Mempool.ExtendsValidated*:Mempool.ProducesThree*:Mempool.DiscardSuffix*:Mempool.*Speculative*:Mempool.FailedParent*:Mempool.CommittedChange*'
 build/hogd/hog_auth/hog_auth_test \
@@ -254,6 +256,18 @@ build/hogd/hog_auth/hog_auth_test \
 build/hogd/hog_db/hog_db_test \
   --gtest_filter='*SpeculativeReadsFollowParentAndSurvivePromotion*'
 ```
+
+The replay tests record 12 serial blocks, start a fresh stack and replay
+the same inputs through scheduler RPCs. Each `P` in the test name proposes
+a block and each `V` validates a peer block. The pattern repeats with up to
+eight successors outstanding. The tests compare complete headers, signed
+transactions and committed results at each height. One affordable transaction
+arrives per height to keep selection deterministic.
+
+The other RPC tests replay a transaction on two forks, fail and retry a
+proposal, discard a subtree and rebuild after restart. Signing tests check
+that a repair stays on its requested parent and that commit waits for two
+validations with different signings of the same transaction.
 
 The mixed path test alternates roles across seven heights. The fork test
 commits a peer root with two validated descendants and checks that a
