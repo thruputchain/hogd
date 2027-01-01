@@ -3730,6 +3730,14 @@ TEST(TestBindingsTest, ConcurrentCreateDB)
   constexpr int kThreadCount = 8;
   constexpr int kIterations = 4;
 
+  // Create one DB before starting threads, as a host would initialize before
+  // going multithreaded: the first entry point lazily sets up process state
+  // (hogd_init, the TEST_FFI_TRACE fd, x23's cached program name) that is not
+  // meant to be raced.
+  auto *warmup = make_db();
+  ASSERT_NE(warmup, nullptr);
+  free_db(warmup);
+
   std::vector<std::thread> threads;
   threads.reserve(kThreadCount);
 
