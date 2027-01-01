@@ -3,6 +3,7 @@ set -Eeuo pipefail
 
 : "${CI_WAIT_PORT_TIMEOUT_SEC:=600}"
 . "$(dirname "$0")/bench_harness.sh"
+. "$(dirname "$0")/wait_port_report.sh"
 . "$(dirname "$0")/../hog-ip.sh"
 ci_enable_error_trace
 
@@ -13,6 +14,12 @@ CONTROL_CLI="./$BUILD_DIR/hogd/hog_exec/bench/control_cli"
 WORK_ROOT=$([[ $WORK_DIR = /* ]] && printf '%s' "${WORK_DIR%/}" || printf '%s/%s' "$PWD" "${WORK_DIR%/}")
 EVENT_WORK_DIR="$WORK_ROOT/event"
 INDEXER_DB_DIR="$WORK_ROOT/indexer"
+event_stdout=
+event_stderr=
+
+remote_run() {
+  ci_remote_run "$@"
+}
 
 kill_stale_processes() {
   ci_remote_killall_hosts "$STALE_PROCESSES" "${STALE_PROCESS_HOSTS[@]}"
@@ -22,6 +29,12 @@ cleanup() {
   local exit_code=$1
 
   ci_enter_cleanup
+  # An event crash reaches the scheduler as a closed RPC. Preserve the
+  # original error before the workflow removes the event container.
+  if [[ $exit_code -ne 0 && -n $event_stdout && -n $event_stderr ]]; then
+    replay_control_log hog9 hog-event "$event_stdout" "$event_stderr"
+    ci_remote_run hog9 "df -h -- $(printf '%q' "$EVENT_WORK_DIR")"
+  fi
   ci_control_stop_hosts "$CONTROL_CLI" "$CI_CONTROL_PORT" "${BENCH_HOSTS[@]}"
   kill_stale_processes
 
@@ -98,7 +111,13 @@ $CONTROL_CLI hog5 $CI_CONTROL_PORT expect_running
 $CONTROL_CLI hog6 $CI_CONTROL_PORT expect_running
 
 echo 'launch event'
-$CONTROL_CLI hog9 $CI_CONTROL_PORT start hogd/hog_event/hog-event --mempool-addr "$(hog_ip hog10)":$MEMPOOL_EVENT_PORT --bind-ip "$(hog_ip hog9)" --work-dir "$EVENT_WORK_DIR" --executor-port $EVENT_EXECUTOR_PORT --mempool-port $EVENT_MEMPOOL_PORT --indexer-port $EVENT_INDEXER_PORT --metrics-port $EVENT_HTTP_PORT
+event_start=$("$CONTROL_CLI" hog9 "$CI_CONTROL_PORT" start hogd/hog_event/hog-event \
+  --mempool-addr "$(hog_ip hog10)":$MEMPOOL_EVENT_PORT --bind-ip "$(hog_ip hog9)" \
+  --work-dir "$EVENT_WORK_DIR" --executor-port $EVENT_EXECUTOR_PORT \
+  --mempool-port $EVENT_MEMPOOL_PORT --indexer-port $EVENT_INDEXER_PORT --metrics-port $EVENT_HTTP_PORT)
+printf '%s\n' "$event_start"
+event_stdout=$(sed -n 's/^CONTROL_STDOUT_PATH=//p' <<<"$event_start")
+event_stderr=$(sed -n 's/^CONTROL_STDERR_PATH=//p' <<<"$event_start")
 
 echo 'launch indexer'
 $CONTROL_CLI hog9 $CI_CONTROL_PORT start hogd/hog_indexer/hog-indexer --event-addr "$(hog_ip hog9)":$EVENT_INDEXER_PORT --db-path "$INDEXER_DB_DIR" --bind-ip "$(hog_ip hog9)" --block-explorer-port $INDEXER_BLOCK_EXPLORER_PORT --metrics-port $INDEXER_HTTP_PORT
