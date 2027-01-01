@@ -228,7 +228,9 @@ public:
     auto it = block_txes_.find(bid);
     if (it == block_txes_.end() || it->second.get().is_invalidated())
       return false;
-    return closed_blocks_.emplace(bid, ClosedBlock{hash, staged_auth}).second;
+    return closed_blocks_
+        .emplace(bid, ClosedBlock{.hash = hash, .staged_auth = staged_auth})
+        .second;
   }
 
   // Children can still close against this hash while apply is in progress.
