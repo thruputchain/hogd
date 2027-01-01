@@ -162,18 +162,9 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
   }
   x23::Defer _d([&] { ctx_.remove_shutdown_block_tx(id); });
 
-  // Invalidate siblings BEFORE updating the dbtip below. The publication guard
-  // also blocks new snapshots from opening after this invalidation until the
-  // tip has been updated to match the newly committed data.
-  // Sibling invalidation is not rolled back on commit failure; if commit()
-  // fails the DB state is unrecoverable and all open blocks are invalid.
-  {
+  // Defer snapshot opens until RAMDB and DbTip describe the same block.
+  auto notifications = [&] {
     RPCContext::CommitPublicationGuard publication_guard(ctx_, id);
-
-    // Once btx->get().commit() begins mutating live RAMDB state (and
-    // CommitPublicationGuard invalidates sibling blocks), any apply, invariant,
-    // tip-update, or sync failure leaves live memory diverged from durable disk
-    // state. Fail-stop so readers cannot observe non-durable state.
     auto job = btx->get().apply_and_collect(WorkerPool::get_default_pool());
     if (!job) {
       panic("failed to apply block {} to RAMDB: {}", id, job.error());
@@ -185,9 +176,10 @@ HogDbSchedRpc::commit_block(BlockID id, ConsensusValue value,
       panic("failed to update DbTip after applying block {}: {}", id,
             ret.error());
     }
-    // Subscribers can query this height as soon as they get the update.
-    ctx_.background_commit_worker().submit_job(std::move(*job));
-  }
+    return std::move(*job);
+  }();
+  // Subscribers can query this height as soon as they get the update.
+  ctx_.background_commit_worker().submit_job(std::move(notifications));
 
   // persist everything to the ramdb. Writes have quiesced here (sync()'s
   // precondition), so this is also the safe point to snapshot when enough
