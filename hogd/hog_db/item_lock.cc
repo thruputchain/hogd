@@ -54,6 +54,7 @@ concept publishes_on_commit =
 static_assert(publishes_on_commit<BytestringLock>);
 static_assert(publishes_on_commit<NewContractLock>);
 static_assert(publishes_on_commit<PointerLock<RetrocausalQueueLock>>);
+static_assert(publishes_on_commit<PointerLock<AuthLock>>);
 
 } // namespace
 
@@ -578,7 +579,7 @@ ItemLock::prepare_lock_contents(const ItemChange *after, const LockContext &ctx,
   }
 
   if (after->is_auth_data()) {
-    lock_contents_.emplace<PointerLock<AuthLock>>(snapshot_auth_row());
+    lock_contents_.emplace<PointerLock<AuthLock>>(ctx, snapshot_auth_row());
     return;
   }
 

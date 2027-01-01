@@ -341,7 +341,7 @@ BlockTX::commit(WorkerPool &pool) noexcept
   PerThread<KeyChangeBatch> key_changes;
 
   item_locks_.for_each_parallel_destructive_among_workers(
-      [&key_changes, this](std::pair<const ItemKey &, const ItemLock &> v) {
+      [&key_changes](std::pair<const ItemKey &, const ItemLock &> v) {
         if (!v.second.is_finalized()) {
           return;
         }
@@ -352,8 +352,7 @@ BlockTX::commit(WorkerPool &pool) noexcept
             if (inner->get()->writes_row()) {
               key_changes->emplace_back(v.first.to_contract_address(),
                                         x23::Ptr<AddressAuthData>(
-                                            inner->get()->build_result(
-                                                block_height_)));
+                                            inner->get()->written_row()));
             }
           }
           else if (v.second.get_inner<DeletionLock>()) {

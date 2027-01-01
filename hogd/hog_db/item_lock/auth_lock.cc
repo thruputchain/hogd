@@ -2,7 +2,13 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <mutex>
+#include <new>
+#include <span>
+#include <tuple>
+#include <utility>
 
 #include "address_auth.hh"
 #include "auth_claim.hh"
@@ -11,6 +17,7 @@
 
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
+#include "hogd/container/merkle/allocator.h"
 #include "hogd/hog_db/change_set.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
@@ -23,72 +30,80 @@
 
 namespace hogd {
 
-AddressAuthData
-AuthLock::build_result(BlockHeight block_height) const
+AuthLock::AuthLock(AddressAuthData const *committed_row)
+  : committed_row_(committed_row),
+    writes_row_(AuthDataItem{}.writes_row(committed_row)),
+    active_keys_(AuthDataItem{}.count_active_keys(committed_row))
+{}
+
+AuthLock *
+AuthLock::make_in(ValueArena &arena, AddressAuthData const *committed_row)
 {
-  // A missing row is created with kDefaultNewAddressRequiredWeight unless the
-  // changes write a threshold.
-  AddressAuthData result =
-      committed_row_ != nullptr
-          ? *committed_row_
-          : AddressAuthData{.required_weight =
-                                Weight{kDefaultNewAddressRequiredWeight}};
-  for (size_t i = 0; i < kMaxSigners; ++i) {
-    if (pk_changes_[i].has_value()) {
-      // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-      result.public_keys[i] = pk_changes_[i].value();
-    }
-  }
-  if (required_weight_change_.has_value()) {
-    result.required_weight = required_weight_change_.value();
-  }
-  // Stamp the row with the height of the committing block so readers can detect
-  // a row written by a block newer than the height their query was accepted
-  // for: during scheduler commit the new auth row is applied to the live DAO
-  // before the committed tip advances, so an unprotected read can return
-  // next-height auth data (issue #1725). build_result is the single point that
-  // both the DB-write path (stage_committed_changes) and the auth-subscriber
-  // notification path (BlockTX::commit) flow through, so stamping here keeps
-  // the two copies consistent.
-  result.last_written_height = block_height;
-  return result;
+  void *p = arena.alloc_bytes(sizeof(AuthLock), alignof(AuthLock));
+  return new (p) AuthLock(committed_row);
 }
 
-bool
-AuthLock::writes_row() const
+AuthLock *
+AuthLock::copy_into(ValueArena &arena) const
 {
-  if (committed_row_ != nullptr || required_weight_change_.has_value()) {
-    return true;
-  }
-  return std::ranges::any_of(pk_changes_, [](auto const &change) {
-    return change.has_value() && *change != nullptr;
-  });
+  // Only admission has run: commit_change() runs on the copy.
+  CHECK(!committed_);
+  auto *copy = make_in(arena, committed_row_);
+  copy->locked_ = locked_;
+  return copy;
 }
 
 int128_t
 AuthLock::committed_cost(const StorageCostModel &cost_model) const
 {
-  return writes_row() ? cost_model.get_auth_data_cost(count_active_keys()) : 0;
+  return writes_row_ ? cost_model.get_auth_data_cost(active_keys_) : 0;
 }
 
-size_t
-AuthLock::count_active_keys() const
+std::span<const std::byte>
+AuthLock::write_row(const AuthDataItem &item, const LockContext &ctx) const
 {
-  size_t active_keys = 0;
-  for (size_t i = 0; i < kMaxSigners; ++i) {
-    if (pk_changes_[i].has_value()) {
+  // XDR lays a struct out as its fields in order, so serializing the fields
+  // one by one writes the row without copying its keys into a new one.
+  static_assert(std::tuple_size_v<AddressAuthData> == 3);
+  static_assert(x23::detail::xdr_size_bounds<AddressAuthData>().max_ <=
+                    ValueArena::kPerThreadAllocLength,
+                "an auth row must fit in one arena chunk");
+  static const PublicKeyConfigOpt kNoKey;
+  auto key = [&](size_t i) -> PublicKeyConfigOpt const & {
+    if (item.pk_changes_[i].has_value()) {
       // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-      if (pk_changes_[i].value()) {
-        active_keys++;
-      }
+      return item.pk_changes_[i].value();
     }
-    else {
-      if (committed_row_ != nullptr && committed_row_->public_keys[i]) {
-        active_keys++;
-      }
-    }
-  }
-  return active_keys;
+    return committed_row_ != nullptr ? committed_row_->public_keys[i] : kNoKey;
+  };
+  // A missing row is created with kDefaultNewAddressRequiredWeight unless the
+  // change writes a threshold.
+  decltype(AddressAuthData::required_weight) weight =
+      item.required_weight_change_.value_or(
+          committed_row_ != nullptr ? committed_row_->required_weight
+                                    : Weight{kDefaultNewAddressRequiredWeight});
+  // Stamped with the committing block's height, so readers can tell a row
+  // newer than the height their query was accepted for (issue #1725).
+  decltype(AddressAuthData::last_written_height) height = ctx.block_height;
+  auto serialized = [&]<size_t... I>(std::index_sequence<I...>) {
+    return x23::serialize(key(I)..., weight, height);
+  }(std::make_index_sequence<kMaxSigners>{});
+  CHECK_PTR(ctx.arena);
+  return ctx.arena->alloc_copy(
+      std::as_bytes(std::span(serialized.data(), serialized.size())));
+}
+
+AddressAuthData
+AuthLock::written_row() const
+{
+  CHECK(!written_row_.empty());
+  AddressAuthData row;
+  auto read = x23::try_deserialize(
+      &row, x23::BufViewEnd(std::span(reinterpret_cast<const uint8_t *>(
+                                          written_row_.data()),
+                                      written_row_.size())));
+  CHECK(read.has_value());
+  return row;
 }
 
 HogDbStatus<int128_t>
@@ -144,6 +159,10 @@ AuthLock::commit_change(bool did_finalize, int128_t snapshot_cost,
 {
   std::unique_lock<x23::TestLock> ul(lock_);
   CHECK(locked_);
+  // No transaction can take the lock once one has committed (see
+  // try_atomic_change_lock), so the row is written once.
+  CHECK(!committed_);
+  committed_ = true;
 
   const AuthDataItem &after_item = *after.get();
 
@@ -153,20 +172,12 @@ AuthLock::commit_change(bool did_finalize, int128_t snapshot_cost,
   int128_t previous_cost =
       did_finalize ? snapshot_cost : committed_cost(*ctx.cost_model);
 
-  for (size_t i = 0; i < kMaxSigners; ++i) {
-
-    if (after_item.pk_changes_[i].has_value()) {
-      // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-      auto const &change = after_item.pk_changes_[i].value();
-      pk_changes_[i] = change;
-    }
+  writes_row_ = after_item.writes_row(committed_row_);
+  active_keys_ = after_item.count_active_keys(committed_row_);
+  if (writes_row_) {
+    written_row_ = write_row(after_item, ctx);
   }
-
-  if (after_item.required_weight_change_.has_value()) {
-    required_weight_change_ = after_item.required_weight_change_;
-  }
-  int128_t new_cost = committed_cost(*ctx.cost_model);
-  return new_cost - previous_cost;
+  return committed_cost(*ctx.cost_model) - previous_cost;
 }
 
 HogDbStatus<void>
@@ -174,13 +185,11 @@ AuthLock::stage_committed_changes(const LockContext &ctx,
                                   ChangeSet &changes) const
 {
   CHECK(ctx.key.is_address_auth_data());
-  if (!writes_row()) {
+  if (!writes_row_) {
     return {};
   }
-  auto auth = build_result(ctx.block_height);
   auto key = make_address_key(ctx.key.get_address(), Prefix::kAddressAuthData);
-  auto serialized = x23::serialize(auth);
-  changes.put(key, 0, serialized);
+  changes.put(key, 0, written_row_);
   return {};
 }
 

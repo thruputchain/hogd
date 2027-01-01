@@ -12,11 +12,10 @@
 
 namespace hogd {
 
-// Lock state that can live in the block's arena once committed: make_in()
-// builds a fresh one there, and copy_into() copies a pending one there.
+// Lock state that can live in the block's arena once committed: copy_into()
+// copies a pending one there, and make_in(arena, args...) builds a fresh one.
 template<typename T>
 concept arena_placeable = requires(const T &pending, ValueArena &arena) {
-  { T::make_in(arena) } -> std::same_as<T *>;
   { pending.copy_into(arena) } -> std::same_as<T *>;
 };
 
@@ -31,9 +30,11 @@ public:
   {}
 
   // Keeps T in ctx.arena if it has one, else owns it until publish().
-  explicit PointerLock(const LockContext &ctx) requires arena_placeable<T>
-    : owned_(ctx.arena != nullptr ? nullptr : std::make_unique<T>()),
-      ptr_(ctx.arena != nullptr ? T::make_in(*ctx.arena) : owned_.get())
+  template<typename... Args> requires arena_placeable<T>
+  explicit PointerLock(const LockContext &ctx, const Args &...args)
+    : owned_(ctx.arena != nullptr ? nullptr : std::make_unique<T>(args...)),
+      ptr_(ctx.arena != nullptr ? T::make_in(*ctx.arena, args...)
+                                : owned_.get())
   {}
 
   T *get() const noexcept { return ptr_; }
