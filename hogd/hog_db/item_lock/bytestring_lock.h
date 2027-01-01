@@ -32,15 +32,12 @@ public:
     bytestring_ = {owned_.get(), bytestring.size()};
   }
 
-  // Copies the committing change's bytes into the block's arena.
-  static std::span<const std::byte>
-  copy_for_publication(const Bytes &change, const LockContext &ctx);
-
-  // Switches to the arena copy under ItemLock's mutex, before readers stop
-  // taking it, and returns the owned copy for the caller to free.
-  std::unique_ptr<std::byte[]> publish(std::span<const std::byte> committed)
+  // Under ItemLock's mutex, before readers stop taking it: switches to a copy
+  // of the change's bytes in the arena and returns the owned copy to free.
+  std::unique_ptr<std::byte[]> publish(const Bytes &change,
+                                       const LockContext &ctx)
   {
-    bytestring_ = committed;
+    bytestring_ = copy_for_publication(change, ctx);
     return std::move(owned_);
   }
 
@@ -73,6 +70,10 @@ public:
                                             ChangeSet &changes) const;
 
 private:
+  // Copies the committing change's bytes into the block's arena.
+  static std::span<const std::byte>
+  copy_for_publication(const Bytes &change, const LockContext &ctx);
+
   std::unique_ptr<std::byte[]> owned_;
   std::span<const std::byte> bytestring_;
 };
