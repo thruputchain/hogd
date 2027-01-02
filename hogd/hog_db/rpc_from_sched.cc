@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <utility>
@@ -47,6 +46,7 @@
 #include "hogd/metrics/health.h"
 #include "x23/async.h"
 #include "x23/cleanup.h"
+#include "x23/corosync.h"
 #include "x23/threadpool.h"
 #include "x23/vec.h"
 
@@ -99,19 +99,19 @@ HogDbSchedRpc::dbsched_get_native_token_ages(
   return ret;
 }
 
-DbSchedResult
-HogDbSchedRpc::dbsched_write_native_token_ages(const NativeTokenAgeBatch &ages)
+x23::Async<DbSchedResult>
+HogDbSchedRpc::dbsched_write_native_token_ages(NativeTokenAgeBatch ages)
 {
-  // A ramdb write pass: must not overlap commit_block()'s sync (#3397).
-  std::scoped_lock write_pass(ctx_.ramdb_write_pass_lock());
+  x23::CoroGuard write_pass;
+  co_await write_pass(ctx_.ramdb_write_pass_lock());
 
   HogDbDAO &db = ctx_.get_db();
   for (const NativeTokenAge &age : ages) {
     if (!db.write_address_average_native_token_age(age)) {
-      return DbSchedResult::DbSchedResultError;
+      co_return DbSchedResult::DbSchedResultError;
     }
   }
-  return DbSchedResult::DbSchedResultOK;
+  co_return DbSchedResult::DbSchedResultOK;
 }
 
 DbAddressAuthDataBatchResult
@@ -252,9 +252,9 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
   auto *pool = x23::ThreadPool::get_thread_pool();
   if (!pool)
     pool = &default_threadpool();
+  x23::CoroGuard write_pass;
+  co_await write_pass(ctx_.ramdb_write_pass_lock());
   auto tip = co_await pool->async([&]() -> std::optional<DbTip> {
-    // Serialize the parent check, apply and reply snapshot with other commits.
-    std::scoped_lock write_pass(ctx_.ramdb_write_pass_lock());
     auto *btx = ctx_.get_block_tx(id, false);
     if (!btx || btx->get().parent() != ctx_.get_tip().id ||
         btx->get().is_invalidated() ||
@@ -271,6 +271,8 @@ HogDbSchedRpc::dbsched_commit_snapshot(BlockID id, ConsensusValue value)
       return std::nullopt;
     return ctx_.get_tip();
   });
+  // Queue the next writer separately so it cannot run inline on the reply.
+  write_pass.reset_no_yield(pool);
   if (!tip)
     co_return DbBlockResult(DbSchedResult::DbSchedResultError);
 
@@ -598,11 +600,11 @@ HogDbSchedRpc::dbsched_load_genesis_configuration(
   ctx_.close_invoke_tx(kGenesisBlockID, 0, itx);
   value.proposal_header.storage_hash =
       sha256(std::as_bytes(std::span(db_hash)));
-  const DbSchedResult result = [&] {
-    std::scoped_lock write_pass(ctx_.ramdb_write_pass_lock());
-    return to_db_result(commit_block(kGenesisBlockID, std::move(value),
-                                     block.value(), db_hash));
-  }();
+  x23::CoroGuard write_pass;
+  co_await write_pass(ctx_.ramdb_write_pass_lock());
+  const DbSchedResult result = to_db_result(
+      commit_block(kGenesisBlockID, std::move(value), block.value(), db_hash));
+  write_pass.reset_no_yield(&default_threadpool());
   if (result == DbSchedResult::DbSchedResultOK) {
     co_await Health::instance().set_current_block_height(kGenesisBlockHeight);
   }

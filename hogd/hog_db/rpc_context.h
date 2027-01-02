@@ -116,19 +116,10 @@ public:
     return auth_change_subscription_manager_;
   }
 
-  // Serializes ramdb write passes against each other and against the
-  // sync()/snapshot at block commit. hog_db writes in coarse passes (the
-  // per-block changeset apply plus dbtip update ending in commit(), and
-  // the per-block native-token-age batch) so each pass takes this once and
-  // Database::sync()'s no-concurrent-writes precondition (which ramdb's
-  // write_record() CHECKs) holds by construction instead of by the
-  // RPC-transport serialization described in #3397. The genesis-load
-  // writes run before any concurrent writer exists and are exempt.
-  // A contending pass parks its worker, which is safe here where it is not
-  // for co_wait_for_no_commit_publishing(): at most one native-token-age pass
-  // contends per block, and commit_block() never waits on the x23 ThreadPool
-  // while holding the lock.
-  std::mutex &ramdb_write_pass_lock() { return ramdb_write_pass_lock_; }
+  // RAMDB sync excludes all writes (#3397). While a commit syncs off the
+  // RPC pool, a waiting write must leave the RPC worker free to serve child
+  // snapshots. Keep each pass intact and serialize them in arrival order.
+  x23::CoroLock &ramdb_write_pass_lock() { return ramdb_write_pass_lock_; }
 
   // Get the committed block height, when exact synchronization with DbTip is
   // not required. current_committed_height_ is updated when a block is
@@ -341,7 +332,7 @@ private:
   // protects block_txes_.
   std::mutex lock_;
   // see ramdb_write_pass_lock().
-  std::mutex ramdb_write_pass_lock_;
+  x23::CoroLock ramdb_write_pass_lock_;
   std::atomic<bool> commit_publishing_{false};
 
   // Bumped and broadcast by finish_commit_publication() so
