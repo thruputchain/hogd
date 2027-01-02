@@ -502,6 +502,15 @@ private:
   x23::Async<SchedGatewaySubmitBatchResult>
   submit_unvetted(ParallelSignedTransactionBatch batch);
 
+  struct Repair {
+    SignedTransactionHash signed_hash;
+    TransactionHash hash;
+    SignedTransaction tx;
+  };
+
+  x23::Async<void>
+  repair_snapshot_transactions(const std::vector<Repair> &rejected);
+
   // clang-tidy complains that an exception may be thrown in the function
   // [operator=].
   // NOLINTNEXTLINE(bugprone-exception-escape)
@@ -512,6 +521,11 @@ private:
     bool ages_pending = false;
     TransactionHashBatch deferred;
     ContractAddressBatch auth_writes;
+    // A null slot requests this exact encoding. Only hog_auth can authorize
+    // its use on this parent. Repairs never enter the runqueue.
+    std::unordered_map<SignedTransactionHash, std::shared_ptr<const Repair>,
+                       SipHash24Hasher>
+        repairs;
     // Handed to every executor opening the block: from the coordinator's
     // ProposalContext when proposing, from the proposal's header when
     // validating.
