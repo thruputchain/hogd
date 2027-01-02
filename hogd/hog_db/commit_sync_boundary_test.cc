@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -21,6 +22,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -40,6 +42,7 @@
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invoke_tx.h"
@@ -180,13 +183,6 @@ struct CommitHarness {
     AddressAuthData auth_data{};
     auth_data.last_written_height = 0;
     CHECK(ctx->get_db().write_address_auth_data(acct, auth_data).has_value());
-    NativeTokenAge age{};
-    age.address = acct;
-    age.num_native_tokens[kNativeTokenAgeGroupToSchedule] =
-        to_xdr(static_cast<uint128_t>(balance));
-    age.average_ages[kNativeTokenAgeGroupToSchedule] = 0;
-    CHECK(
-        ctx->get_db().write_address_average_native_token_age(age).has_value());
   }
 
   void commit_genesis(ContractAddress const &addr,
@@ -207,9 +203,7 @@ struct CommitHarness {
     CHECK(commit_res.result() == DbSchedResult::DbSchedResultOK);
   }
 
-  // Open block 1 (height 1, block id 101) updating addr's balance/auth AND
-  // optionally funding a brand-new address newly_funded (so BalanceLock creates
-  // its height-1 native-token age row in block 1).
+  // Optionally fund a new address in block 1.
   BlockID prepare_block1(
       ContractAddress const &addr, int128_t add_balance,
       std::optional<ContractAddress> newly_funded = std::nullopt) const
@@ -265,13 +259,7 @@ TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
   const ContractAddress addr = make_addr(1);
   const ContractAddress funded_in_b1 = make_addr(11);
   h.commit_genesis(addr, 1000);
-  // Before block 1 commits, funded_in_b1 has no age row (Unfunded).
-  {
-    auto pre = h.sched->dbsched_get_native_token_ages(
-        ContractAddressBatch{funded_in_b1});
-    ASSERT_EQ(pre.size(), 1U);
-    EXPECT_EQ(pre[0].result(), DbSchedResult::DbSchedResultUnfunded);
-  }
+  EXPECT_FALSE(h.ctx->get_db().read_address_balance(funded_in_b1));
   const BlockID block1_id = h.prepare_block1(addr, 1500, funded_in_b1);
 
   std::latch sync_entered(1);
@@ -348,8 +336,7 @@ TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
               RPCError::kRPCNone);
   }
 
-  // 4. Scheduler: dbsched_get_tip, dbsched_get_address_auth_data, newly
-  // created height-1 age row, and opening child block 2 all work during sync.
+  // 4. Scheduler reads and opening child block 2 work during sync.
   {
     auto tip = h.sched->dbsched_get_tip();
     ASSERT_EQ(tip.result(), DbSchedResult::DbSchedResultOK);
@@ -362,11 +349,7 @@ TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
     ASSERT_EQ(auth_batch.address_auth_data_batch().size(), 1U);
     EXPECT_EQ(auth_batch.address_auth_data_batch()[0].last_written_height, 1);
 
-    ContractAddressBatch new_age_addrs{funded_in_b1};
-    auto ages = h.sched->dbsched_get_native_token_ages(new_age_addrs);
-    ASSERT_EQ(ages.size(), 1U);
-    ASSERT_EQ(ages[0].result(), DbSchedResult::DbSchedResultOK);
-    EXPECT_EQ(ages[0].native_token_age().address, funded_in_b1);
+    EXPECT_TRUE(h.ctx->get_db().read_address_balance(funded_in_b1));
 
     const BlockID block2_id = 102;
     auto create_b2 = h.sched->dbsched_create_snapshot(
@@ -442,85 +425,63 @@ TEST_P(CommitSyncBoundaryTest, FailedSyncFailStopsAndRestartRecoversPriorHeight)
   EXPECT_EQ(*rec_bal, int128_t{1000});
 }
 
-// Native-token age writes are visible live immediately and persist with the
-// next block commit.
-TEST_P(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
+TEST_P(CommitSyncBoundaryTest, BalanceRecoveryIncludesZeroAndRejectsStaleHeight)
 {
-  const ContractAddress addr = make_addr(3);
-  NativeTokenAge updated{};
-  updated.address = addr;
-  updated.num_native_tokens[kNativeTokenAgeGroupToSchedule] =
-      to_xdr(uint128_t{400});
-  updated.num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled] =
-      to_xdr(uint128_t{600});
-  updated.average_ages[kNativeTokenAgeGroupToSchedule] = 5;
-  updated.average_ages[kNativeTokenAgeGroupAlreadyScheduled] = 7;
-
-  // Part 1: write age without commit -> visible live, absent after restart.
-  {
-    CommitHarness h(GetParam());
-    h.commit_genesis(addr, 1000);
-    EXPECT_EQ(h.sched->dbsched_write_native_token_ages(
-                  NativeTokenAgeBatch{updated}),
-              DbSchedResult::DbSchedResultOK);
-
-    auto ages =
-        h.sched->dbsched_get_native_token_ages(ContractAddressBatch{addr});
-    ASSERT_EQ(ages.size(), 1U);
-    ASSERT_EQ(ages[0].result(), DbSchedResult::DbSchedResultOK);
-    EXPECT_EQ(ages[0].native_token_age(), updated);
-
-    h.close();
-
-    auto check_lsn =
-        RAMDB::verify(h.dir_path.string(),
-                      Database::estimate_heap_size(kTestRamBytes), GetParam());
-    ASSERT_TRUE(check_lsn.has_value());
-    EXPECT_EQ(*check_lsn, 1U);
-
-    auto reopened =
-        RAMDB::open_read_only_at_lsn(h.dir_path.string(), *check_lsn,
-                                     Database::estimate_heap_size(
-                                         kTestRamBytes),
-                                     0, kDiskLogFileThreshold, GetParam());
-    ASSERT_TRUE(reopened.has_value());
-    HogDbDAO recovered(std::move(*reopened));
-    auto rec_age = recovered.read_address_average_native_token_age(addr);
-    ASSERT_TRUE(rec_age.has_value());
-    EXPECT_EQ(rec_age->average_ages[kNativeTokenAgeGroupToSchedule], 0);
+  CommitHarness h(GetParam());
+  const auto account = make_addr(3);
+  // Force several pages even with a single RAMDB scan worker.
+  for (uint32_t i = 0; i < kMaxBalancesPerPage; ++i) {
+    auto address = make_addr(5);
+    std::memcpy(address.data() + 1, &i, sizeof(i));
+    auto result = h.ctx->get_db().write_address_balance(address, i);
+    ASSERT_TRUE(result.has_value());
   }
+  h.commit_genesis(account, 0);
+  EXPECT_EQ(h.sched->dbsched_get_balance_page(1, 0).result(),
+            DbSchedResult::DbSchedResultInvalidParentId);
 
-  // Part 2: write age, then commit block 1 -> persists at LSN 2 (no extra LSN).
-  {
-    CommitHarness h(GetParam());
-    h.commit_genesis(addr, 1000);
-    EXPECT_EQ(h.sched->dbsched_write_native_token_ages(
-                  NativeTokenAgeBatch{updated}),
-              DbSchedResult::DbSchedResultOK);
-    const BlockID block1_id = h.prepare_block1(addr, 1500);
-    auto commit_res =
-        h.sched->dbsched_commit_snapshot(block1_id, make_consensus_value(1))();
-    ASSERT_EQ(commit_res.result(), DbSchedResult::DbSchedResultOK);
+  std::unordered_map<ContractAddress, uint128_t, SipHash24Hasher> balances;
+  uint64_t remaining = 0;
+  do {
+    const auto result = h.sched->dbsched_get_balance_page(0, remaining);
+    ASSERT_EQ(result.result(), DbSchedResult::DbSchedResultOK);
+    if (remaining == 0) {
+      ASSERT_GT(result.page().remaining, 0U);
+    }
+    else {
+      ASSERT_EQ(result.page().remaining, remaining - 1);
+    }
+    ASSERT_LE(result.page().balances.size(),
+              static_cast<size_t>(kMaxBalancesPerPage));
+    for (const auto &row : result.page().balances) {
+      const auto [_, inserted] =
+          balances.emplace(row.address, from_xdr(row.amount));
+      ASSERT_TRUE(inserted);
+    }
+    remaining = result.page().remaining;
+  } while (remaining);
+  ASSERT_EQ(balances.size(), kMaxBalancesPerPage + 2U);
+  EXPECT_EQ(balances.at(account), 0U);
+  EXPECT_EQ(balances.at(CommitHarness::treasury_addr()), 10'000'000U);
+  EXPECT_EQ(h.sched->dbsched_get_balance_page(0, 1).result(),
+            DbSchedResult::DbSchedResultError);
+}
 
-    h.close();
-
-    auto check_lsn =
-        RAMDB::verify(h.dir_path.string(),
-                      Database::estimate_heap_size(kTestRamBytes), GetParam());
-    ASSERT_TRUE(check_lsn.has_value());
-    EXPECT_EQ(*check_lsn, 2U);
-
-    auto reopened =
-        RAMDB::open_read_only_at_lsn(h.dir_path.string(), *check_lsn,
-                                     Database::estimate_heap_size(
-                                         kTestRamBytes),
-                                     0, kDiskLogFileThreshold, GetParam());
-    ASSERT_TRUE(reopened.has_value());
-    HogDbDAO recovered(std::move(*reopened));
-    auto rec_age = recovered.read_address_average_native_token_age(addr);
-    ASSERT_TRUE(rec_age.has_value());
-    EXPECT_EQ(*rec_age, updated);
-  }
+TEST_P(CommitSyncBoundaryTest, BalanceRecoveryRejectsCorruptBalance)
+{
+  CommitHarness h(GetParam());
+  const auto account = make_addr(4);
+  h.commit_genesis(account, 1);
+  auto &db = h.ctx->get_db();
+  ASSERT_TRUE(db.write_address_balance(account, -1));
+  EXPECT_EQ(h.sched->dbsched_get_balance_page(0, 0).result(),
+            DbSchedResult::DbSchedResultError);
+  const auto key = make_address_key(account, Prefix::kBalance);
+  constexpr std::array<std::byte, 1> kTruncated{};
+  ASSERT_TRUE(
+      db.get_ramdb().put(std::as_bytes(std::span(key)), kNNInt128, kTruncated));
+  EXPECT_EQ(h.sched->dbsched_get_balance_page(0, 0).result(),
+            DbSchedResult::DbSchedResultError);
 }
 
 TEST_P(CommitSyncBoundaryTest, LargestValidRecordsRoundtripAcrossBackends)

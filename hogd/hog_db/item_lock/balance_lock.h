@@ -102,6 +102,8 @@ public:
   // is created for the first time. The raw delta (get_delta) does not.
   int128_t get_committed_delta(LockContext const &ctx) const;
 
+  bool creates_balance() const { return !snapshot_balance_.snapshot_value(); }
+
   int128_t get_delta() const { return delta_bounds_.get_delta(); }
 
   // For testing only

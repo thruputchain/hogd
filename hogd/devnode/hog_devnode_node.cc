@@ -48,7 +48,6 @@
 #include "hogd/hog_auth/auth_server.h"
 #include "hogd/hog_auth/dbauth_client.h"
 #include "hogd/hog_db/hog_db_dao.h"
-#include "hogd/hog_db/native_token_age_reconciliation.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_auth.h"
 #include "hogd/hog_db/rpc_from_exec.h"
@@ -65,7 +64,6 @@
 #include "hogd/hog_indexer/status.h"
 #include "hogd/hog_mempool/registration.h"
 #include "hogd/hog_mempool/rpc_from_coord.h"
-#include "hogd/hog_mempool/scheduler.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/ramdb/constants.h"
 #include "hogd/ramdb/loglet.h"
@@ -427,7 +425,7 @@ preflight_data_dir_metadata(
     }
     // Directory setup runs before this preflight. Empty subsystem directories
     // are a fresh skeleton; any persisted file requires compatible metadata.
-    for (const auto *name : {"ramdb", "events", "indexer"}) {
+    for (const auto *name : {"ramdb", "events", "indexer", "scheduler"}) {
       const auto subsystem = *data_dir / name;
       if (!std::filesystem::exists(subsystem, ec)) {
         if (ec) {
@@ -735,15 +733,7 @@ HogDevnodeNode::~HogDevnodeNode()
   // tear down [mempool_coord_server_]. Draining the auth server here would
   // instead close it while the subscription manager is still forwarding,
   // surfacing spurious "input too short" RPC errors on shutdown.
-  // [sched_db_server_] sends RPCs to [db_scheduler_server_] (via the
-  // scheduler). Reset the scheduler pointer before destructing
-  // [db_scheduler_server_] so that [sched_db_server_] does not send an RPC to
-  // a stopped server.
   sched_db_server_.impl()->reset_scheduler()();
-  // The scheduler sends RPCs to [db_scheduler_server_] in a detached
-  // coroutine. Shut it down before destroying [db_scheduler_server_], or the
-  // detached coroutine may send on an invalid file descriptor.
-  mempool_coord_server_.impl()->scheduler()->shut_down();
   // This mirrors MempoolTestInfra's current shutdown assumption: the RPC
   // servers do not yet have a coordinated clean-shutdown API, but executor
   // shutdown is required so the [Executor] destructor does not block.
@@ -775,19 +765,8 @@ HogDevnodeNode::prepare_for_failed_start() noexcept
     co_await mempool_coord_server.impl()->disconnect_auth_callback();
   }(mempool_coord_server_)();
   mempool_auth_server_.reset();
-  // Mirror ~HogDevnodeNode's scheduler teardown. If start failed after the
-  // coordinator registered the scheduler (e.g. the post-genesis failure
-  // injection), the scheduler is running a detached coroutine that sends RPCs
-  // to [db_scheduler_server_]. The member destructors that run after this
-  // will tear down [db_scheduler_server_], so shut the scheduler down first
-  // or the detached coroutine may send on an invalid file descriptor. The
-  // scheduler is only registered once register_coordinator_with_mempool()
-  // has run, so skip this when start failed before then.
-  std::shared_ptr<Scheduler> scheduler =
-      mempool_coord_server_.impl()->scheduler();
-  if (scheduler != nullptr) {
+  if (mempool_coord_server_.impl()->scheduler()) {
     sched_db_server_.impl()->reset_scheduler()();
-    scheduler->shut_down();
   }
   executor_.shut_down();
   if (view_gateway_server_ != nullptr) {
@@ -1154,14 +1133,6 @@ HogDevnodeNode::init_db_backend(
   }
   else {
     ctx_->initialize_cost_model(StorageCostModel::default_cost_model());
-  }
-  // As in hog-db's own main; on a fresh database this rejects stray age rows.
-  HogDbStatus<void> reconciled = reconcile_startup_native_token_ages(
-      ctx_->get_db(), ctx_->get_tip().value.proposal_header.block_height);
-  if (!reconciled.has_value()) {
-    return std::unexpected(
-        std::format("failed to reconcile startup native-token ages: {}",
-                    reconciled.error()));
   }
   return {};
 }

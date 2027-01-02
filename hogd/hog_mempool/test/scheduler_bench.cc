@@ -78,6 +78,36 @@ seed_benchmark_native_token_ages(MempoolTestInfra &server,
   }
 }
 
+// Isolate recovery in the scheduler from scanning RAMDB and decoding RPCs.
+void
+bm_scheduler_restore_balances(benchmark::State &state)
+{
+  const auto count = static_cast<size_t>(state.range(0));
+  std::vector<DbBalancePage> pages;
+  for (const auto &address : make_benchmark_accounts(count)) {
+    if (pages.empty() || pages.back().balances.size() == kMaxBalancesPerPage) {
+      pages.emplace_back();
+    }
+    pages.back().balances.push_back(
+        {.address = address, .amount = to_xdr(uint128_t{1'000'000})});
+  }
+  for (auto _ : state) {
+    Scheduler scheduler(1000);
+    ElapsedTimer timer;
+    for (const auto &page : pages) {
+      scheduler.restore_balances(page);
+    }
+    state.SetIterationTime(timer.elapsed());
+  }
+  state.SetItemsProcessed(state.iterations() * count);
+}
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization)
+BENCHMARK(bm_scheduler_restore_balances)
+    ->Arg(kMaxBalancesPerPage)
+    ->Arg(16 * kMaxBalancesPerPage)
+    ->UseManualTime()
+    ->Unit(benchmark::kMillisecond);
+
 void
 bm_scheduler_process_transfers(benchmark::State &state)
 {
@@ -100,8 +130,6 @@ bm_scheduler_process_transfers(benchmark::State &state)
   const BlockTransfers transfer{.block = 5,
                                 .deltas = ChunkedVector<DeltaChunk>(
                                     std::move(chunks))};
-
-  scheduler->read_average_native_token_ages(transfer)();
 
   for (auto _ : state) {
     state.PauseTiming();
@@ -157,7 +185,7 @@ BENCHMARK(bm_scheduler_add_txs)
 void
 bm_scheduler_record_transaction_outcomes(benchmark::State &state)
 {
-  Scheduler scheduler(/*current_block=*/0, nullptr);
+  Scheduler scheduler(/*current_block=*/0);
   std::vector<TransactionHash> hashes(state.range(0));
   for (size_t i = 0; i < hashes.size(); ++i) {
     std::memcpy(hashes[i].data(), &i, sizeof(i));
@@ -204,7 +232,7 @@ BENCHMARK(bm_scheduler_record_transaction_outcomes)
 void
 bm_scheduler_expire_transaction_outcomes(benchmark::State &state)
 {
-  Scheduler scheduler(/*current_block=*/0, nullptr);
+  Scheduler scheduler(/*current_block=*/0);
   std::vector<TransactionHash> hashes(state.range(0));
   for (size_t i = 0; i < hashes.size(); ++i) {
     std::memcpy(hashes[i].data(), &i, sizeof(i));
@@ -235,9 +263,6 @@ bm_scheduler_admit_large_batch(benchmark::State &state)
   const auto num_txs = static_cast<size_t>(state.range(0));
   const auto accounts = make_benchmark_accounts(10'000);
   seed_benchmark_native_token_ages(server, accounts);
-  scheduler->read_average_native_token_ages(
-      x23::XdrVec<ContractAddress>(accounts.begin(), accounts.end()))();
-
   fib_client_t fib_client(accounts[0]);
   const SignedTransaction prototype = generate_unsigned_txs(fib_client, 1)[0];
   SignedTransactionBatch txs(num_txs, prototype);

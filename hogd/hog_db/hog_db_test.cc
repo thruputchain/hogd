@@ -28,7 +28,6 @@
 #include "consensus.hh"
 #include "contract.hh"
 #include "db_conflict.hh"
-#include "db_sched.hh"
 #include "hogd/base/network_config_params.h"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
@@ -69,7 +68,6 @@
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invariant_contract_refcount.h"
-#include "hogd/hog_db/native_token_age_reconciliation.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/hog_exec/common/limits.h"
 #include "hogd/init.h"
@@ -240,21 +238,6 @@ raw_int128_le_bytes(int128_t value)
 }
 
 constexpr uint64_t kAddress = 0xdeadbeef;
-
-NativeTokenAge
-make_native_token_age(const Address &addr, uint128_t to_schedule,
-                      uint128_t already_scheduled, uint128_t received,
-                      BlockHeight to_schedule_age,
-                      BlockHeight already_scheduled_age,
-                      BlockHeight received_age)
-{
-  return NativeTokenAge{
-      .address = addr.get_raw(),
-      .num_native_tokens = {to_xdr(to_schedule), to_xdr(already_scheduled),
-                            to_xdr(received)},
-      .average_ages = {to_schedule_age, already_scheduled_age, received_age},
-  };
-}
 
 // Deterministic non-trivial payload so chunk reassembly errors are visible.
 x23::Vec<uint8_t>
@@ -747,7 +730,7 @@ TEST_F(HogDbTest, ItemLockCacheDataNoBalance)
   EXPECT_FALSE(rbalance->second.get_cached_balance().has_value());
 }
 
-TEST_F(HogDbTest, NativeTokenAgeWrittenOnDeployment)
+TEST_F(HogDbTest, DeploymentCreatesBalanceEvenIfStorageUsesEntireCredit)
 {
   Address addr = make_address(kAddress);
   Address addr2 = make_address(kAddress + 1);
@@ -809,10 +792,7 @@ TEST_F(HogDbTest, NativeTokenAgeWrittenOnDeployment)
   ASSERT_TRUE(res);
   EXPECT_EQ(0, *res);
 
-  // Creating the new contract should force the creation of the native-token age
-  // entry for the address.
-  ASSERT_TRUE(db_.read_address_average_native_token_age(addr2));
-  ASSERT_TRUE(db_.read_address_average_native_token_age(addr3));
+  ASSERT_TRUE(db_.read_address_balance(addr2));
 }
 // NOLINTEND(bugprone-unchecked-optional-access)
 
@@ -1346,7 +1326,7 @@ TEST_F(HogDbTest, StorageRefundsRacingTransfersOnOneBalanceAddUp)
   }
 }
 
-TEST_F(HogDbTest, NewBalanceNativeTokenAgeIsAllZeroes)
+TEST_F(HogDbTest, NewBalanceDoesNotStoreSchedulerState)
 {
   Address sender_addr = make_address(kAddress);
   Address recipient_addr = make_address(kAddress + 1);
@@ -1378,26 +1358,15 @@ TEST_F(HogDbTest, NewBalanceNativeTokenAgeIsAllZeroes)
   ASSERT_TRUE(block_tx.get().close(StorageLongHash{}));
   ASSERT_TRUE(block_tx.get().commit());
 
-  auto age = db_.read_address_average_native_token_age(recipient_addr);
-  ASSERT_TRUE(age);
-
-  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupToSchedule]),
-            0U);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupToSchedule], 0UL);
-  EXPECT_EQ(from_xdr(
-                age->num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled]),
-            0U);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupAlreadyScheduled], 0UL);
-  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]), 0U);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], 0UL);
+  ASSERT_TRUE(db_.read_address_balance(recipient_addr));
+  auto key = make_address_key(recipient_addr, Prefix::kNativeTokenAge);
+  auto raw = db_.get_ramdb().get(std::as_bytes(std::span(key)));
+  ASSERT_FALSE(raw);
+  EXPECT_EQ(raw.error(), HogDbCode::kNotFound);
 }
 
 TEST_F(HogDbTest, NewDeploymentLockStagesNoNativeTokenAge)
 {
-  // The native-token age row belongs to BalanceLock, which creates it with the
-  // address's first balance. A merge once left NewDeploymentLock writing it
-  // too, staging a second, all-zero put to the same key that raced the
-  // BalanceLock one in apply() (#1282).
   Address addr = make_address(kAddress);
   ItemKey item_key = make_address_metadata_item_key(addr);
   LockContext ctx(&db_, BlockHeight{1}, item_key, &cost_model_, nullptr);
@@ -1411,358 +1380,10 @@ TEST_F(HogDbTest, NewDeploymentLockStagesNoNativeTokenAge)
   ASSERT_TRUE(db_.apply(changes));
 
   EXPECT_TRUE(db_.read_address_metadata(addr));
-  auto age = db_.read_address_average_native_token_age(addr);
-  ASSERT_FALSE(age);
-  EXPECT_EQ(age.error(), HogDbCode::kNotFound);
-}
-
-// The height of the committed tip a reconciliation test recovers at. Every
-// age the tests persist is at or before it, as on a real chain.
-constexpr BlockHeight kRecoveredHeight = 51;
-
-TEST_F(HogDbTest,
-       StartupNativeTokenAgeReconciliationCreditsDeficitAsReceivedAtTip)
-{
-  Address account = make_address(kAddress);
-  ASSERT_TRUE(db_.write_address_balance(account, 15));
-  ASSERT_TRUE(db_.write_address_average_native_token_age(
-      make_native_token_age(account, /*to_schedule=*/4,
-                            /*already_scheduled=*/3,
-                            /*received=*/2,
-                            /*to_schedule_age=*/10,
-                            /*already_scheduled_age=*/20,
-                            /*received_age=*/30)));
-
-  ASSERT_TRUE(reconcile_startup_native_token_ages(db_, kRecoveredHeight));
-
-  // The 6 missing tokens join the received group as if they arrived at the
-  // recovered height: (2 * 30 + 6 * 51) / 8 = 45.75, rounded up to 46 as the
-  // scheduler rounds. The other groups are untouched.
-  HogDbStatus<NativeTokenAge> age =
-      db_.read_address_average_native_token_age(account);
-  ASSERT_TRUE(age);
-  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupToSchedule]),
-            4U);
-  EXPECT_EQ(from_xdr(
-                age->num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled]),
-            3U);
-  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]), 8U);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupToSchedule], 10);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupAlreadyScheduled], 20);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], 46);
-}
-
-// A newly funded account recovering an all-zero row must not inherit the
-// genesis to-schedule age.
-TEST_F(HogDbTest,
-       StartupNativeTokenAgeReconciliationGivesNewlyFundedAccountTipAge)
-{
-  Address account = make_address(kAddress);
-  ASSERT_TRUE(db_.write_address_balance(account, 100));
-  ASSERT_TRUE(db_.write_address_average_native_token_age(
-      make_native_token_age(account, /*to_schedule=*/0,
-                            /*already_scheduled=*/0,
-                            /*received=*/0,
-                            /*to_schedule_age=*/0,
-                            /*already_scheduled_age=*/0,
-                            /*received_age=*/0)));
-
-  ASSERT_TRUE(reconcile_startup_native_token_ages(db_, kRecoveredHeight));
-
-  HogDbStatus<NativeTokenAge> age =
-      db_.read_address_average_native_token_age(account);
-  ASSERT_TRUE(age);
-  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupToSchedule]),
-            0U);
-  EXPECT_EQ(from_xdr(
-                age->num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled]),
-            0U);
-  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]),
-            100U);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], kRecoveredHeight);
-}
-
-TEST_F(HogDbTest,
-       StartupNativeTokenAgeReconciliationBlendsHugeReceivedGroupExactly)
-{
-  // 2^125 received tokens at age 1024 weigh 2^135, past uint128_t, yet the
-  // blend with 2^125 missing tokens at the recovered height stays exact.
-  constexpr uint128_t kReceived = uint128_t{1} << 125;
-  constexpr BlockHeight kTip = kRecoveredHeight + 2000;
-  Address account = make_address(kAddress);
-  ASSERT_TRUE(
-      db_.write_address_balance(account, static_cast<int128_t>(2 * kReceived)));
-  ASSERT_TRUE(db_.write_address_average_native_token_age(
-      make_native_token_age(account, /*to_schedule=*/0,
-                            /*already_scheduled=*/0,
-                            /*received=*/kReceived,
-                            /*to_schedule_age=*/0,
-                            /*already_scheduled_age=*/0,
-                            /*received_age=*/1024)));
-
-  ASSERT_TRUE(reconcile_startup_native_token_ages(db_, kTip));
-
-  // Equal halves at 1024 and 2051 average to 1537.5, rounded up.
-  HogDbStatus<NativeTokenAge> age =
-      db_.read_address_average_native_token_age(account);
-  ASSERT_TRUE(age);
-  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]),
-            2 * kReceived);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], 1538);
-}
-
-TEST_F(HogDbTest,
-       StartupNativeTokenAgeReconciliationDrainsReceivedBeforeOtherGroups)
-{
-  Address account = make_address(kAddress);
-  ASSERT_TRUE(db_.write_address_balance(account, 6));
-  ASSERT_TRUE(db_.write_address_average_native_token_age(
-      make_native_token_age(account, /*to_schedule=*/4,
-                            /*already_scheduled=*/3,
-                            /*received=*/5,
-                            /*to_schedule_age=*/10,
-                            /*already_scheduled_age=*/20,
-                            /*received_age=*/30)));
-
-  ASSERT_TRUE(reconcile_startup_native_token_ages(db_, kRecoveredHeight));
-
-  HogDbStatus<NativeTokenAge> age =
-      db_.read_address_average_native_token_age(account);
-  ASSERT_TRUE(age);
-  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]), 0U);
-  EXPECT_EQ(from_xdr(
-                age->num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled]),
-            2U);
-  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupToSchedule]),
-            4U);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupToSchedule], 10);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupAlreadyScheduled], 20);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], 30);
-}
-
-TEST_F(HogDbTest,
-       StartupNativeTokenAgeReconciliationDrainsAllGroupsSequentially)
-{
-  Address account = make_address(kAddress);
-  ASSERT_TRUE(db_.write_address_balance(account, 1));
-  ASSERT_TRUE(db_.write_address_average_native_token_age(
-      make_native_token_age(account, /*to_schedule=*/4,
-                            /*already_scheduled=*/3,
-                            /*received=*/2,
-                            /*to_schedule_age=*/10,
-                            /*already_scheduled_age=*/20,
-                            /*received_age=*/30)));
-
-  ASSERT_TRUE(reconcile_startup_native_token_ages(db_, kRecoveredHeight));
-
-  HogDbStatus<NativeTokenAge> age =
-      db_.read_address_average_native_token_age(account);
-  ASSERT_TRUE(age);
-  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupReceived]), 0U);
-  EXPECT_EQ(from_xdr(
-                age->num_native_tokens[kNativeTokenAgeGroupAlreadyScheduled]),
-            0U);
-  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupToSchedule]),
-            1U);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupToSchedule], 10);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupAlreadyScheduled], 20);
-  EXPECT_EQ(age->average_ages[kNativeTokenAgeGroupReceived], 30);
-}
-
-TEST_F(
-    HogDbTest,
-    StartupNativeTokenAgeReconciliationFailsWhenBalanceRowLacksNativeTokenAge)
-{
-  Address account = make_address(kAddress);
-  ASSERT_TRUE(db_.write_address_balance(account, 10));
-
-  HogDbStatus<void> status =
-      reconcile_startup_native_token_ages(db_, kRecoveredHeight);
-  ASSERT_FALSE(status.has_value());
-  EXPECT_EQ(status.error(), HogDbCode::kNotFound);
-}
-
-TEST_F(
-    HogDbTest,
-    StartupNativeTokenAgeReconciliationFailsWhenNativeTokenAgeRowLacksBalance)
-{
-  Address account = make_address(kAddress);
-  ASSERT_TRUE(db_.write_address_average_native_token_age(
-      make_native_token_age(account, /*to_schedule=*/4,
-                            /*already_scheduled=*/3,
-                            /*received=*/2,
-                            /*to_schedule_age=*/10,
-                            /*already_scheduled_age=*/20,
-                            /*received_age=*/30)));
-
-  HogDbStatus<void> status =
-      reconcile_startup_native_token_ages(db_, kRecoveredHeight);
-  ASSERT_FALSE(status.has_value());
-  EXPECT_EQ(status.error(), HogDbCode::kNotFound);
-}
-
-TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationRejectsAgeRowInFreshDb)
-{
-  Address account = make_address(kAddress);
-  ASSERT_TRUE(db_.write_address_average_native_token_age(
-      make_native_token_age(account, /*to_schedule=*/4,
-                            /*already_scheduled=*/3,
-                            /*received=*/2,
-                            /*to_schedule_age=*/10,
-                            /*already_scheduled_age=*/20,
-                            /*received_age=*/30)));
-  ASSERT_EQ(db_.compute_full_db_hash(), StorageLongHash{});
-
-  HogDbStatus<void> status =
-      reconcile_startup_native_token_ages(db_, /*recovered_height=*/-1);
-  ASSERT_FALSE(status.has_value());
-  EXPECT_EQ(status.error(), HogDbCode::kNotFound);
-}
-
-TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationAcceptsEmptyFreshDb)
-{
-  EXPECT_TRUE(
-      reconcile_startup_native_token_ages(db_, /*recovered_height=*/-1));
-}
-
-TEST_F(HogDbTest, StartupNativeTokenAgeReconciliationFailsWhenBalanceIsNegative)
-{
-  Address account = make_address(kAddress);
-  ASSERT_TRUE(db_.write_address_balance(account, -1));
-  ASSERT_TRUE(db_.write_address_average_native_token_age(
-      make_native_token_age(account, /*to_schedule=*/0,
-                            /*already_scheduled=*/0,
-                            /*received=*/0,
-                            /*to_schedule_age=*/10,
-                            /*already_scheduled_age=*/20,
-                            /*received_age=*/30)));
-
-  HogDbStatus<void> status =
-      reconcile_startup_native_token_ages(db_, kRecoveredHeight);
-  ASSERT_FALSE(status.has_value());
-  EXPECT_EQ(status.error(), HogDbCode::kInternal);
-}
-
-TEST_F(HogDbTest,
-       StartupNativeTokenAgeReconciliationFailsWhenGroupCountsOverflow)
-{
-  constexpr uint128_t kMax = std::numeric_limits<uint128_t>::max();
-  Address account = make_address(kAddress);
-  ASSERT_TRUE(db_.write_address_balance(account, 10));
-
-  // kMax + 10 + 1 wraps to exactly 10, the persisted balance. An unchecked
-  // sum therefore reports this row as already reconciled and leaves it in
-  // place, and the corruption only surfaces later in the mempool scheduler.
-  ASSERT_TRUE(db_.write_address_average_native_token_age(
-      make_native_token_age(account, /*to_schedule=*/kMax,
-                            /*already_scheduled=*/10,
-                            /*received=*/1,
-                            /*to_schedule_age=*/10,
-                            /*already_scheduled_age=*/20,
-                            /*received_age=*/30)));
-
-  HogDbStatus<void> status =
-      reconcile_startup_native_token_ages(db_, kRecoveredHeight);
-  ASSERT_FALSE(status.has_value());
-  EXPECT_EQ(status.error(), HogDbCode::kInternal);
-}
-
-TEST_F(HogDbTest,
-       StartupNativeTokenAgeReconciliationFailsWhenAverageAgeIsNegative)
-{
-  Address account = make_address(kAddress);
-  ASSERT_TRUE(db_.write_address_balance(account, 10));
-
-  // Counts sum to the balance, so an average-age-agnostic reconciliation would
-  // report this row as already reconciled and leave the negative average in
-  // place. The scheduler then orders this account ahead of every valid
-  // nonnegative age via its ascending ready-account key.
-  ASSERT_TRUE(db_.write_address_average_native_token_age(
-      make_native_token_age(account, /*to_schedule=*/5,
-                            /*already_scheduled=*/3,
-                            /*received=*/2,
-                            /*to_schedule_age=*/-1,
-                            /*already_scheduled_age=*/20,
-                            /*received_age=*/30)));
-
-  HogDbStatus<void> status =
-      reconcile_startup_native_token_ages(db_, kRecoveredHeight);
-  ASSERT_FALSE(status.has_value());
-  EXPECT_EQ(status.error(), HogDbCode::kInternal);
-}
-
-TEST_F(HogDbTest, NativeTokenAgeValueOmitsAddressAndReconstructsFromKey)
-{
-  const Address key_addr = make_address(kAddress);
-  const auto key = make_address_key(key_addr, Prefix::kNativeTokenAge);
-  constexpr size_t kValueSize =
-      x23::detail::size_of_fixed<NativeTokenAge>() - kAddressSize;
-
-  // A write drops the address: the persisted value is exactly kAddressSize
-  // bytes shorter than the full struct encoding.
-  ASSERT_TRUE(db_.write_address_average_native_token_age(
-      make_native_token_age(key_addr, /*to_schedule=*/9,
-                            /*already_scheduled=*/0,
-                            /*received=*/0, /*to_schedule_age=*/3,
-                            /*already_scheduled_age=*/0, /*received_age=*/0)));
-  HogDbStatus<size_t> stored_size =
-      db_.get_ramdb().get_size(std::as_bytes(std::span(key)));
-  ASSERT_TRUE(stored_size);
-  EXPECT_EQ(*stored_size, kValueSize);
-
-  // The read reconstructs the address from the key. Craft an address-less value
-  // (a full NativeTokenAge encoding minus its leading address bytes) whose
-  // stripped-off address differs from the key, and confirm the read reports
-  // key_addr -- the drift that crashed the scheduler in issue #3812 is now
-  // impossible.
-  const auto encoded = x23::serialize(
-      make_native_token_age(make_address(kAddress + 1), /*to_schedule=*/5,
-                            /*already_scheduled=*/0, /*received=*/0,
-                            /*to_schedule_age=*/7,
-                            /*already_scheduled_age=*/0,
-                            /*received_age=*/0));
-  ASSERT_TRUE(db_.get_ramdb().put(
-      std::as_bytes(std::span(key)), 0,
-      std::as_bytes(std::span(encoded)).subspan(kAddressSize)));
-
-  HogDbStatus<NativeTokenAge> age =
-      db_.read_address_average_native_token_age(key_addr);
-  ASSERT_TRUE(age);
-  EXPECT_EQ(Address(age->address), key_addr);
-  EXPECT_EQ(from_xdr(age->num_native_tokens[kNativeTokenAgeGroupToSchedule]),
-            5U);
-}
-
-TEST_F(HogDbTest, NativeTokenAgeReadRejectsUnexpectedValueSize)
-{
-  const Address key_addr = make_address(kAddress);
-  const auto key = make_address_key(key_addr, Prefix::kNativeTokenAge);
-
-  // Only the address-less layout is accepted; there is no backward
-  // compatibility with the legacy full-struct encoding. A junk size and the
-  // legacy full-struct size are both corruption.
-  const std::array<std::byte, 7> junk{};
-  ASSERT_TRUE(db_.get_ramdb().put(std::as_bytes(std::span(key)), 0, junk));
-  {
-    HogDbStatus<NativeTokenAge> age =
-        db_.read_address_average_native_token_age(key_addr);
-    ASSERT_FALSE(age);
-    EXPECT_EQ(age.error(), HogDbCode::kCorruption);
-  }
-
-  const auto legacy = x23::serialize(
-      make_native_token_age(key_addr, /*to_schedule=*/1,
-                            /*already_scheduled=*/0,
-                            /*received=*/0, /*to_schedule_age=*/1,
-                            /*already_scheduled_age=*/0, /*received_age=*/0));
-  ASSERT_TRUE(db_.get_ramdb().put(std::as_bytes(std::span(key)), 0,
-                                  std::as_bytes(std::span(legacy))));
-  {
-    HogDbStatus<NativeTokenAge> age =
-        db_.read_address_average_native_token_age(key_addr);
-    ASSERT_FALSE(age);
-    EXPECT_EQ(age.error(), HogDbCode::kCorruption);
-  }
+  auto key = make_address_key(addr, Prefix::kNativeTokenAge);
+  auto raw = db_.get_ramdb().get(std::as_bytes(std::span(key)));
+  ASSERT_FALSE(raw);
+  EXPECT_EQ(raw.error(), HogDbCode::kNotFound);
 }
 
 TEST_F(HogDbTest, TwoTransfersToSameAddressCostOnce)
@@ -2236,20 +1857,9 @@ TEST_F(HogDbTest, InvariantAccumulatorSurvivesMaxSupplyPartialSum)
 
   Address whale = make_address(kAddress + 74);
   auto whale_balance_key = make_address_key(whale, Prefix::kBalance);
-  auto whale_age_key = make_address_key(whale, Prefix::kNativeTokenAge);
   auto balance_bytes = int128_to_xdr_bytes(whale_balance);
-  auto age_buf =
-      x23::serialize(make_native_token_age(whale, /*to_schedule=*/0,
-                                           /*already_scheduled=*/0,
-                                           /*received=*/0,
-                                           /*to_schedule_age=*/0,
-                                           /*already_scheduled_age=*/0,
-                                           /*received_age=*/0));
   auto credit = db_.create_changeset();
   credit.put(whale_balance_key, kNNInt128, balance_bytes);
-  // The native-token age row accompanies every balance creation; without it the
-  // separate native-token age invariant reports the balance as unpaired.
-  credit.put(whale_age_key, 0, age_buf);
   ASSERT_TRUE(db_.apply(credit));
 
   EXPECT_TRUE(db_.check_invariants());

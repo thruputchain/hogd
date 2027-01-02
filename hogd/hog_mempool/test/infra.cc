@@ -20,6 +20,7 @@
 #include "hogd/hog_db/rpc_from_exec.h"
 #include "hogd/hog_db/rpc_from_sched.h"
 #include "hogd/hog_exec/shared.h"
+#include "hogd/hog_mempool/age_store.h"
 #include "hogd/hog_mempool/registration.h"
 #include "hogd/hog_mempool/rpc_from_coord.h"
 #include "hogd/hog_mempool/scheduler.h"
@@ -41,7 +42,9 @@ MempoolTestInfra::MempoolTestInfra(const Options &options)
                                 : options.db_directory),
     mempool_coord_server_(RpcServer<MempoolCoordinatorRpc>(
         sched_db_server_->impl(), mempool_auth_server_->impl(),
-        options.network_hash, options.mempool_tx_size_limit))
+        options.network_hash, options.mempool_tx_size_limit,
+        /*num_exec_shards=*/1,
+        AgeStoreConfig{.path = options.age_db_directory}))
 {
   x23::Defer cleanup([this] { prepare_for_failed_construction(); });
   start(options);
@@ -127,6 +130,11 @@ MempoolTestInfra::start(const Options &options)
   register_db_with_mempool();
   register_auth_with_mempool();
   register_coordinator_with_mempool()();
+  if (!ctx_->has_committed_tip()) {
+    for (const auto &address : kAccountAddresses) {
+      grant_initial_tokens_for_account(address);
+    }
+  }
 
   if (!options.skip_genesis_block) {
     const StorageCostModel cost_model = StorageCostModel::default_cost_model();
@@ -161,7 +169,6 @@ MempoolTestInfra::prepare_for_failed_construction() noexcept
       mempool_coord_server_.impl()->scheduler();
   if (scheduler != nullptr) {
     sched_db_server_.impl()->reset_scheduler()();
-    scheduler->shut_down();
   }
   executor_.shut_down();
 }

@@ -3,6 +3,7 @@ set -Eeuo pipefail
 
 : "${CI_WAIT_PORT_TIMEOUT_SEC:=600}"
 . "$(dirname "$0")/bench_harness.sh"
+. "$(dirname "$0")/wait_port_report.sh"
 . "$(dirname "$0")/../hog-ip.sh"
 ci_enable_error_trace
 
@@ -13,6 +14,33 @@ CONTROL_CLI="./$BUILD_DIR/hogd/hog_exec/bench/control_cli"
 WORK_ROOT=$([[ $WORK_DIR = /* ]] && printf '%s' "${WORK_DIR%/}" || printf '%s/%s' "$PWD" "${WORK_DIR%/}")
 EVENT_WORK_DIR="$WORK_ROOT/event"
 INDEXER_DB_DIR="$WORK_ROOT/indexer"
+declare -A service_stdout=() service_stderr=()
+# x23 assertions, hogd critical lines (with optional ANSI color), and ENOSPC.
+readonly EVENT_HOST_ERRORS=':PANIC: |C([[:cntrl:]]\[[0-9;]+m)?\[[0-9]{4} |No space left on device'
+
+remote_run() {
+  ci_remote_run "$@"
+}
+
+start_event_host_service() {
+  local program=$1 name=${1##*/} output
+  shift
+  output=$("$CONTROL_CLI" hog9 "$CI_CONTROL_PORT" start "$program" "$@")
+  printf '%s\n' "$output"
+  service_stdout[$name]=$(sed -n 's/^CONTROL_STDOUT_PATH=//p' <<<"$output")
+  service_stderr[$name]=$(sed -n 's/^CONTROL_STDERR_PATH=//p' <<<"$output")
+  [[ -n ${service_stdout[$name]} && -n ${service_stderr[$name]} ]]
+}
+
+check_event_host() {
+  # Control tracks the last launch (indexer). A panicking process can still
+  # appear live while x23 dumps its threads, so check both logs too.
+  "$CONTROL_CLI" hog9 "$CI_CONTROL_PORT" expect_running || return 1
+  local logs
+  printf -v logs '%q %q' "${service_stderr['hog-event']}" "${service_stderr['hog-indexer']}"
+  ci_remote_run hog9 "ps -eo comm= | grep -Fx hog-event >/dev/null || exit 1
+    grep -Eq '$EVENT_HOST_ERRORS' -- $logs; test \$? -eq 1"
+}
 
 kill_stale_processes() {
   ci_remote_killall_hosts "$STALE_PROCESSES" "${STALE_PROCESS_HOSTS[@]}"
@@ -22,6 +50,23 @@ cleanup() {
   local exit_code=$1
 
   ci_enter_cleanup
+  if [[ -n ${service_stderr['hog-event']} ]]; then
+    local paths service
+    printf -v paths '%q %q' "$EVENT_WORK_DIR" "$INDEXER_DB_DIR"
+    ci_remote_run hog9 "df -B1 -- $paths; du -s -B1 -- $paths"
+    if [[ -n ${service_stderr['hog-indexer']} ]]; then
+      ci_remote_run hog9 "grep -F 'applied committed block ' -- $(printf '%q' "${service_stderr['hog-indexer']}") | tail -n 1"
+    fi
+    if [[ $exit_code -ne 0 ]]; then
+      for service in hog-event hog-indexer; do
+        if [[ -n ${service_stderr[$service]} ]]; then
+          # Include the RocksDB error immediately before an indexer panic.
+          ci_remote_run hog9 "grep -m 1 -E -B 5 '$EVENT_HOST_ERRORS' -- $(printf '%q' "${service_stderr[$service]}")"
+          replay_control_log hog9 "$service" "${service_stdout[$service]}" "${service_stderr[$service]}"
+        fi
+      done
+    fi
+  fi
   ci_control_stop_hosts "$CONTROL_CLI" "$CI_CONTROL_PORT" "${BENCH_HOSTS[@]}"
   kill_stale_processes
 
@@ -75,6 +120,11 @@ echo 'kill stale processes'
 kill_stale_processes
 
 echo 'create event and indexer work dirs'
+if [[ -n ${HOGD_PAYMENT_WORK_DIR:-} ]]; then
+  # The payment container gives hog9 one 48 GiB tmpfs. Event alone retains
+  # about 35 GiB. Put RocksDB in the disposable workspace, as in combined CI.
+  INDEXER_DB_DIR=$(ci_remote_run hog9 'mktemp -d "$PWD/.ci/payment-indexer.XXXXXXXX"')
+fi
 ci_remote_run hog9 "mkdir -p $(printf '%q' "$EVENT_WORK_DIR") $(printf '%q' "$INDEXER_DB_DIR")"
 
 echo 'launch loadgen'
@@ -98,10 +148,13 @@ $CONTROL_CLI hog5 $CI_CONTROL_PORT expect_running
 $CONTROL_CLI hog6 $CI_CONTROL_PORT expect_running
 
 echo 'launch event'
-$CONTROL_CLI hog9 $CI_CONTROL_PORT start hogd/hog_event/hog-event --mempool-addr "$(hog_ip hog10)":$MEMPOOL_EVENT_PORT --bind-ip "$(hog_ip hog9)" --work-dir "$EVENT_WORK_DIR" --executor-port $EVENT_EXECUTOR_PORT --mempool-port $EVENT_MEMPOOL_PORT --indexer-port $EVENT_INDEXER_PORT --metrics-port $EVENT_HTTP_PORT
+start_event_host_service hogd/hog_event/hog-event \
+  --mempool-addr "$(hog_ip hog10)":$MEMPOOL_EVENT_PORT --bind-ip "$(hog_ip hog9)" \
+  --work-dir "$EVENT_WORK_DIR" --executor-port $EVENT_EXECUTOR_PORT \
+  --mempool-port $EVENT_MEMPOOL_PORT --indexer-port $EVENT_INDEXER_PORT --metrics-port $EVENT_HTTP_PORT
 
 echo 'launch indexer'
-$CONTROL_CLI hog9 $CI_CONTROL_PORT start hogd/hog_indexer/hog-indexer --event-addr "$(hog_ip hog9)":$EVENT_INDEXER_PORT --db-path "$INDEXER_DB_DIR" --bind-ip "$(hog_ip hog9)" --block-explorer-port $INDEXER_BLOCK_EXPLORER_PORT --metrics-port $INDEXER_HTTP_PORT
+start_event_host_service hogd/hog_indexer/hog-indexer --event-addr "$(hog_ip hog9)":$EVENT_INDEXER_PORT --db-path "$INDEXER_DB_DIR" --bind-ip "$(hog_ip hog9)" --block-explorer-port $INDEXER_BLOCK_EXPLORER_PORT --metrics-port $INDEXER_HTTP_PORT
 
 echo 'launch hog-db'
 $CONTROL_CLI hog11 $CI_CONTROL_PORT start hogd/hog_db/hog-db --db-path $WORK_DIR/ --ram-bytes 10000000000 --bind-ip "$(hog_ip hog11)" --coordinator-addr "$(hog_ip hog10)":$MEMPOOL_DB_PORT --executor-port $DB_EXECUTOR_PORT --mempool-port $DB_MEMPOOL_PORT --auth-port $DB_AUTH_PORT --metrics-port $DB_HTTP_PORT
@@ -144,8 +197,10 @@ $CONTROL_CLI hog9 $CI_CONTROL_PORT expect_running
 $CONTROL_CLI hog11 $CI_CONTROL_PORT expect_running
 
 echo 'launch mempool'
+mkdir -p "$WORK_ROOT/scheduler"
 set +e
 timeout 180s ./$BUILD_DIR/hogd/hog_mempool/hog-mempool \
+  --age-db-path "$WORK_ROOT/scheduler" \
   --bind-ip "$(hog_ip hog10)" \
   --metrics-port "$MEMPOOL_HTTP_PORT" \
   --network-hash 11111111111111111111111111111112 \
@@ -186,6 +241,11 @@ fi
 
 echo 'coordinator benchmark results'
 cat coordinator_output.txt
+
+if ! check_event_host; then
+  echo 'event or indexer failed, skipping payment metrics' >&2
+  exit 1
+fi
 
 echo 'clone metrics history # This is idempotent'
 ./scripts/clone_metrics_history.sh

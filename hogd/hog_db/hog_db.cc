@@ -29,7 +29,6 @@
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
-#include "hogd/hog_db/native_token_age_reconciliation.h"
 #include "hogd/hog_db/recover_to_height.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_auth.h"
@@ -160,16 +159,6 @@ hog_db_init(std::string_view path, size_t ram_bytes,
                       .storage_long_hash = {},
                       .value = std::move(value)});
     Health::instance().set_current_block_height(-1)();
-  }
-
-  // The state hash does not cover native-token age rows, so this also rejects
-  // any in a fresh database, which has no balances.
-  HogDbStatus<void> reconcile_status = reconcile_startup_native_token_ages(
-      ctx.get_db(), ctx.get_tip().value.proposal_header.block_height);
-  if (!reconcile_status.has_value()) {
-    critical("Failed to reconcile startup native-token ages: {}",
-             reconcile_status.error());
-    return EXIT_FAILURE;
   }
 
   // start the executor server.

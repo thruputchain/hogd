@@ -2,7 +2,6 @@
 
 #include <array>
 #include <cassert>
-#include <cstring>
 #include <exception>
 #include <format>
 #include <limits>
@@ -29,7 +28,6 @@
 #include "hogd/hog_auth/auth_server.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
-#include "hogd/hog_db/native_token_age_reconciliation.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_auth.h"
 #include "hogd/hog_db/rpc_from_exec.h"
@@ -43,6 +41,7 @@
 #include "hogd/hog_mempool/rpc_from_db.h"
 #include "hogd/hog_mempool/rpc_from_event.h"
 #include "hogd/hog_mempool/rpc_from_exec.h"
+#include "hogd/hog_mempool/scheduler.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/hog_mempool/test/coordinator.h"
 #include "hogd/ramdb/db.h"
@@ -100,6 +99,7 @@ public:
     // directory that outlives the instance to restart a stack over the
     // database an earlier instance committed to.
     std::string db_directory;
+    std::string age_db_directory;
   };
 
   // Brings up the whole stack and registers every subsystem with the mempool.
@@ -116,20 +116,7 @@ public:
 
   ~MempoolTestInfra()
   {
-    // [sched_db_server_] sends RPCs to [db_scheduler_server_] (via the
-    // scheduler). We reset the scheduler pointer in [sched_db_server_] before
-    // we destruct [db_scheduler_server_] below so that [sched_db_server_]
-    // does not send an RPC to a stopped server and then throw an exception
-    // when the RPC fails.
     sched_db_server_.impl()->reset_scheduler()();
-    // The scheduler sends RPCs to [db_scheduler_server_] in a detached
-    // coroutine. It is important to call [Scheduler::shut_down()] before we
-    // destroy [db_scheduler_server_] so that we wait for any detached
-    // coroutines to complete. Otherwise, if we destroy [db_scheduler_server_]
-    // first, the detached coroutines may attempt to send RPCs on an invalid
-    // file descriptor, which will cause an exception to be thrown.
-    mempool_coord_server_.impl()->scheduler()->shut_down();
-    // mempool_coord_server_.shut_down();
 
     // TODO(jhumphri): Implement clean shutdown for all RPC servers.
     // We need to call [executor_.shut_down()] so that the [Executor]
@@ -160,19 +147,13 @@ public:
     CHECK_GE(group, 0);
     CHECK_LT(group, kNativeTokenAgeNumGroups);
 
-    NativeTokenAge average;
-    memset(&average, 0, sizeof(average));
-    HogDbStatus<NativeTokenAge> res =
-        get_db().read_address_average_native_token_age(account);
-    if (res.has_value()) {
-      average = *res;
-    }
-
+    auto scheduler = mempool_coord_rpc().scheduler();
+    auto [state, lock, inserted] =
+        scheduler->accounts_.find_or_insert(account, {});
+    auto &average = state->native_token_age;
     average.address = account;
     average.average_ages[group] = age;
     average.num_native_tokens[group] = to_xdr(num_native_tokens);
-    CHECK(
-        get_db().write_address_average_native_token_age({average}).has_value());
   }
 
   void set_address_auth_data(const ContractAddress &account,
@@ -217,37 +198,15 @@ public:
     CHECK(get_db()
               .write_address_auth_data(address, make_default_auth_data())
               .has_value());
-    grant_initial_tokens_for_account(address);
-  }
-
-  void write_invalid_age(const ContractAddress &address, uint8_t row_type)
-  {
-    const auto key = make_address_key(address, Prefix::kNativeTokenAge);
-    const std::array<std::byte, 1> truncated{};
     CHECK(get_db()
-              .get_ramdb()
-              .put(std::as_bytes(std::span(key)), row_type, truncated)
+              .write_address_balance(address, kStorageTokenAmount)
               .has_value());
+    grant_initial_tokens_for_account(address);
   }
 
   HogDbStatus<int128_t> read_address_balance(const ContractAddress &address)
   {
     return get_db().read_address_balance(address);
-  }
-
-  HogDbStatus<NativeTokenAge>
-  read_address_average_native_token_age(const ContractAddress &address)
-  {
-    return get_db().read_address_average_native_token_age(address);
-  }
-
-  // Mirrors the startup reconciliation hog-db and hog-devnode run; the stack
-  // skips it because seeded accounts hold more scheduling tokens than balance.
-  HogDbStatus<void> reconcile_native_token_ages_at_recovered_tip()
-  {
-    CHECK(ctx_->has_committed_tip());
-    return reconcile_startup_native_token_ages(
-        get_db(), ctx_->get_tip().value.proposal_header.block_height);
   }
 
   HogDbStatus<DeployedContractHash>
@@ -404,17 +363,14 @@ private:
       CHECK(get_db()
                 .write_address_auth_data(address, make_default_auth_data())
                 .has_value());
-      grant_initial_tokens_for_account(address);
+      CHECK(get_db()
+                .write_address_balance(address, kStorageTokenAmount)
+                .has_value());
     }
   }
 
   void grant_initial_tokens_for_account(const ContractAddress &address)
   {
-    static_assert(kStorageTokenAmount >= 0);
-
-    CHECK(get_db()
-              .write_address_balance(address, kStorageTokenAmount)
-              .has_value());
     // TODO(jhumphri): Multiply by something other than 10. Or just give the
     // account unlimited native tokens with UINT128_MAX.
     set_native_tokens(address, /*group=*/kNativeTokenAgeGroupToSchedule,
@@ -502,9 +458,8 @@ private:
 
   // Tears down whatever startup reached before the constructor rethrows. The
   // destructor body never runs for a failed construction, so this covers what
-  // member destruction alone cannot: the executor blocks in its destructor
-  // until shut down, and a registered scheduler must stop before
-  // [db_scheduler_server_] goes away.
+  // member destruction alone cannot. The executor blocks in its destructor
+  // until shut down and pending transfer callbacks must drain.
   void prepare_for_failed_construction() noexcept;
 
   // The constructor body: starts every server and registers the subsystems.

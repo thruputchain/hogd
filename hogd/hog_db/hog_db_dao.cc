@@ -11,7 +11,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -20,7 +19,6 @@
 #include "address_auth.hh"
 #include "auth_claim.hh"
 #include "contract.hh"
-#include "db_sched.hh"
 #include "hogd/base/log.h"
 #include "hogd/crypto/lthash16.h"
 #include "hogd/hog_db/item_lock/retrocausal_queue_lock.h"
@@ -191,39 +189,6 @@ HogDbDAO::read_address_balance(const Address &addr)
   return int128_from_xdr_bytes(encoded);
 }
 
-HogDbStatus<NativeTokenAge>
-HogDbDAO::read_address_average_native_token_age(const Address &addr)
-{
-  auto key = make_address_key(addr, Prefix::kNativeTokenAge);
-  HogDbStatus<OwningSpan<const std::byte>> raw =
-      db_.get_if_type(std::as_bytes(std::span(key)), kNativeTokenAgeRow);
-  if (!raw)
-    return raw.error();
-
-  // The value holds the fields after the address, which comes from the key
-  // (see the static_asserts above write_address_average_native_token_age).
-  // A value of any other size is corruption.
-  constexpr size_t kFullSize = x23::detail::size_of_fixed<NativeTokenAge>();
-  constexpr size_t kValueSize = kFullSize - kAddressSize;
-
-  std::span<const std::byte> stored = *raw;
-  if (stored.size() != kValueSize) {
-    return HogDbError(HogDbCode::kCorruption);
-  }
-
-  std::array<std::byte, kFullSize> full{};
-  auto out = std::as_writable_bytes(std::span(full));
-  std::ranges::copy(addr.as_bytes(), std::begin(out));
-  std::ranges::copy(stored, std::begin(out) + kAddressSize);
-
-  NativeTokenAge age;
-  if (!x23::try_deserialize(&age, x23::BufViewEnd(std::span(full))))
-      [[unlikely]] {
-    return HogDbError(HogDbCode::kInternal);
-  }
-  return age;
-}
-
 HogDbStatus<ReplayCacheMetadata>
 HogDbDAO::read_address_replay_cache_meta(Address const &addr)
 {
@@ -377,33 +342,6 @@ HogDbDAO::write_address_balance(const Address &addr, int128_t val)
   auto encoded = int128_to_xdr_bytes(val);
   auto ret = db_.put(std::as_bytes(std::span(key)), kNNInt128, encoded);
 
-  update_invariants_post(key, before_item);
-  return ret;
-}
-
-// read/write_address_average_native_token_age slice the address off the front
-// of the NativeTokenAge XDR encoding and splice the key address back on. That
-// is valid only while address is NativeTokenAge's first field and occupies
-// kAddressSize bytes; guard the layout so a later reordering or resize fails to
-// compile instead of silently corrupting kNativeTokenAge rows (issue #3812).
-static_assert(
-    std::is_standard_layout_v<NativeTokenAge>,
-    "NativeTokenAge must be standard-layout for the offsetof check below");
-static_assert(offsetof(NativeTokenAge, address) == 0,
-              "address must be NativeTokenAge's first field");
-static_assert(sizeof(NativeTokenAge::address) == kAddressSize,
-              "NativeTokenAge::address must be kAddressSize bytes");
-
-HogDbStatus<void>
-HogDbDAO::write_address_average_native_token_age(const NativeTokenAge &age)
-{
-  auto key = make_address_key(age.address, Prefix::kNativeTokenAge);
-  auto before_item = get_before_item(key);
-  // The key holds the address, so the value holds only the fields after it.
-  auto buf = x23::serialize(age);
-  auto value = std::span(buf).subspan(kAddressSize);
-  auto ret = db_.put(std::as_bytes(std::span(key)), kNativeTokenAgeRow,
-                     std::as_bytes(value));
   update_invariants_post(key, before_item);
   return ret;
 }

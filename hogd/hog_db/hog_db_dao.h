@@ -25,7 +25,6 @@
 // xdr types
 #include "address_auth.hh"
 #include "contract.hh"
-#include "db_sched.hh"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
 #include "sched_db.hh"
@@ -42,7 +41,6 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invariant.h"
 #include "hogd/hog_db/invariant_contract_refcount.h"
-#include "hogd/hog_db/invariant_native_token_age.h"
 #include "hogd/hog_db/invariant_native_token_conservation.h"
 #include "hogd/hog_db/invariant_shard_ownership.h"
 #include "hogd/hog_db/rust_ramdb.h"
@@ -441,6 +439,7 @@ private:
 // execution charset would persist different bytes and hash differently. See
 // hogd issue #2600.
 enum class Prefix : uint8_t {
+  // Reserved for existing databases. Excluded from the hash.
   kNativeTokenAge = u8'A',
   kBalance = u8'B',
   kAddressAuthData = u8'D',
@@ -535,10 +534,6 @@ make_contract_code_key(const SHA256Hash &hash)
   ret[0] = static_cast<std::byte>(Prefix::kContractCode);
   return ret;
 }
-
-// Native-token ages are scheduler bookkeeping, not state items.
-// Existing databases store these rows with type 0.
-inline constexpr uint8_t kNativeTokenAgeRow = 0;
 
 // State item type identifiers stored in the type field in ramdb. Values must
 // never overlap, even under different key prefixes. Every value is
@@ -886,7 +881,6 @@ public:
       invariants_.push_back(
           std::make_unique<ShardOwnershipInvariant>(identity));
     }
-    invariants_.push_back(std::make_unique<NativeTokenAgeInvariant>());
     // Unconditional: once metadata and refcount rows split across shards, a
     // shard sees only one side of this check, and it fails so that we notice.
     invariants_.push_back(std::make_unique<ContractRefcountInvariant>());
@@ -930,8 +924,6 @@ public:
   //
 
   HogDbStatus<int128_t> read_address_balance(const Address &addr);
-  HogDbStatus<NativeTokenAge>
-  read_address_average_native_token_age(const Address &addr);
   HogDbStatus<AddressAuthData> read_address_auth_data(const Address &addr);
   HogDbStatus<DeployedContractHash> read_address_metadata(const Address &addr);
   HogDbStatus<ReplayCacheMetadata>
@@ -940,8 +932,6 @@ public:
   read_address_replay_cache_data(Address const &addr, BlockHeight height);
 
   HogDbStatus<void> write_address_balance(const Address &addr, int128_t val);
-  HogDbStatus<void>
-  write_address_average_native_token_age(const NativeTokenAge &age);
   HogDbStatus<void> write_address_auth_data(const Address &addr,
                                             const AddressAuthData &auth);
   HogDbStatus<void> write_address_metadata(Address const &addr,

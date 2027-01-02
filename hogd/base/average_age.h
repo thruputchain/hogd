@@ -1,5 +1,5 @@
 // average_age.h - the token-weighted average age of two groups of native
-// tokens, shared by the mempool scheduler and hog_db's startup reconciliation
+// tokens in the scheduler
 
 #pragma once
 

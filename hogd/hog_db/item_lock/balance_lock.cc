@@ -1,11 +1,8 @@
 #include "hogd/hog_db/item_lock/balance_lock.h"
 
 #include <cassert>
-#include <cstddef>
-#include <span>
 
 #include "db_conflict.hh"
-#include "db_sched.hh"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
@@ -16,8 +13,6 @@
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/status.h"
-#include "types.hh"
-#include "x23/serialize.h"
 
 namespace hogd {
 
@@ -151,45 +146,6 @@ BalanceLock::stage_committed_changes(const LockContext &ctx,
 
   auto value = build_result(ctx);
   CHECK_GE(value, 0);
-
-  // Create the NativeTokenAge struct when the balance entry is created for the
-  // first time (not part of blockchain state; ChangeSet will skip hash element
-  // construction because is_state_item returns false for kNativeTokenAge).
-  if (!snapshot_balance_.snapshot_value().has_value()) {
-    NativeTokenAge age = {
-        .address = ctx.key.to_contract_address(),
-        // We set the native-token balance for all groups in [NativeTokenAge] to
-        // 0 to avoid the issue described in #1511 on GitHub. Specifically, if
-        // we were to set (let's say) the number of native tokens in
-        // [kNativeTokenAgeGroupToSchedule] to [value] rather than 0, the
-        // following would happen:
-        // 1. A new contract is created at some address X and Y native tokens
-        // are
-        //    transferred to this address.
-        // 2. hog_db creates a new NativeTokenAge struct for address X and
-        // writes Y native tokens
-        //    to the [kNativeTokenAgeGroupToSchedule] group in the struct.
-        // 3. hog_db sends a [NativeTokensTransferredChunk] struct to the
-        // mempool which
-        //    indicates that Y native tokens were transferred to address X.
-        // 4. In the mempool scheduler, Y native tokens are added to the
-        //    [kNativeTokenAgeGroupReceived] group for address X, so then
-        //    address X's [NativeTokenAge] struct has Y + Y = 2Y native tokens
-        //    in total, which is incorrect.
-        .num_native_tokens = {to_xdr(uint128_t{0}), to_xdr(uint128_t{0}),
-                              to_xdr(uint128_t{0})},
-        .average_ages = {BlockHeight{0}, BlockHeight{0}, BlockHeight{0}},
-    };
-    auto native_token_age_key =
-        make_address_key(ctx.key.get_address(), Prefix::kNativeTokenAge);
-    // Persist only the trailing fields; the key already encodes the address, so
-    // storing it in the value too is redundant (issue #3812). address is
-    // NativeTokenAge's first XDR field, and
-    // read_address_average_native_token_age reconstructs it from the key.
-    auto age_buf = x23::serialize(age);
-    changes.put(native_token_age_key, kNativeTokenAgeRow,
-                std::as_bytes(std::span(age_buf)).subspan(kAddressSize));
-  }
 
   auto encoded = int128_to_xdr_bytes(value);
   auto key = make_address_key(ctx.key.get_address(), Prefix::kBalance);

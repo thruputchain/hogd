@@ -84,9 +84,6 @@ public:
     CHECK_PTR(scheduler_.get());
     co_await scheduler_->process_transfers(transfers);
 
-    // The ages [process_transfers()] changed reach hog_db through the
-    // scheduler's background writer (#4384), not here.
-
     scheduler_->transfer_finished_.store(transfers.block);
     scheduler_->transfer_finished_.broadcast(&default_threadpool());
     // @geoff to @jhumphri: Do we need the cg = nullptr here? The cg gets

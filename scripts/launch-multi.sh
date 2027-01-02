@@ -277,6 +277,7 @@ remote_launch "$auth_server" "$AUTH_BINARY" \
 # Start mempool.
 echo "Start mempool..."
 remote_launch "$mempool_server" "$MEMPOOL_BINARY" \
+  --age-db-path "$logdir/scheduler" \
   --bind-ip "$(hog_ip "$mempool_server")" \
   --metrics-port $MEMPOOL_HTTP_PORT \
   --network-hash 11111111111111111111111111111111 \
