@@ -205,9 +205,11 @@ TEST_F(TracingTest, FibonacciNestedInvocation)
             SyscallNo::kReturn);
 
   // This contract delegates its full remaining budget, after the parent
-  // reserves the invoke crossing charge.
+  // reserves the invoke crossing and calldata copy charges.
   ASSERT_EQ(child_trace.invocation.gas_limit,
-            invoke_syscall->gas_remaining_at_start - kSyscallBaseCost);
+            invoke_syscall->gas_remaining_at_start - kSyscallBaseCost -
+                GasCost::guest_buffer_copy(
+                    child_trace.invocation.calldata.size()));
 }
 
 TEST_F(TracingTest, NoSyscallTest)
