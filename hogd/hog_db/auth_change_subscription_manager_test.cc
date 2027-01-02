@@ -16,6 +16,7 @@
 #include "hogd/base/types.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "rpc_types.hh"
+#include "types.hh"
 #include "x23/serialize.h" // NOLINT(misc-include-cleaner)
 
 namespace hogd {
