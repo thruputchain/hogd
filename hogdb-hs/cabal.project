@@ -1,0 +1,12 @@
+-- Haskell implementation of hogdb (the hog-db database server) and the
+-- libraries it stands on. See README.md.
+packages:
+  base
+  crypto
+  hogdb
+  protocol
+  ramdb
+  telemetry
+  x23
+
+tests: True

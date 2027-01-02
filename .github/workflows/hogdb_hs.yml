@@ -1,0 +1,215 @@
+name: hogdb-hs (Haskell hog-db)
+
+# Builds hogdb-hs, the Haskell implementation of hog-db, and runs its tests.
+# Two of them need the C++ node: hogdb-differential sends the same traffic to
+# the C++ hog-db and the Haskell one and requires identical replies, state
+# hashes and published deltas, and the ramdb cross-check has each storage
+# engine read what the other wrote. It runs only when either implementation,
+# or something both are built from, changes.
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - 'hogdb-hs/**'
+      - 'hogd/hog_db/**'
+      - 'hogd/ramdb/**'
+      - 'hogd/xdr/**'
+      - 'x23/x23/rpc_msg.x'
+      # The submodules' paths change when they are bumped.
+      - 'protocol'
+      - 'external/blake3'
+      - '.github/workflows/hogdb_hs.yml'
+  pull_request:
+    branches: ["main"]
+    paths:
+      - 'hogdb-hs/**'
+      - 'hogd/hog_db/**'
+      - 'hogd/ramdb/**'
+      - 'hogd/xdr/**'
+      - 'x23/x23/rpc_msg.x'
+      - 'protocol'
+      - 'external/blake3'
+      - '.github/workflows/hogdb_hs.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  # The compiler and cabal the package bounds were checked with.
+  GHC_VERSION: "9.4.7"
+  CABAL_VERSION: "3.8.1.0"
+
+jobs:
+  # Checks every Rust workspace's dependencies before this workflow builds any
+  # (the C++ node's CMake configuration builds Rust).
+  rust-dependencies:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rust-dependencies.yml
+
+  test:
+    needs: rust-dependencies
+    # Own cache volume, as for the build jobs in cpp-namespace-optimized.yml.
+    runs-on: namespace-profile-hogd-linux-2604;overrides.cache-tag=hogd-hogdb-hs
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+
+    steps:
+      - name: Checkout
+        uses: namespacelabs/nscloud-checkout-action@def520b6c21233362f09c9ceda4352c51cceca26 # v8.2.2
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Configure Namespace Cache
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+        with:
+          cache: rust
+          path: |
+            ~/.cache/ccache
+            ~/.cache/sccache
+            ~/.cache/hogcache
+            ~/.cargo
+            ~/.cache/rustup
+            ~/.cabal/packages
+            ~/.cabal/store
+
+      - name: Use Cached rustup Home
+        uses: ./.github/actions/cached-rustup-home
+
+      - uses: ./.github/actions/setup-sccache
+
+      - name: Configure Git for Submodule Caching
+        run: |
+          mkdir -p ~/.cache/hogcache/
+          git config --global protocol.file.allow always
+
+          cache_repo() {
+            local repo_path="$1"
+            local cache_dir="$HOME/.cache/hogcache/$repo_path"
+            if [[ ! -d "$cache_dir" ]]; then
+              mkdir -p "$(dirname "$cache_dir")"
+              git clone --mirror --quiet "https://github.com/$repo_path.git" "$cache_dir"
+            else
+              git -C "$cache_dir" fetch --prune origin 2>/dev/null || true
+            fi
+            git config --global url."file://$cache_dir".insteadOf "https://github.com/$repo_path.git"
+          }
+
+          cache_repo facebook/rocksdb
+          cache_repo gramseyer/model-checker
+          cache_repo google/googletest
+          cache_repo google/benchmark
+          cache_repo google/crc32c
+          cache_repo google/glog
+          cache_repo BLAKE3-team/BLAKE3
+          cache_repo corrosion-rs/corrosion
+          cache_repo pq-code-package/mldsa-native
+
+      # The submodules hogd's CMake configuration needs, as in
+      # test_bindings.yml. hogdb-hs itself reads protocol (the XDR
+      # specifications) and external/blake3.
+      - name: Initialize Submodules
+        run: |
+          git submodule update --init --recursive \
+            protocol \
+            external/rocksdb \
+            external/model-checker \
+            external/googletest \
+            external/benchmark \
+            external/crc32c \
+            external/blake3 \
+            external/corrosion \
+            external/mldsa-native \
+            built_contracts/integration_test_contracts
+
+      - name: Cargo Fetch
+        run: ./scripts/fetch.sh
+
+      - name: Configure Environment
+        run: |
+          echo 'GCC_CC=gcc-15' > ./scripts/conf.sh
+          {
+            echo 'GCC_CXX=g++-15'
+            echo 'CLANG_CC=/usr/bin/clang-21'
+            echo 'CLANG_CXX=/usr/bin/clang++-21'
+            echo 'NPROC=30'
+          } >> ./scripts/conf.sh
+          chmod u+x ./scripts/conf.sh
+
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_MAXSIZE=2G"
+          } >> "$GITHUB_ENV"
+          # Zero the persisted counters so "Show ccache stats" reports this run.
+          CCACHE_DIR="$HOME/.cache/ccache" ccache -z
+
+      # The reference: the C++ hog-db, and db_crash_test, whose compile and
+      # link commands the ramdb cross-check helper borrows.
+      - name: Configure C++ Build
+        run: ./scripts/build.sh -d build -t Release -c gcc -n
+
+      - name: Build C++ hog-db
+        run: cmake --build build --parallel "$(nproc)" --target hog-db db_crash_test
+
+      - name: Set up Haskell
+        uses: haskell-actions/setup@0512451d82f3ca8c147db62e30464e7c4ca63d30 # v2.9.1
+        with:
+          ghc-version: ${{ env.GHC_VERSION }}
+          cabal-version: ${{ env.CABAL_VERSION }}
+
+      - name: Build hogdb-hs
+        working-directory: hogdb-hs
+        run: |
+          cabal update
+          cabal build all
+
+      # hogdb-differential and the protocol interoperability tests find the
+      # C++ server through HOGD_CXX_HOG_DB. They skip themselves when there is
+      # none, unless HOGD_REQUIRE_CXX is set.
+      - name: Test hogdb-hs
+        working-directory: hogdb-hs
+        env:
+          HOGD_REQUIRE_CXX: "1"
+        run: |
+          HOGD_CXX_HOG_DB="$GITHUB_WORKSPACE/build/hogd/hog_db/hog-db"
+          HOGD_HS_HOG_DB="$(cabal list-bin hogdb:exe:hog-db)"
+          export HOGD_CXX_HOG_DB HOGD_HS_HOG_DB
+          cabal test all --test-show-details=direct
+
+      # More random traffic than the default run of the suite.
+      - name: Differential soak
+        working-directory: hogdb-hs/hogdb
+        env:
+          HOGD_REQUIRE_CXX: "1"
+        run: |
+          HOGD_CXX_HOG_DB="$GITHUB_WORKSPACE/build/hogd/hog_db/hog-db"
+          HOGD_HS_HOG_DB="$(cabal list-bin hogdb:exe:hog-db)"
+          export HOGD_CXX_HOG_DB HOGD_HS_HOG_DB
+          HOGDB_DIFF_SEEDS=500 "$(cabal list-bin hogdb:test:hogdb-differential)"
+
+      - name: Cross-check ramdb against the C++ engine
+        working-directory: hogdb-hs/ramdb/crosscheck
+        run: |
+          ./build.sh "$GITHUB_WORKSPACE/build" "$RUNNER_TEMP/ramdb_crosscheck"
+          ./run.sh "$RUNNER_TEMP/ramdb_crosscheck" "$(cd ../.. && cabal list-bin ramdb:exe:ramdb-tool)"
+
+      - name: Show ccache stats
+        if: always()
+        run: |
+          ccache -s
+          sccache --show-stats
+
+      - name: Print Log Download Instructions
+        if: always()
+        uses: ./.github/actions/print-log-instructions
+
+      - name: File failure issue
+        if: failure() && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/file-failure-issue

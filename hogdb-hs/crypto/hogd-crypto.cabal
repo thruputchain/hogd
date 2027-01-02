@@ -1,0 +1,74 @@
+cabal-version:      3.0
+name:               hogd-crypto
+version:            0.1.0
+synopsis:           SHA-256, BLAKE3, SipHash-2-4 and the LtHash16 set hash
+description:
+  The hashing primitives hogdb needs, bit-for-bit compatible with
+  @hogd/crypto@: SHA-256, BLAKE3 (hash and extendable output), the LtHash16
+  homomorphic multiset hash that makes up the consensus state hash, and the
+  SipHash-2-4 used for shard routing.
+  .
+  BLAKE3 is the official C implementation from the repository's
+  @external/blake3@ submodule, reached through the @cbits/blake3@ symlink, so
+  the submodule must be checked out
+  (@git submodule update --init external/blake3@).
+license:            Apache-2.0
+build-type:         Simple
+extra-source-files: cbits/hogd_crypto.h
+
+common shared
+  default-language:   GHC2021
+  default-extensions: LambdaCase
+                      OverloadedStrings
+  ghc-options:        -Wall -Wcompat -Wincomplete-uni-patterns
+                      -Wincomplete-record-updates -Wredundant-constraints
+
+library
+  import:           shared
+  hs-source-dirs:   src
+  exposed-modules:  Hogd.Crypto.Blake3
+                    Hogd.Crypto.LtHash16
+                    Hogd.Crypto.Sha256
+                    Hogd.Crypto.SipHash24
+  build-depends:    base               >=4.16 && <5
+                  , bytestring         >=0.11 && <0.13
+                  , cryptohash-sha256  >=0.11.102 && <0.12
+                  , hogd-base
+
+  include-dirs:     cbits cbits/blake3
+  cc-options:       -Wall
+  c-sources:        cbits/hogd_crypto.c
+                    cbits/blake3/blake3.c
+                    cbits/blake3/blake3_dispatch.c
+                    cbits/blake3/blake3_portable.c
+
+  -- BLAKE3 picks the widest instruction set the CPU has at run time, among
+  -- the ones compiled in.  The assembly needs no -m flags, so one build
+  -- serves every x86-64 machine.
+  if arch(x86_64) && !os(windows)
+    asm-sources:    cbits/blake3/blake3_sse2_x86-64_unix.S
+                    cbits/blake3/blake3_sse41_x86-64_unix.S
+                    cbits/blake3/blake3_avx2_x86-64_unix.S
+                    cbits/blake3/blake3_avx512_x86-64_unix.S
+  elif arch(aarch64)
+    -- blake3_impl.h turns NEON on by default for little-endian AArch64.
+    c-sources:      cbits/blake3/blake3_neon.c
+  else
+    -- Portable C only.  The macros matter on 32-bit and Windows x86, where
+    -- the dispatcher would otherwise reference the SIMD entry points.
+    cc-options:     -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2
+                    -DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0
+
+test-suite hogd-crypto-test
+  import:           shared
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  main-is:          Main.hs
+  ghc-options:      -threaded -rtsopts
+  build-depends:    base
+                  , bytestring
+                  , hogd-base
+                  , hogd-crypto
+                  , tasty             >=1.4 && <1.6
+                  , tasty-hunit       >=0.10 && <0.11
+                  , tasty-quickcheck  >=0.10 && <0.12
