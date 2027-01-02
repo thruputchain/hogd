@@ -1,0 +1,10 @@
+name = "thruput-lean-token"
+defaultTargets = ["Thruput", "Token"]
+
+[[lean_lib]]
+name = "Thruput"
+globs = ["Thruput.+"]
+
+[[lean_lib]]
+name = "Token"
+globs = ["Token.+"]

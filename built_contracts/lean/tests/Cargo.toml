@@ -1,0 +1,17 @@
+# Runs the Lean token in hogd's executor, through the test FFI library that
+# thruput-sdk's `dev` feature downloads.
+[package]
+name = "lean-token-tests"
+# The SDK puts the major version in the method IDs of interfaces declared here.
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[test]]
+name = "token"
+path = "token.rs"
+
+[dev-dependencies]
+thruput-sdk = { version = "=0.67.1", features = ["dev"] }
