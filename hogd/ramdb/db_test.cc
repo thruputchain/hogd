@@ -2014,6 +2014,57 @@ TEST_P(CompactionReserveTest, PassFitsInReservedLoglets)
 INSTANTIATE_TEST_SUITE_P(Threads, CompactionReserveTest,
                          testing::Values(1, 2, 3));
 
+// A snapshot copy at the loglet reserve fails instead of waiting.
+TEST(Compaction, SnapshotWriteAtReserveFailsFast)
+{
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  CompactionUnderPressure p(*dir, /*threads=*/1);
+  ASSERT_NO_FATAL_FAILURE(p.fill());
+  ASSERT_EQ(p.free_loglets(), 1U);
+  MapStack &s = p.stack();
+  DiskWriter snap(*s.la, s.dir, 0, /*wal_grew_observer=*/nullptr,
+                  BufferAlloc::kFailFast);
+  snap.init(0, "__snap-{}.tmp", std::numeric_limits<size_t>::max());
+
+  size_t failed = 0;
+  s.map.for_each([&](ItemHeader *h) {
+    ScopedDiskWrite record = snap.write_record(0);
+    if (!record.modify(h, /*use_src_lsn=*/true))
+      failed++;
+  });
+  EXPECT_EQ(failed, s.map.size());
+  EXPECT_EQ(p.free_loglets(), 1U);
+  EXPECT_GT(s.ia.compact(1.0F), 0U);
+  p.check_contents();
+}
+
+// At the reserve, a snapshot copy waits for the loglets its own writer frees.
+TEST(Compaction, SnapshotWriteAtReserveWaitsForItsWriter)
+{
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  auto la = LogletAllocator::create(8 * kLogletRegionSize, 1, [] {});
+  ASSERT_NE(la, nullptr);
+  std::vector<UniqueLoglet> ballast;
+  while (la->usage_stats().free > 2)
+    ballast.push_back(make_unique_loglet(*la, LogletMode::kMemoryItems));
+  DiskWriter snap(*la, *dir, 0, /*wal_grew_observer=*/nullptr,
+                  BufferAlloc::kFailFast);
+  snap.init(0, "__snap-{}.tmp", std::numeric_limits<size_t>::max());
+
+  alignas(ItemHeader) std::array<std::byte, 2048> buf{};
+  auto *rec = new (buf.data()) ItemHeader(ItemStorage::kNormal, /*type=*/0,
+                                          /*key_len=*/16, /*value_len=*/1400);
+  rec->lsn = 1;
+  // Three loglets' worth, with one loglet beyond the reserve.
+  for (size_t written = 0; written < 3 * kLogletRegionSize;
+       written += rec->total_bytes()) {
+    ScopedDiskWrite record = snap.write_record(0);
+    ASSERT_TRUE(record.modify(rec, /*use_src_lsn=*/true));
+  }
+}
+
 // A remove can run while the compactor frees the loglet that holds the removed
 // item; it must leave nothing behind in the freed loglet (#4891).
 TEST(Compaction, RemovesDuringPassLeaveFreedLogletsEmpty)

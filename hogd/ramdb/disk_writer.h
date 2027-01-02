@@ -32,6 +32,12 @@ class ScopedDiskWrite;
 
 enum class SyncStatsMode { kDisabled, kEnabled };
 
+// What a write does when it needs a buffer loglet and none beyond the
+// compaction reserve is free. Writers called under a map bucket lock must not
+// wait for compaction, which may need that lock: kFailFast waits only while
+// the writer itself has loglets queued, and then fails.
+enum class BufferAlloc { kWait, kFailFast };
+
 // SyncStats describes one completed sync(). The caller and writer thread
 // measure wall time independently, so some phases overlap.
 struct SyncStats {
@@ -88,10 +94,11 @@ public:
   friend ScopedDiskWrite;
 
   DiskWriter(LogletAllocator &allocator, Directory &dir, int write_head_order,
-             std::function<void()> wal_grew_observer = nullptr)
+             std::function<void()> wal_grew_observer = nullptr,
+             BufferAlloc buffer_alloc = BufferAlloc::kWait)
     : allocator_(allocator), dir_(dir),
       wal_grew_observer_{std::move(wal_grew_observer)},
-      heads_(1UL << write_head_order)
+      buffer_alloc_(buffer_alloc), heads_(1UL << write_head_order)
   {}
   ~DiskWriter() { writer_th_.request_stop(); }
 
@@ -153,6 +160,9 @@ public:
   size_t get_file_size_threshold() const { return file_size_threshold_; }
 
 private:
+  // alloc_buffer allocates a head loglet as buffer_alloc_ says.
+  Loglet *alloc_buffer();
+
   struct WriteHead {
     std::mutex lock;
     UniqueLoglet ll;
@@ -170,6 +180,7 @@ private:
   size_t file_size_threshold_;
   // called when writer creates a new log file.
   std::function<void()> wal_grew_observer_;
+  const BufferAlloc buffer_alloc_;
   // Set by init() before starting the writer thread.
   bool collect_sync_stats_{false};
 
@@ -198,6 +209,8 @@ private:
   std::condition_variable_any worker_cv_;
   // used to wake commit().
   std::condition_variable commit_cv_;
+  // wakes alloc_buffer() when the writer frees a loglet or stops on an error.
+  std::condition_variable freed_cv_;
   // stats of the last completed sync().
   std::optional<SyncStats> last_sync_stats_;
   // write_worker()'s part of the stats of the sync it just committed. sync()
