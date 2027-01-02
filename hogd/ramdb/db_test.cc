@@ -629,6 +629,41 @@ TEST(DiskWriterTest, SyncStatsEarlyLoglets)
   EXPECT_EQ(st.loglets_synced, 0U);
 }
 
+// Once the log writer has failed, writes fail and it reports the failure, so
+// the compactor stops reading its stranded bytes as progress.
+TEST(DiskWriterTest, WritesFailAfterWriterError)
+{
+  ErrnoStatus<Directory> dir = Directory::open_temporary();
+  ASSERT_TRUE(static_cast<bool>(dir));
+  // The writer cannot create its second log file over this directory.
+  ASSERT_TRUE(static_cast<bool>(Directory::open(dir->get_path() + "/1.log")));
+  MapStack s(*dir, 16 * kLogletRegionSize, /*mutex_order=*/0,
+             /*bucket_order=*/0);
+  s.dw.init(0, "{}.log", /*log_file_size_threshold=*/0);
+
+  const std::string key = "key";
+  auto bytes = [](const std::string &str) {
+    return std::as_bytes(std::span(str));
+  };
+  ASSERT_TRUE(s.map.put(bytes(key), 0, bytes(key)));
+  // This commit lands, then the writer fails to start 1.log, which can race
+  // ahead of sync() returning.
+  DBStatus<uint64_t> first = s.dw.sync();
+  ASSERT_TRUE(first || first.error() == DBCode::kIO);
+  DBStatus<uint64_t> failed = s.dw.sync();
+  ASSERT_FALSE(static_cast<bool>(failed));
+  ASSERT_EQ(failed.error(), DBCode::kIO);
+
+  DBStatus<void> put = s.map.put(bytes(key), 0, bytes(key));
+  ASSERT_FALSE(put);
+  EXPECT_EQ(put.error(), DBCode::kIO);
+  DBStatus<void> removed = s.map.remove(bytes(key));
+  ASSERT_FALSE(removed);
+  EXPECT_EQ(removed.error(), DBCode::kIO);
+  EXPECT_FALSE(static_cast<bool>(s.dw.sync()));
+  EXPECT_TRUE(s.dw.failed());
+}
+
 TEST_F(DatabaseTest, SyncAndLoad)
 {
   // make changes to items.
