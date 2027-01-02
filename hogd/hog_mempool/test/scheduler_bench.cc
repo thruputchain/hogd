@@ -241,14 +241,18 @@ bm_scheduler_replay_ages(benchmark::State &state)
   scheduler->read_average_native_token_ages(
       x23::XdrVec<ContractAddress>(accounts.begin(), accounts.end()))();
 
-  SignedTransactionBatch txs(static_cast<size_t>(state.range(0)));
+  const auto per_account =
+      static_cast<size_t>(state.range(0)) / accounts.size();
+  SignedTransactionBatch txs(accounts.size() * per_account);
   for (size_t i = 0; i < txs.size(); ++i) {
     auto &invocation = txs[i].tx.invocation;
-    invocation.invoked_address = accounts[i % accounts.size()];
+    invocation.invoked_address = accounts[i / per_account];
     invocation.gas_limit = 5'000 + (i % 16);
   }
-  std::mt19937 random(16);
-  std::shuffle(txs.begin(), txs.end(), random);
+  if (state.range(1)) {
+    std::mt19937 random(16);
+    std::ranges::shuffle(txs, random);
+  }
 
   for (auto _ : state) {
     reset_cached_native_token_ages(*scheduler, accounts);
@@ -261,9 +265,8 @@ bm_scheduler_replay_ages(benchmark::State &state)
 }
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 BENCHMARK(bm_scheduler_replay_ages)
-    ->Arg(10'000)
-    ->Arg(100'000)
-    ->Arg(500'000)
+    ->ArgsProduct({{10'000, 100'000, 500'000}, {0, 1}})
+    ->ArgNames({"txs", "shuffle"})
     ->UseManualTime()
     ->Unit(benchmark::kMillisecond);
 
