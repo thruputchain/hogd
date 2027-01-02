@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <span>
@@ -32,6 +34,7 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/corosleep.h"
 #include "x23/serialize.h"
 #include "x23/vec.h"
 
@@ -186,7 +189,11 @@ AuthServer::register_auth_data_updates(
         height, *key_change.auth_data);
     auth_data_cache_.put(key_change.address, entry);
   }
-  current_height_futex_.store(height);
+  {
+    auto snapshots = snapshots_.take();
+    current_height_futex_.store(height);
+    snapshots->advance(height);
+  }
   current_height_futex_.broadcast(&default_threadpool());
   co_await Health::instance().set_current_block_height(height);
 
@@ -228,29 +235,30 @@ AuthServer::subscribe_to_auth_data_changes(AuthCard card)
 {
   BlockHeight current_height =
       co_await dbauth_client_.subscribe_to_auth_data_changes(card);
-  if (current_height != -1) {
-    bool initialized = current_height_futex_.rmw([&](auto &value) {
-      if (value == kUninitializedHeight) {
-        value = current_height;
-        return true;
-      }
-      return false;
-    });
-    if (initialized) {
-      info("initializing auth server to height {}", current_height);
-      current_height_futex_.broadcast(&default_threadpool());
-      co_await Health::instance().set_current_block_height(current_height);
-    }
-    else {
-      info("auth server already initialized to height {} by concurrent "
-           "update, intro height was {}",
-           current_height_futex_.load(), current_height);
-    }
-  }
-  else {
+  if (current_height == -1) {
     info("not initializing auth server height");
+    co_return;
   }
-  co_return;
+
+  auto snapshots = snapshots_.take();
+  const bool initialized = current_height_futex_.rmw([&](auto &value) {
+    if (value != kUninitializedHeight)
+      return false;
+    value = current_height;
+    return true;
+  });
+  if (initialized)
+    snapshots->advance(current_height);
+  snapshots.reset();
+  if (!initialized) {
+    info("auth server already initialized to height {} by concurrent "
+         "update, intro height was {}",
+         current_height_futex_.load(), current_height);
+    co_return;
+  }
+  info("initializing auth server to height {}", current_height);
+  current_height_futex_.broadcast(&default_threadpool());
+  co_await Health::instance().set_current_block_height(current_height);
 }
 
 x23::Async<IntroAuthResult>
@@ -507,6 +515,212 @@ AuthServer::verify_transactions(BlockHeight height,
                              network_hash_));
   }
   co_await AsyncJoin::all(handles);
+  co_return results;
+}
+
+void
+AuthServer::SnapshotWait::wake()
+{
+  generation.rmw([](auto &value) { ++value; });
+  generation.broadcast(&default_threadpool());
+}
+
+x23::Detached
+AuthServer::SnapshotWait::expire(std::weak_ptr<SnapshotWait> waiter,
+                                 std::chrono::milliseconds timeout)
+{
+  static x23::CoroSleep timers(default_threadpool());
+  // The compiler calls the awaiter's static await_ready through its instance.
+  // NOLINTNEXTLINE(readability-static-accessed-through-instance)
+  co_await timers.sleep(timeout);
+  if (auto pending = waiter.lock())
+    pending->wake();
+}
+
+void
+AuthServer::SnapshotCache::advance(BlockHeight height)
+{
+  std::erase_if(layers, [height](const auto &entry) {
+    return entry.second->height <= height;
+  });
+  std::erase_if(discarded,
+                [height](const auto &entry) { return entry.second <= height; });
+  for (const auto &waiter : waiters)
+    waiter->wake();
+}
+
+void
+AuthServer::SnapshotCache::discard(BlockID id, BlockHeight height)
+{
+  discarded.emplace(id, height);
+  layers.erase(id);
+  size_t removed;
+  do {
+    removed = std::erase_if(layers, [&](const auto &entry) {
+      if (!discarded.contains(entry.second->parent))
+        return false;
+      discarded.emplace(entry.first, entry.second->height);
+      return true;
+    });
+  } while (removed);
+  for (const auto &waiter : waiters)
+    waiter->wake();
+}
+
+bool
+AuthServer::stage_snapshot_auth(BlockID id, BlockID parent,
+                                KeyChangeChunk chunk)
+{
+  auto snapshots = snapshots_.take();
+  const auto current = current_height_futex_.load();
+  if (chunk.height <= 0 ||
+      (current < kInitializing && chunk.height <= current) ||
+      snapshots->discarded.contains(id))
+    return false;
+
+  auto &layers = snapshots->layers;
+  auto it = layers.find(id);
+  if (it == layers.end() && chunk.chunk_index == 0) {
+    auto layer =
+        std::make_shared<Snapshot>(Snapshot{.parent = parent,
+                                            .height = chunk.height,
+                                            .chunks = chunk.chunk_count});
+    it = layers.emplace(id, std::move(layer)).first;
+  }
+  if (id == parent || snapshots->discarded.contains(parent) ||
+      chunk.chunk_index >= chunk.chunk_count || it == layers.end() ||
+      it->second->parent != parent || it->second->height != chunk.height ||
+      it->second->chunks != chunk.chunk_count ||
+      it->second->received != chunk.chunk_index) {
+    snapshots->discard(id,
+                       it == layers.end() ? chunk.height : it->second->height);
+    return false;
+  }
+
+  auto &layer = *it->second;
+  for (auto &change : chunk.changes) {
+    if ((change.auth_data &&
+         change.auth_data->last_written_height != layer.height) ||
+        !layer.changes.emplace(change.address, std::move(change.auth_data))
+             .second) {
+      snapshots->discard(id, layer.height);
+      return false;
+    }
+  }
+  if (++layer.received == layer.chunks) {
+    for (const auto &waiter : snapshots->waiters) {
+      if (waiter->missing == id)
+        waiter->wake();
+    }
+  }
+  return true;
+}
+
+void
+AuthServer::discard_snapshot_auth(BlockID id, BlockHeight height)
+{
+  auto snapshots = snapshots_.take();
+  const auto current = current_height_futex_.load();
+  // A late rejection of an already promoted parent must preserve its children.
+  if (current >= kInitializing || height > current)
+    snapshots->discard(id, height);
+}
+
+x23::Async<AuthStatus<AuthServer::SnapshotPath>>
+AuthServer::wait_for_snapshot(BlockHeight tip_height, BlockID tip,
+                              BlockID parent)
+{
+  using Clock = x23::CoroSleep::Clock;
+  const auto unavailable =
+      std::unexpected(AuthError(AuthErrorCode::kAuthInternal));
+  if (tip == parent || tip_height < 0 || tip_height >= kInitializing)
+    co_return unavailable;
+
+  const auto deadline = Clock::now() + snapshot_wait_timeout_;
+  std::shared_ptr<SnapshotWait> waiter;
+  for (;;) {
+    auto snapshots = snapshots_.take();
+    const auto current = current_height_futex_.load();
+    if (current < kInitializing && current > tip_height) {
+      co_return std::unexpected(
+          AuthError(AuthErrorCode::kAuthStaleBlockHeight));
+    }
+
+    SnapshotPath path;
+    BlockID id = parent;
+    while (id != tip) {
+      if (snapshots->discarded.contains(id))
+        co_return unavailable;
+      auto it = snapshots->layers.find(id);
+      if (it == snapshots->layers.end())
+        break;
+      const auto &layer = it->second;
+      if (layer->height <= tip_height ||
+          (!path.empty() && layer->height != path.back()->height - 1) ||
+          (layer->height - 1 == tip_height) != (layer->parent == tip))
+        co_return unavailable;
+      if (layer->received != layer->chunks)
+        break;
+      path.push_back(layer);
+      id = layer->parent;
+    }
+    if (id == tip && current == tip_height)
+      co_return path;
+
+    if (!waiter) {
+      waiter = std::make_shared<SnapshotWait>();
+      SnapshotWait::expire(waiter, snapshot_wait_timeout_);
+    }
+    // Register under the cache lock. The generation also catches a timeout
+    // or delivery between releasing the lock and suspending.
+    const auto generation = waiter->generation.load();
+    if (Clock::now() >= deadline)
+      co_return unavailable;
+    waiter->missing = id;
+    snapshots->waiters.insert(waiter);
+    snapshots.reset();
+    co_await waiter->generation.wait(generation);
+    snapshots_.take()->waiters.erase(waiter);
+  }
+}
+
+x23::Async<AuthErrorCodeBatch>
+AuthServer::verify_snapshot_transactions(BlockHeight tip_height, BlockID tip,
+                                         BlockID parent,
+                                         std::span<const SignedTransaction> txs)
+{
+  if (txs.empty())
+    co_return AuthErrorCodeBatch{};
+  auto path = co_await wait_for_snapshot(tip_height, tip, parent);
+  if (!path)
+    co_return AuthErrorCodeBatch(txs.size(), path.error().code());
+
+  co_await default_coropoll().pool_.bg();
+  AuthErrorCodeBatch results(txs.size(), AuthErrorCode::kAuthInternal);
+  // Every requested address must have a pending write. Only a tombstone
+  // proves absence for a standalone pubkey claim.
+  x23::Buf preimage;
+  for (size_t i = 0; i < txs.size(); ++i) {
+    const auto &tx = txs[i];
+    for (const auto &layer : *path) {
+      const auto it = layer->changes.find(tx.tx.invocation.invoked_address);
+      if (it == layer->changes.end())
+        continue;
+      results[i] = !wrapper_over_cap(tx) && verify_auth(tx, it->second.get(),
+                                                        network_hash_, preimage)
+                       ? AuthErrorCode::kAuthSuccess
+                       : AuthErrorCode::kAuthFailed;
+      break;
+    }
+  }
+  // A commit or discard can race verification outside the cache lock.
+  auto snapshots = snapshots_.take();
+  if (current_height_futex_.load() != tip_height) {
+    co_return AuthErrorCodeBatch(txs.size(),
+                                 AuthErrorCode::kAuthStaleBlockHeight);
+  }
+  if (snapshots->discarded.contains(parent))
+    co_return AuthErrorCodeBatch(txs.size(), AuthErrorCode::kAuthInternal);
   co_return results;
 }
 
