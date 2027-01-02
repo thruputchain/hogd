@@ -319,6 +319,32 @@ TEST_P(CommitSyncBoundaryTest, DenseLayerPreservesDistinctKeysAndBaseMisses)
   EXPECT_EQ(missing.error(), HogDbCode::kNotFound);
 }
 
+TEST_P(CommitSyncBoundaryTest, EmptyAndLargeLayerValuesRetainTypeAndLength)
+{
+  CommitHarness h(GetParam());
+  const auto original = make_addr(200);
+  h.commit_genesis(original, 1000);
+  auto &base = h.ctx->get_db();
+  auto changes = std::make_shared<ChangeSet>(base, /*compute_hash=*/false);
+  const auto empty_key = make_address_key(original, Prefix::kBalance);
+  const auto large_key = make_address_key(make_addr(201), Prefix::kBalance);
+  std::vector<std::byte> large(kBigItemThreshold, std::byte{0xa7});
+  changes->put(empty_key, 0, std::span<const std::byte>{});
+  // Staged values can exceed the backend limit before apply validates them.
+  changes->put(large_key, 255, large);
+  HogDbDAO view(RAMDB(base.get_ramdb(), {RAMDB::index(changes)}));
+  auto &db = view.get_ramdb();
+  auto empty = db.get_if_type(empty_key, 0);
+  ASSERT_TRUE(empty);
+  EXPECT_TRUE(empty->empty());
+  EXPECT_EQ(db.get_size(empty_key), 0U);
+  EXPECT_EQ(db.get_type(large_key), 255U);
+  EXPECT_EQ(db.get_size(large_key), large.size());
+  auto item = db.get_if_type(large_key, 255);
+  ASSERT_TRUE(item);
+  EXPECT_TRUE(std::ranges::equal(*item, large));
+}
+
 TEST_P(CommitSyncBoundaryTest, ClosedLayersShadowOlderWritesAndPinStorage)
 {
   CommitHarness h(GetParam());
