@@ -60,7 +60,8 @@ open_indexer_outbox_store(std::string_view work_directory)
 {
   auto store = IndexerOutboxStore::open_or_create_in(work_directory);
   if (!store) {
-    panic("failed to open indexer outbox: {}", store.error());
+    panic("failed to open indexer outbox under '{}': {}", work_directory,
+          store.error());
   }
   return std::move(*store);
 }
@@ -182,8 +183,10 @@ EventRPCContext::sync_committed_record(BlockHeight block_height)
     // The commit was already acknowledged, and after a failed fsync the
     // record's state on disk is unknown. There is nothing to return this to;
     // a restart reconciles against whatever reached the disk.
-    panic("failed to sync committed indexer outbox record at height {}: {}",
-          static_cast<std::int64_t>(block_height), synced.error());
+    panic("failed to sync committed indexer outbox record at height {} "
+          "under '{}': {}",
+          static_cast<std::int64_t>(block_height), work_directory_,
+          synced.error());
   }
   // Only now is the record pullable. commit_block() checked that it extends
   // the tail by exactly one; anything else (a retry of the tail itself, a
@@ -540,16 +543,17 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
     if (auto published =
             co_await indexer_outbox_store_.publish_committed_reference(stored);
         !published) {
-      error("failed to publish committed indexer outbox record for block {}: "
-            "{}",
-            block_id, published.error());
+      error("failed to publish committed indexer outbox record for block {} "
+            "under '{}': {}",
+            block_id, work_directory_, published.error());
       // A failed publication may have linked the record; sync what it left.
       if (indexer_outbox_store_.has_committed(block_height).value_or(true)) {
         if (auto synced = indexer_outbox_store_.sync_committed(block_height);
             !synced) {
           panic("failed to sync committed indexer outbox record left at "
-                "height {} by a failed publication: {}",
-                static_cast<std::int64_t>(block_height), synced.error());
+                "height {} under '{}' by a failed publication: {}",
+                static_cast<std::int64_t>(block_height), work_directory_,
+                synced.error());
         }
       }
       finish_block_operation(block_id, context_ptr, false);
@@ -593,9 +597,9 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
     if (auto published =
             co_await indexer_outbox_store_.publish_committed(committed);
         !published) {
-      error("failed to publish committed indexer outbox record for block {}: "
-            "{}",
-            block_id, published.error());
+      error("failed to publish committed indexer outbox record for block {} "
+            "under '{}': {}",
+            block_id, work_directory_, published.error());
       finish_block_operation(block_id, context_ptr, false);
       co_return EventError{EventErrorCode::kInternal};
     }
@@ -919,8 +923,9 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
         co_await indexer_outbox_store_.initialize_current_epoch_origin(
             planned_origin->first, planned_origin->second);
     if (!initialized) {
-      error("failed to initialize current indexer outbox epoch origin: {}",
-            initialized.error());
+      error("failed to initialize current indexer outbox epoch origin "
+            "under '{}': {}",
+            work_directory_, initialized.error());
       co_return EventError{EventErrorCode::kInternal};
     }
     auto loaded_current_origin =
