@@ -382,9 +382,11 @@ private:
   bool is_snapshot_read_stale_slow(BlockTXID bid);
 
   HogDbStatus<PerThreadARC<BlockTX> *>
-  open_block_tx_locked(BlockTXID bid, BlockExecutionMode mode,
+  open_block_tx_locked(const std::scoped_lock<std::mutex> &guard, BlockTXID bid,
+                       BlockExecutionMode mode,
                        std::optional<BlockTXID> parent = {});
-  std::optional<ClosedView> closed_view_locked(BlockTXID bid);
+  std::optional<ClosedView>
+  closed_view_locked(const std::scoped_lock<std::mutex> &guard, BlockTXID bid);
   bool descends_from_locked(BlockTXID bid, BlockTXID ancestor);
 
   void invalidate_siblings_locked(BlockTXID committer);
