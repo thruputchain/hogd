@@ -333,19 +333,27 @@ TEST_F(DirectStalenessTest, StaleOverlimitNewContractCommitReturnsAbandon)
   EXPECT_EQ(second_abandon, DbSchedResult::DbSchedResultError);
 }
 
+TEST_F(DirectStalenessTest, CloseInvalidatedBlockReturnsError)
+{
+  advance_block();
+  auto [block_a, block_b] = create_sibling();
+  close_and_commit_block(block_a);
+
+  // The old parent is gone. Never close the losing branch against the winner.
+  auto close_b = get_coord_client().dbsched_close_snapshot(block_b);
+  EXPECT_EQ(close_b.result(), DbSchedResult::DbSchedResultError);
+}
+
 TEST_F(DirectStalenessTest, CommitInvalidatedBlockReturnsError)
 {
   advance_block();
-
   auto [block_a, block_b] = create_sibling();
-
+  auto close_b = get_coord_client().dbsched_close_snapshot(block_b);
+  ASSERT_EQ(close_b.result(), DbSchedResult::DbSchedResultOK);
   close_and_commit_block(block_a);
 
-  auto close_b = get_coord_client().dbsched_close_snapshot(block_b);
-  EXPECT_EQ(close_b.result(), DbSchedResult::DbSchedResultOK);
-
   ConsensusValue value_b{};
-  value_b.proposal_header.block_height = block_b;
+  value_b.proposal_header.block_height = sibling_height_;
   auto commit_b = get_coord_client().dbsched_commit_snapshot(block_b, value_b);
   EXPECT_NE(commit_b.result(), DbSchedResult::DbSchedResultOK);
 }
