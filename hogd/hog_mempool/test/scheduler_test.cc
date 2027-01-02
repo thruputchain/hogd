@@ -1875,11 +1875,12 @@ TEST(Scheduler, ApplyCommittedBlockNativeTokenAgesSkipsOnlyInvalidAccounts)
   fib_client_t valid_client(valid_account);
   fib_client_t invalid_client(invalid_account);
   const SignedTransactionBatch valid_txs =
-      generate_unsigned_txs(valid_client, 1);
+      generate_unsigned_txs(valid_client, 2);
   const SignedTransactionBatch invalid_txs =
       generate_unsigned_txs(invalid_client, 1);
   const auto gas_limit =
-      static_cast<uint128_t>(valid_txs[0].tx.invocation.gas_limit);
+      static_cast<uint128_t>(valid_txs[0].tx.invocation.gas_limit) +
+      valid_txs[1].tx.invocation.gas_limit;
 
   MempoolTestInfra server;
   server.set_native_tokens(valid_account, kNativeTokenAgeGroupToSchedule,
@@ -1902,10 +1903,10 @@ TEST(Scheduler, ApplyCommittedBlockNativeTokenAgesSkipsOnlyInvalidAccounts)
                            /*num_native_tokens=*/0);
 
   std::shared_ptr<Scheduler> scheduler = server.mempool_coord_rpc().scheduler();
-  scheduler->add_txs({valid_txs[0], invalid_txs[0]},
-                     hash_txs({valid_txs[0], invalid_txs[0]}))();
-  scheduler->apply_committed_block_native_token_ages({valid_txs[0],
-                                                      invalid_txs[0]},
+  const SignedTransactionBatch interleaved{valid_txs[0], invalid_txs[0],
+                                           valid_txs[1]};
+  scheduler->add_txs(interleaved, hash_txs(interleaved))();
+  scheduler->apply_committed_block_native_token_ages(interleaved,
                                                      /*block_height=*/1)();
 
   {
