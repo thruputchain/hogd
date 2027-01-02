@@ -430,12 +430,13 @@ protected:
     contracts.emplace(1, make_token());
     context_ = std::make_unique<NativeContext>(std::move(contracts));
 
-    ContractAddress const addrs[] = {kDriver, kToken};
-    for (int32_t i = 0; i < 2; ++i) {
-      auto contract = make_native_contract(i);
+    // Each address hosts the native contract at its index.
+    int32_t index = 0;
+    for (ContractAddress const &addr : {kDriver, kToken}) {
+      auto contract = make_native_contract(index++);
       write_contract(contract);
-      write_deployment(addrs[i], contract);
-      setup_grant_storage_token(addrs[i], 1'000'000'000);
+      write_deployment(addr, contract);
+      setup_grant_storage_token(addr, 1'000'000'000);
     }
   }
 
