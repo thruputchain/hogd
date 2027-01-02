@@ -6641,7 +6641,9 @@ TEST(Mempool, DiscardSuffixAndReplaceHeadRestoreReservations)
 
 namespace {
 SignedTransactionBatch
-threshold_change_txs(MempoolTestInfra &server)
+threshold_change_txs(
+    MempoolTestInfra &server,
+    BlockHeight expiry = std::numeric_limits<BlockHeight>::max())
 {
   const auto account = MempoolTestInfra::kAccountAddresses[0];
   fib_client_t fib(account);
@@ -6659,6 +6661,7 @@ threshold_change_txs(MempoolTestInfra &server)
       fib.make_invocation<u8"change_nonce_config">(5'000'000'000, uint32_t{1});
   for (size_t i = 0; i < txs.size(); ++i) {
     auto &tx = txs[i];
+    tx.tx.uniquifier.block_expiry_height = expiry;
     tx.tx.auth_claim = AuthClaim(AuthClaimType::kSourceAddressAuthData);
     tx.tx.auth_claim.source_address_claim().allowed_keys = 0b11;
     tx.tx.auth_claim.source_address_claim().required_weight = 1;
@@ -7115,6 +7118,52 @@ TEST(Mempool, FailedParentAuthLookupKeepsParentAndRestoresChild)
       base.value.proposal_header.block_height, base.id, id,
       std::span(&txs[2], 1))();
   EXPECT_EQ(stale, AuthErrorCodeBatch{AuthErrorCode::kAuthInternal});
+}
+
+TEST(Mempool, ExpiredOnChildSkipsPendingAuthUntilCommitMakesExpiryFinal)
+{
+  using enum SchedulerProposalOutcome;
+  using enum SchedulerTransactionStatus;
+  MempoolTestInfra server;
+  auto client = server.mempool_coord_client();
+  const auto base = client.schedcoord_get_tip()().db_tip();
+  const auto expiry = base.value.proposal_header.block_height + 1;
+  const auto txs = threshold_change_txs(server, expiry);
+  client.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+  const auto root = client.schedulercoord_propose_block(base.id, {})();
+  ASSERT_EQ(root.outcome(), SchedulerProposalOK);
+  const auto &parent = root.proposed_block();
+  ASSERT_EQ(nominated_hashes(parent.proposal),
+            SignedTransactionHashBatch{sha256(txs[0])});
+
+  // The signing would meet the raised threshold, but is too late on this path.
+  client.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[2]})())();
+  const auto child = client.schedulercoord_propose_block(parent.block_id, {})();
+  ASSERT_EQ(child.outcome(), SchedulerProposalOK);
+  EXPECT_TRUE(nominated_hashes(child.proposed_block().proposal).empty());
+  EXPECT_EQ(server.auth_checks().speculative.load(), 0UL);
+  const TransactionHashBatch hashes{sha256(txs[2].tx)};
+  const auto pending = client.schedcoord_lookup_transaction_outcomes(hashes)();
+  ASSERT_EQ(pending.size(), 1UL);
+  EXPECT_EQ(pending.front().status, SchedulerTransactionPending);
+
+  client.schedulercoord_discard_block(child.proposed_block().block_id)();
+  ASSERT_EQ(commit_block(server, base, parent),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  const auto next = client.schedulercoord_propose_block(parent.block_id, {})();
+  ASSERT_EQ(next.outcome(), SchedulerProposalOK);
+  EXPECT_TRUE(nominated_hashes(next.proposed_block().proposal).empty());
+  const auto dropped = client.schedcoord_lookup_transaction_outcomes(hashes)();
+  ASSERT_EQ(dropped.size(), 1UL);
+  EXPECT_EQ(dropped.front().status, SchedulerTransactionDropped);
+  EXPECT_EQ(
+      dropped.front().error_source,
+      SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler);
+  EXPECT_EQ(dropped.front().error_code,
+            static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired));
+  EXPECT_EQ(server.mempool_coord_rpc().scheduler()->tx_cache_size(), 0UL);
 }
 
 TEST(Mempool, SpeculativeAuthWaitsOnlyForAffectedAccounts)
