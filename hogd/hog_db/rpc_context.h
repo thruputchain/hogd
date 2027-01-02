@@ -231,7 +231,9 @@ public:
     auto it = block_txes_.find(bid);
     if (it == block_txes_.end() || it->second.get().is_invalidated())
       return false;
-    return closed_blocks_.emplace(bid, ClosedBlock{hash, staged_auth}).second;
+    return closed_blocks_
+        .emplace(bid, ClosedBlock{.hash = hash, .staged_auth = staged_auth})
+        .second;
   }
 
   // Children can still close against this hash while apply is in progress.
@@ -382,9 +384,11 @@ private:
   bool is_snapshot_read_stale_slow(BlockTXID bid);
 
   HogDbStatus<PerThreadARC<BlockTX> *>
-  open_block_tx_locked(BlockTXID bid, BlockExecutionMode mode,
+  open_block_tx_locked(const std::scoped_lock<std::mutex> &guard, BlockTXID bid,
+                       BlockExecutionMode mode,
                        std::optional<BlockTXID> parent = {});
-  std::optional<ClosedView> closed_view_locked(BlockTXID bid);
+  std::optional<ClosedView>
+  closed_view_locked(const std::scoped_lock<std::mutex> &guard, BlockTXID bid);
   bool descends_from_locked(BlockTXID bid, BlockTXID ancestor);
 
   void invalidate_siblings_locked(BlockTXID committer);
