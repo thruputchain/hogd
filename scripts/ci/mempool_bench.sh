@@ -6,6 +6,15 @@ set -Eeuo pipefail
 . "$(dirname "$0")/../hog-ip.sh"
 ci_enable_error_trace
 
+# An unset lag runs the standard consensus benchmark. For scheduler comparisons
+# use the same direct loadgen coordinator in both arms, including lag zero.
+commit_lag=${HOGD_BENCH_COMMIT_LAG:-}
+if [[ -n $commit_lag && ! $commit_lag =~ ^(0|[1-9][0-9]*)$ ]]; then
+  echo 'HOGD_BENCH_COMMIT_LAG must be a nonnegative integer' >&2
+  exit 2
+fi
+network_hash=11111111111111111111111111111112
+
 BENCH_HOSTS=(hog4 hog5 hog6 hog7 hog8 hog9 hog11)
 STALE_PROCESS_HOSTS=(hog4 hog5 hog6 hog7 hog8 hog9 hog10 hog11)
 STALE_PROCESSES="loadgen_server hog-exec hog-event hog-indexer hog-db hog-auth hog-mempool chuckd chuckd.dev scpd scpd.dev"
@@ -109,30 +118,37 @@ $CONTROL_CLI hog11 $CI_CONTROL_PORT start hogd/hog_db/hog-db --db-path $WORK_DIR
 echo 'launch auth'
 $CONTROL_CLI hog8 $CI_CONTROL_PORT start hogd/hog_auth/hog-auth --mempool-addr "$(hog_ip hog10)":$MEMPOOL_AUTH_PORT --bind-ip "$(hog_ip hog8)" --db-port $AUTH_DB_PORT --mempool-port $AUTH_MEMPOOL_PORT --metrics-port $AUTH_HTTP_PORT
 
-echo 'launch coordinator and scp'
-$CONTROL_CLI hog4 $CI_CONTROL_PORT start \
-  chuckd.dev \
-  -l info \
-  --stack \
-  --config ./scripts/config-chuckd.json \
-  --instance 970c9b \
-  --seed 1410441218572558875 \
-  --metrics :2223 \
-  bench coordinator_loadgen \
-  --skip 20 \
-  --in-addr "$(hog_ip hog4)":7888 \
-  --debug-port 5500 \
-  --num-accts 10000 \
-  --txs-per-block 1000000 \
-  --num-blocks 1000 \
-  --network-hash 11111111111111111111111111111112 \
-  --storage-dir $WORK_DIR/chuckd-storage \
-  --out-addr :50000 \
-  --loadgen-addr "$(hog_ip hog7)":$LOADGEN_PORT \
-  --sched-addr "$(hog_ip hog10)":$MEMPOOL_COORDINATOR_PORT \
-  --scpd-path ./$BUILD_DIR/scpd.dev \
-  --scp-handle-addr 127.0.0.1:3300 \
-  --scp-control-addr 127.0.0.1:4400
+echo 'launch coordinator'
+if [[ -n $commit_lag ]]; then
+  echo "Direct scheduler payment benchmark, commit lag $commit_lag"
+  "$CONTROL_CLI" hog4 "$CI_CONTROL_PORT" start hogd/hog_mempool/test/coordinator \
+    "$(hog_ip hog10):$MEMPOOL_COORDINATOR_PORT" "$(hog_ip hog7):$LOADGEN_PORT" \
+    "$commit_lag" "$network_hash" "$(hog_ip hog4)"
+else
+  $CONTROL_CLI hog4 $CI_CONTROL_PORT start \
+    chuckd.dev \
+    -l info \
+    --stack \
+    --config ./scripts/config-chuckd.json \
+    --instance 970c9b \
+    --seed 1410441218572558875 \
+    --metrics :2223 \
+    bench coordinator_loadgen \
+    --skip 20 \
+    --in-addr "$(hog_ip hog4)":7888 \
+    --debug-port 5500 \
+    --num-accts 10000 \
+    --txs-per-block 1000000 \
+    --num-blocks 1000 \
+    --network-hash "$network_hash" \
+    --storage-dir $WORK_DIR/chuckd-storage \
+    --out-addr :50000 \
+    --loadgen-addr "$(hog_ip hog7)":$LOADGEN_PORT \
+    --sched-addr "$(hog_ip hog10)":$MEMPOOL_COORDINATOR_PORT \
+    --scpd-path ./$BUILD_DIR/scpd.dev \
+    --scp-handle-addr 127.0.0.1:3300 \
+    --scp-control-addr 127.0.0.1:4400
+fi
 
 echo 'make sure procs are running'
 $CONTROL_CLI hog4 $CI_CONTROL_PORT expect_running
@@ -148,7 +164,7 @@ set +e
 timeout 180s ./$BUILD_DIR/hogd/hog_mempool/hog-mempool \
   --bind-ip "$(hog_ip hog10)" \
   --metrics-port "$MEMPOOL_HTTP_PORT" \
-  --network-hash 11111111111111111111111111111112 \
+  --network-hash "$network_hash" \
   --num-db-shards 1 \
   --num-exec-shards 2 \
   --db-port "$MEMPOOL_DB_PORT" \
@@ -186,6 +202,23 @@ fi
 
 echo 'coordinator benchmark results'
 cat coordinator_output.txt
+
+if [[ -n $commit_lag ]]; then
+  # The driver counts successful commits after warmup. A hung driver or an
+  # empty run must not turn a mempool timeout into a spurious throughput result.
+  awk -F ', ' -v lag="$commit_lag" '
+    /^Block duration \(s\), / { rows++; txs = $8; elapsed = $6 }
+    /^Block throughput \(tx\/s\), / { tps = $4; rates++ }
+    END {
+      if (!rows || rows != rates || txs + 0 <= 0 || tps + 0 <= 0) {
+        print "Missing or incomplete committed transaction measurements" > "/dev/stderr"
+        exit 1
+      }
+      printf "commit_lag=%d measured_blocks=%d committed_txs=%s elapsed_s=%s committed_tps=%s\n", lag, rows, txs, elapsed, tps
+    }
+  ' coordinator_output.txt
+  CI_MEMPOOL_METRIC_NAME="integration_mempool_commit_lag_${commit_lag}"
+fi
 
 echo 'clone metrics history # This is idempotent'
 ./scripts/clone_metrics_history.sh
