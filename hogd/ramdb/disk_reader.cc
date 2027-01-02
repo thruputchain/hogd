@@ -336,7 +336,7 @@ DBStatus<void>
 load_log_file(
     LogletAllocator &allocator, Directory &dir, const FileMetadata &file,
     uint64_t &cur_lsn, std::optional<uint64_t> target_lsn, bool is_last_file,
-    bool truncate_tail,
+    std::optional<uint64_t> next_log_begin_lsn, bool truncate_tail,
     const std::function<DBStatus<void>(std::vector<UniqueLoglet> &&)> &func)
 {
   DBStatus<File> f = dir.openat(file.path_, truncate_tail ? O_RDWR : O_RDONLY)
@@ -516,7 +516,9 @@ eof:
   if (!uncommitted_records)
     return {};
 
-  if (is_last_file) {
+  // A next log file that starts at cur_lsn was started without truncating this
+  // tail, so nothing in the tail was committed.
+  if (is_last_file || next_log_begin_lsn == cur_lsn) {
     if (!truncate_tail) {
       info("{} has uncommitted records from offset {}; open() truncates them",
            file.path_, uncommitted_off);
@@ -846,9 +848,16 @@ DiskReader::load_database(
 
     info("loading file {}", file.path_);
 
+    std::optional<uint64_t> next_log_begin_lsn;
+    if (left_to_process > 0) {
+      const FileMetadata &next = (*files)[files->size() - left_to_process];
+      if (!next.snapshot_file_)
+        next_log_begin_lsn = next.begin_lsn_;
+    }
     uint64_t tmp = cur_lsn;
     ret = load_log_file(allocator_, dir, file, cur_lsn, target_lsn,
-                        left_to_process == 0, truncate_tail, func);
+                        left_to_process == 0, next_log_begin_lsn, truncate_tail,
+                        func);
     if (!ret) {
       // Recovery is all or nothing: a record that fails validation anywhere
       // in the stream aborts it, so the caller never sees a partial prefix.
