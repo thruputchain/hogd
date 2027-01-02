@@ -1935,7 +1935,7 @@ TEST(Scheduler,
 {
   const ContractAddress &account = MempoolTestInfra::kAccountAddresses[0];
   fib_client_t fib_client(account);
-  SignedTransactionBatch txs = generate_unsigned_txs(fib_client, 2);
+  SignedTransactionBatch txs = generate_unsigned_txs(fib_client, 3);
   txs[1].tx.invocation.gas_limit = txs[0].tx.invocation.gas_limit * 2;
   const auto gas_limit = static_cast<uint128_t>(txs[0].tx.invocation.gas_limit);
 
@@ -1949,8 +1949,10 @@ TEST(Scheduler,
                            /*num_native_tokens=*/0);
 
   std::shared_ptr<Scheduler> scheduler = server.mempool_coord_rpc().scheduler();
-  scheduler->add_txs({txs[0], txs[1]}, hash_txs({txs[0], txs[1]}))();
-  scheduler->apply_committed_block_native_token_ages({txs[0], txs[1]},
+  // The third debit would succeed in isolation. It must not restart an
+  // account after the second debit invalidated the whole update.
+  scheduler->add_txs(txs, hash_txs(txs))();
+  scheduler->apply_committed_block_native_token_ages(txs,
                                                      /*block_height=*/1)();
 
   const auto [age, lock] = scheduler->get_cached_native_token_age(account);
