@@ -68,6 +68,13 @@ class RAMDB {
   }
 
 public:
+  // A layer indexes one closed block. Newest first, with RAMDB as the
+  // fallback for keys untouched by any uncommitted ancestor.
+  struct Layer;
+  using Layers = std::vector<std::shared_ptr<const Layer>>;
+  static std::shared_ptr<const Layer> index(std::shared_ptr<ChangeSet> changes);
+  RAMDB(RAMDB &base, Layers layers) : base_(&base), layers_(std::move(layers))
+  {}
   RAMDB() = default;
   explicit RAMDB(std::unique_ptr<Database> db) : engine_(std::move(db))
   {
@@ -243,10 +250,13 @@ public:
   }
 
   RAMDB(RAMDB &&db) noexcept
-    : engine_(std::move(db.engine_)), sync_hook_(std::move(db.sync_hook_))
+    : engine_(std::move(db.engine_)), sync_hook_(std::move(db.sync_hook_)),
+      base_(db.base_), layers_(std::move(db.layers_))
   {}
   RAMDB &operator=(RAMDB &&db) noexcept
   {
+    base_ = db.base_;
+    layers_ = std::move(db.layers_);
     engine_ = std::move(db.engine_);
     sync_hook_ = std::move(db.sync_hook_);
     return *this;
@@ -258,12 +268,24 @@ public:
 
   HogDbStatus<DBItem> get(std::span<const std::byte> key)
   {
+    if (base_) {
+      return lookup(key);
+    }
     return dispatch_status([&](auto &db) { return db.get(key); });
   }
 
   HogDbStatus<void> get_if_type(std::span<const std::byte> key, uint8_t type,
                                 std::span<std::byte> val_out)
   {
+    if (base_) {
+      auto item = get_if_type(key, type);
+      if (!item)
+        return item.error();
+      if (item->size() != val_out.size())
+        return HogDbError(HogDbCode::kTypeMismatch);
+      std::ranges::copy(*item, val_out.begin());
+      return {};
+    }
     return dispatch_status(
         [&](auto &db) { return db.get_if_type(key, type, val_out); });
   }
@@ -271,16 +293,36 @@ public:
   HogDbStatus<OwningSpan<const std::byte>>
   get_if_type(std::span<const std::byte> key, uint8_t type)
   {
+    if (base_) {
+      auto item = lookup(key);
+      if (!item)
+        return item.error();
+      if (item->type != type)
+        return HogDbError(HogDbCode::kTypeMismatch);
+      return std::move(item->value);
+    }
     return dispatch_status([&](auto &db) { return db.get_if_type(key, type); });
   }
 
   HogDbStatus<size_t> get_size(std::span<const std::byte> key)
   {
+    if (base_) {
+      auto item = lookup(key);
+      if (!item)
+        return item.error();
+      return item->value.size();
+    }
     return dispatch_status([&](auto &db) { return db.get_size(key); });
   }
 
   HogDbStatus<uint8_t> get_type(std::span<const std::byte> key)
   {
+    if (base_) {
+      auto item = lookup(key);
+      if (!item)
+        return item.error();
+      return item->type;
+    }
     return dispatch_status([&](auto &db) { return db.get_type(key); });
   }
 
@@ -418,6 +460,9 @@ private:
 
   Engine engine_;
   SyncHookForTest sync_hook_;
+  RAMDB *base_ = nullptr;
+  Layers layers_;
+  HogDbStatus<DBItem> lookup(std::span<const std::byte> key);
 };
 
 // Prefix is a prefix appended to each key to form an overall key that
