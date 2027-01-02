@@ -59,6 +59,11 @@ namespace hogd {
 namespace {
 
 namespace compiled_sha256_return = rv32::fixtures::compiled_sha256_return;
+using rv32::test_program::addi;
+using rv32::test_program::append_syscall;
+using rv32::test_program::i_type;
+using rv32::test_program::kEcall;
+using rv32::test_program::make_program;
 
 constexpr int32_t kRv32ContractId = 7;
 constexpr ContractAddress kRv32ContractAddress =
@@ -190,96 +195,10 @@ load_lowered_sdk_smoke_artifact(std::string artifact_path)
   };
 }
 
-void
-append_u32(std::vector<uint8_t> &code, uint32_t word)
-{
-  code.push_back(static_cast<uint8_t>(word));
-  code.push_back(static_cast<uint8_t>(word >> 8));
-  code.push_back(static_cast<uint8_t>(word >> 16));
-  code.push_back(static_cast<uint8_t>(word >> 24));
-}
-
-std::shared_ptr<const rv32::Program>
-make_program(std::initializer_list<uint32_t> words)
-{
-  std::vector<uint8_t> code;
-  code.reserve(words.size() * rv32::kInstructionBytes);
-  for (const uint32_t word : words) {
-    append_u32(code, word);
-  }
-  auto result =
-      rv32::Program::create(std::span<const uint8_t>(code.data(), code.size()));
-  if (!result.has_value()) {
-    ADD_FAILURE() << "failed to create RV32 test program";
-    return {};
-  }
-  return std::make_shared<rv32::Program>(std::move(*result));
-}
-
-uint32_t
-i_type(uint32_t opcode, uint8_t rd, uint8_t funct3, uint8_t rs1, int32_t imm)
-{
-  return (static_cast<uint32_t>(imm) & 0xfffU) << 20 | uint32_t{rs1} << 15 |
-         uint32_t{funct3} << 12 | uint32_t{rd} << 7 | opcode;
-}
-
-uint32_t
-addi(uint8_t rd, uint8_t rs1, int32_t imm)
-{
-  return i_type(0x13, rd, 0, rs1, imm);
-}
-
-uint32_t
-s_type(uint8_t funct3, uint8_t rs1, uint8_t rs2, int32_t imm)
-{
-  const uint32_t uimm = static_cast<uint32_t>(imm) & 0xfffU;
-  return (uimm >> 5) << 25 | uint32_t{rs2} << 20 | uint32_t{rs1} << 15 |
-         uint32_t{funct3} << 12 | (uimm & 0x1fU) << 7 | 0x23U;
-}
-
 uint32_t
 sw(uint8_t rs2, uint8_t rs1, int32_t imm)
 {
-  return s_type(2, rs1, rs2, imm);
-}
-
-uint32_t
-ecall()
-{
-  return 0x00000073U;
-}
-
-std::shared_ptr<const rv32::Program>
-make_program(const std::vector<uint32_t> &words)
-{
-  std::vector<uint8_t> code;
-  code.reserve(words.size() * rv32::kInstructionBytes);
-  for (const uint32_t word : words) {
-    append_u32(code, word);
-  }
-  auto result =
-      rv32::Program::create(std::span<const uint8_t>(code.data(), code.size()));
-  if (!result.has_value()) {
-    ADD_FAILURE() << "failed to create RV32 test program";
-    return {};
-  }
-  return std::make_shared<rv32::Program>(std::move(*result));
-}
-
-// Append the register-native syscall sequence: "addi a(0+i), 0, arg_i" for each
-// argument (a0 carries the syscall number) followed by ecall. Immediates must
-// fit addi's signed 12-bit field; -1 yields 0xFFFFFFFF, the optional-pointer
-// None sentinel in the shared i32 syscall ABI.
-void
-append_syscall(std::vector<uint32_t> &program,
-               std::initializer_list<int32_t> arg_regs)
-{
-  uint8_t reg = 10; // a0
-  for (const int32_t imm : arg_regs) {
-    program.push_back(addi(reg, 0, imm));
-    ++reg;
-  }
-  program.push_back(ecall());
+  return rv32::test_program::store(rs1, rs2, imm, 2);
 }
 
 std::pair<HostFnStatus<SyscallErrorCode>, GasAmount>
@@ -379,7 +298,7 @@ make_single_ecall_image(SyscallFunction entry)
       .program = make_program({
           addi(10, 0, 0),
           addi(11, 0, 0),
-          ecall(),
+          kEcall,
       }),
       .initial_memory = std::move(initial_memory),
       .memory_bytes = kMemoryBytes,
@@ -427,11 +346,11 @@ make_two_method_return_image(std::span<const uint8_t> zero_payload,
       addi(10, 0, static_cast<int32_t>(SyscallNo::kReturn)),
       addi(11, 0, static_cast<int32_t>(kOneReturnBufferAddress)),
       addi(12, 0, static_cast<int32_t>(one_payload.size())),
-      ecall(),
+      kEcall,
       addi(10, 0, static_cast<int32_t>(SyscallNo::kReturn)),
       addi(11, 0, static_cast<int32_t>(kZeroReturnBufferAddress)),
       addi(12, 0, static_cast<int32_t>(zero_payload.size())),
-      ecall(),
+      kEcall,
   };
 
   return rv32::RuntimeContractImage{
@@ -517,7 +436,7 @@ make_artifact_arithmetic_control_flow_image()
           addi(10, 0, static_cast<int32_t>(SyscallNo::kReturn)),
           addi(11, 0, kReturnBufferAddress),
           addi(12, 0, static_cast<int32_t>(return_placeholder.size())),
-          ecall(),
+          kEcall,
       },
       std::move(initial_memory));
 }
@@ -550,7 +469,7 @@ make_artifact_memory_transform_image()
           addi(10, 0, static_cast<int32_t>(SyscallNo::kReturn)),
           addi(11, 0, kReturnBufferAddress),
           addi(12, 0, kCopyBytes),
-          ecall(),
+          kEcall,
       },
       std::move(initial_memory));
 }
@@ -711,7 +630,7 @@ rv32::RuntimeContractImage
 make_breakpoint_image()
 {
   return rv32::RuntimeContractImage{
-      .program = make_program({0x00100073U}),
+      .program = make_program({rv32::test_program::kEbreak}),
       .initial_memory = std::vector<uint8_t>(256),
       .memory_bytes = 256,
   };
