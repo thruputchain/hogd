@@ -1,9 +1,11 @@
 #include <benchmark/benchmark.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <ranges>
 #include <stop_token>
 #include <thread>
@@ -224,6 +226,44 @@ bm_scheduler_expire_transaction_outcomes(benchmark::State &state)
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization)
 BENCHMARK(bm_scheduler_expire_transaction_outcomes)
     ->Arg(1'000'000)
+    ->UseManualTime()
+    ->Unit(benchmark::kMillisecond);
+
+// A proposal with speculative ancestors replays the winning block's debits
+// at commit. Keep the ages hot and exclude DB setup and resets from timing.
+void
+bm_scheduler_replay_ages(benchmark::State &state)
+{
+  MempoolTestInfra server;
+  auto scheduler = server.mempool_coord_rpc().scheduler();
+  const auto accounts = make_benchmark_accounts(10'000);
+  seed_benchmark_native_token_ages(server, accounts);
+  scheduler->read_average_native_token_ages(
+      x23::XdrVec<ContractAddress>(accounts.begin(), accounts.end()))();
+
+  SignedTransactionBatch txs(static_cast<size_t>(state.range(0)));
+  for (size_t i = 0; i < txs.size(); ++i) {
+    auto &invocation = txs[i].tx.invocation;
+    invocation.invoked_address = accounts[i % accounts.size()];
+    invocation.gas_limit = 5'000 + (i % 16);
+  }
+  std::mt19937 random(16);
+  std::shuffle(txs.begin(), txs.end(), random);
+
+  for (auto _ : state) {
+    reset_cached_native_token_ages(*scheduler, accounts);
+    ElapsedTimer timer;
+    scheduler->apply_committed_block_native_token_ages(txs,
+                                                       /*block_height=*/5)();
+    state.SetIterationTime(timer.elapsed());
+  }
+  state.SetItemsProcessed(state.iterations() * txs.size());
+}
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization)
+BENCHMARK(bm_scheduler_replay_ages)
+    ->Arg(10'000)
+    ->Arg(100'000)
+    ->Arg(500'000)
     ->UseManualTime()
     ->Unit(benchmark::kMillisecond);
 
