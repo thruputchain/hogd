@@ -21,9 +21,11 @@ class HogDbDAO;
 // interact through ChangeSet's public API.
 class ChangeSet {
   friend class HogDbDAO;
-  ChangeSet(HogDbDAO *dao, bool compute_hash);
+  friend class RAMDB;
 
 public:
+  ChangeSet(HogDbDAO &dao, bool compute_hash);
+
   // Called by locks during block close to stage changes.
   // Reads old value from RAMDB for item construction.
   void put(std::span<const std::byte> key, uint8_t type,

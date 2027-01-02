@@ -40,6 +40,7 @@
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h"
+#include "hogd/hog_db/change_set.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invoke_tx.h"
@@ -257,6 +258,42 @@ std::string
 backend_param_name(const ::testing::TestParamInfo<RamdbBackend> &info)
 {
   return info.param == RamdbBackend::kRust ? "Rust" : "Cpp";
+}
+
+TEST_P(CommitSyncBoundaryTest, ClosedLayersShadowOlderWritesAndPinStorage)
+{
+  CommitHarness h(GetParam());
+  const auto addr = make_addr(1);
+  h.commit_genesis(addr, 1000);
+  auto &base = h.ctx->get_db();
+  const auto key = make_address_key(addr, Prefix::kAddressAuthData);
+  AddressAuthData row{};
+  row.last_written_height = 1;
+  auto changes = std::make_shared<ChangeSet>(base, /*compute_hash=*/false);
+  changes->put(key, 0, x23::serialize(row));
+  auto layer = RAMDB::index(changes);
+  auto deleted = std::make_shared<ChangeSet>(base, /*compute_hash=*/false);
+  deleted->remove(key);
+
+  HogDbDAO first(RAMDB(base.get_ramdb(), {layer}));
+  HogDbDAO second(RAMDB(base.get_ramdb(), {RAMDB::index(deleted), layer}));
+  auto read = first.read_address_auth_data(addr);
+  ASSERT_TRUE(read);
+  EXPECT_EQ(read->last_written_height, 1);
+  auto missing = second.read_address_auth_data(addr);
+  ASSERT_FALSE(missing);
+  EXPECT_EQ(missing.error(), HogDbCode::kNotFound);
+
+  // Applying consumes the change vectors. Only the views retain the arenas.
+  ASSERT_TRUE(base.apply(*changes));
+  changes.reset();
+  deleted.reset();
+  layer.reset();
+  ASSERT_TRUE(base.write_address_auth_data(addr, AddressAuthData{}));
+  auto pinned = first.read_address_auth_data(addr);
+  ASSERT_TRUE(pinned);
+  EXPECT_EQ(pinned->last_written_height, 1);
+  EXPECT_FALSE(second.read_address_auth_data(addr));
 }
 
 TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)

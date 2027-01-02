@@ -14,8 +14,8 @@
 
 namespace hogd {
 
-ChangeSet::ChangeSet(HogDbDAO *dao, bool compute_hash)
-  : dao_(dao), compute_hash_(compute_hash)
+ChangeSet::ChangeSet(HogDbDAO &dao, bool compute_hash)
+  : dao_(&dao), compute_hash_(compute_hash)
 {}
 
 void // NOLINTNEXTLINE(misc-include-cleaner)

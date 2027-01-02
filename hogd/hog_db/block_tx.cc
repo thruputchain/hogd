@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cstddef>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -311,8 +312,7 @@ BlockTX::commit(WorkerPool &pool) noexcept
   if (is_poisoned()) {
     return HogDbError(HogDbCode::kInternal);
   }
-  if (!changeset_.has_value() ||
-      mode_ == BlockExecutionMode::kBlockExecutionModeViewing) {
+  if (!changeset_ || mode_ == BlockExecutionMode::kBlockExecutionModeViewing) {
     return HogDbError(mode_ == BlockExecutionMode::kBlockExecutionModeViewing
                           ? HogDbCode::kInvalidExecutorBehavior
                           : HogDbCode::kInternal);
@@ -324,7 +324,7 @@ BlockTX::commit(WorkerPool &pool) noexcept
   // auth/balance fanout for the applied block (issue #2378). So commit() is
   // noexcept: the durable commit has not run yet, and a restart recovers
   // cleanly at the parent block.
-  if (auto r = db_.apply(*changeset_, pool); !r) {
+  if (auto r = root_.apply(*changeset_, pool); !r) {
     // A failure partway through a multi-key ChangeSet (e.g. an allocator
     // kNoMemory after an earlier put is already live) leaves a prefix of this
     // block's writes in the DAO while the published DbTip stays at the
@@ -407,8 +407,8 @@ BlockTX::close_skip_hash_for_testing(WorkerPool &pool)
   if (is_poisoned()) {
     return HogDbError(HogDbCode::kInternal);
   }
-  ChangeSet changes = db_.create_changeset(/*compute_hash=*/false);
-  if (auto r = stage_locks(changes, pool); !r) {
+  auto changes = std::make_shared<ChangeSet>(db_, /*compute_hash=*/false);
+  if (auto r = stage_locks(*changes, pool); !r) {
     return r;
   }
   changeset_ = std::move(changes);
@@ -421,12 +421,12 @@ BlockTX::close(const StorageLongHash &base_hash, WorkerPool &pool)
   if (is_poisoned()) {
     return HogDbError(HogDbCode::kInternal);
   }
-  ChangeSet changes = db_.create_changeset(/*compute_hash=*/true);
-  if (auto r = stage_locks(changes, pool); !r) {
+  auto changes = std::make_shared<ChangeSet>(db_, /*compute_hash=*/true);
+  if (auto r = stage_locks(*changes, pool); !r) {
     return r.error();
   }
 
-  LtHash16 delta = changes.close();
+  LtHash16 delta = changes->close();
   changeset_ = std::move(changes);
 
   LtHash16 final_hash = lthash16_from_db_hash(base_hash);
