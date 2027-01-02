@@ -8,7 +8,7 @@ ci_enable_error_trace
 
 # An unset lag runs the standard consensus benchmark. For scheduler comparisons
 # use the same direct loadgen coordinator in both arms, including lag zero.
-commit_lag=${HOGD_BENCH_COMMIT_LAG:-}
+commit_lag=${HOGD_BENCH_COMMIT_LAG:-3}
 if [[ -n $commit_lag && ! $commit_lag =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo 'HOGD_BENCH_COMMIT_LAG must be a nonnegative integer' >&2
   exit 2
