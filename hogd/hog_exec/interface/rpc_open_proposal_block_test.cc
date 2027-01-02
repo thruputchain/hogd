@@ -223,6 +223,9 @@ TEST_F(RpcOpenProposalBlockTest, FinishBlockRecordsAndRecyclesSnapshotCache)
   exec_result.event = make_event_card();
   rpc_server_->impl()->init(std::move(exec_result));
 
+  // Pool workers reset collected blocks' caches after the reply, so wait for
+  // those of earlier tests, and below for this test's own.
+  default_threadpool().drain();
   const uint64_t blocks_before = snapshot_cache_reset_seconds_metric.count();
 
   ASSERT_EQ(client_.executorsched_open_proposal_block(1001,
@@ -231,6 +234,7 @@ TEST_F(RpcOpenProposalBlockTest, FinishBlockRecordsAndRecyclesSnapshotCache)
   const uint64_t caches_built = snapshot_cache_created_count_metric.value();
 
   ASSERT_EQ(client_.executorsched_finish_block(1001), ExecResult::ExecResultOK);
+  default_threadpool().drain();
   EXPECT_EQ(snapshot_cache_reset_seconds_metric.count(), blocks_before + 1);
 
   // The db tip is at height 0, so an open at height 5 fails its tip check.
@@ -244,6 +248,7 @@ TEST_F(RpcOpenProposalBlockTest, FinishBlockRecordsAndRecyclesSnapshotCache)
                                                       kTestBlockExecution),
             ExecResult::ExecResultOK);
   ASSERT_EQ(client_.executorsched_finish_block(1002), ExecResult::ExecResultOK);
+  default_threadpool().drain();
   EXPECT_EQ(snapshot_cache_reset_seconds_metric.count(), blocks_before + 2);
 
   // Neither later open built a cache: each reused the one handed back.
