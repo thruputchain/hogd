@@ -128,7 +128,8 @@ public:
 
     VecQ oldvec;
     super::swap(oldvec);
-    super::reserve(std::max(cap, totcap));
+    // The swap left this empty, so super::reserve() has nothing to double.
+    super::reserve(std::max(cap, std::min(2 * totcap, super::max_size())));
     super::append(std::move_iterator(oldvec.begin()),
                   std::move_iterator(oldvec.end()));
   }
