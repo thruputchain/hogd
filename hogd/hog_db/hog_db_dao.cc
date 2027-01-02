@@ -6,7 +6,6 @@
 #include <bit>
 #include <cassert>
 #include <cstddef>
-#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -43,7 +42,6 @@
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
-#include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/change_set.h"
 #include "hogd/hog_db/db_hash.h"
 #include "hogd/hog_db/hog_types.h"
@@ -93,7 +91,7 @@ RAMDB::index(std::shared_ptr<ChangeSet> changes)
   CHECK_LE(count, std::numeric_limits<uint32_t>::max());
   layer->rows.reserve(count);
   // Leave at least a third of the table empty for short, terminating probes.
-  layer->slots.resize(std::bit_ceil(count + count / 2 + 1));
+  layer->slots.resize(std::bit_ceil(count + (count / 2) + 1));
   changes->changes_.for_each(lock, [&](const auto &part) {
     for (const auto &row : part) {
       const auto hash = SipHash24::get_default()(row.key());
@@ -108,25 +106,16 @@ RAMDB::index(std::shared_ptr<ChangeSet> changes)
   return layer;
 }
 
-HogDbStatus<DBItem>
-RAMDB::lookup(std::span<const std::byte> key)
+std::optional<RAMDB::LayerHit>
+RAMDB::lookup(std::span<const std::byte> key) const
 {
   const auto hash = SipHash24::get_default()(key);
-  auto *view = this;
-  for (; view->base_; view = view->base_) {
-    for (const auto &layer : view->layers_) {
-      const auto index = layer->slots[layer->probe(hash, key)].row;
-      if (index == 0)
-        continue;
-      const auto &row = layer->rows[index - 1];
-      if (row.op == MaterializedChange::Op::kRemove)
-        return HogDbError(HogDbCode::kNotFound);
-      return DBItem{.type = row.type,
-                    .value = OwningSpan<const std::byte>(row.value(),
-                                                         [keep = layer] {})};
-    }
+  for (const auto &layer : layers_) {
+    const auto index = layer->slots[layer->probe(hash, key)].row;
+    if (index != 0)
+      return LayerHit{.row = &layer->rows[index - 1], .owner = &layer};
   }
-  return view->dispatch_status([&](auto &db) { return db.get(key); });
+  return std::nullopt;
 }
 
 namespace {

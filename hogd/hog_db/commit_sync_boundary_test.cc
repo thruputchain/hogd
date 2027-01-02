@@ -5,10 +5,10 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
-#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -329,6 +329,23 @@ TEST_P(CommitSyncBoundaryTest, ClosedLayersShadowOlderWritesAndPinStorage)
 
   HogDbDAO first(RAMDB(base.get_ramdb(), {layer}));
   HogDbDAO second(RAMDB(base.get_ramdb(), {RAMDB::index(deleted), layer}));
+  const auto key = make_address_key(addr, Prefix::kAddressAuthData);
+  const auto wire = x23::serialize(row);
+  auto &db = first.get_ramdb();
+  auto size = db.get_size(key);
+  ASSERT_TRUE(size);
+  EXPECT_EQ(*size, wire.size());
+  auto type = db.get_type(key);
+  ASSERT_TRUE(type);
+  EXPECT_EQ(*type, 0);
+  std::vector<std::byte> buffer(wire.size());
+  ASSERT_TRUE(db.get_if_type(key, 0, buffer));
+  EXPECT_TRUE(std::ranges::equal(buffer, std::as_bytes(std::span(wire))));
+  EXPECT_FALSE(db.get_if_type(key, 1, buffer));
+  EXPECT_FALSE(db.get_if_type(key, 0, std::span(buffer).first(1)));
+  EXPECT_FALSE(second.get_ramdb().get_size(key));
+  EXPECT_FALSE(second.get_ramdb().get_type(key));
+  EXPECT_FALSE(second.get_ramdb().get_if_type(key, 0, buffer));
   auto read = first.read_address_auth_data(addr);
   ASSERT_TRUE(read);
   EXPECT_EQ(read->last_written_height, 1);
