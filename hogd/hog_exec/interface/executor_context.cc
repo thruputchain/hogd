@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <cassert>
-#include <mutex>
 #include <optional>
 #include <utility>
 
@@ -229,9 +228,9 @@ void
 ExecutorContext::log_event_return(SystemStatus<void> err)
 {
   if (!err.has_value()) {
-    std::unique_lock lock(event_accumulate_mutex_);
-    event_error_ = err.error().code();
-    error("event error: {}", std::to_underlying(event_error_.value()));
+    const SystemErrorCode code = err.error().code();
+    *event_error_.take() = code;
+    error("event error: {}", std::to_underlying(code));
   }
   // Use release ordering to ensure all event RPC operations (including
   // server-side add_event/write_event) are visible before the decrement.
@@ -254,8 +253,7 @@ ExecutorContext::await_event_return()
   }
   // A late validation can register a new event call after the count reads
   // zero, so its callback may still write event_error_ concurrently.
-  std::scoped_lock lock(event_accumulate_mutex_);
-  co_return event_error_;
+  co_return *event_error_.take();
 }
 
 } // namespace hogd

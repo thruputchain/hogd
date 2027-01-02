@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <utility>
 
@@ -18,6 +17,7 @@
 #include "rpc_types.hh"
 #include "transaction.hh"
 #include "x23/async.h"
+#include "x23/mvar.h"
 
 namespace hogd {
 
@@ -97,8 +97,7 @@ private:
   EventServerProxy &event_server_proxy_;
   std::unique_ptr<StorageSnapshotCache> snapshot_cache_;
 
-  std::mutex event_accumulate_mutex_;
-  std::optional<SystemErrorCode> event_error_ = std::nullopt;
+  x23::MVar<std::optional<SystemErrorCode>> event_error_;
   std::atomic<uint32_t> pending_event_calls_ = 0;
 };
 
