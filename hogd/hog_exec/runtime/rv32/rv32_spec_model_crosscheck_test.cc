@@ -5,6 +5,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <random>
 #include <span>
 #include <string>
@@ -49,7 +51,7 @@ struct CrosscheckCase {
 StepResult
 run_machine(Machine &machine, Host &host)
 {
-  for (size_t steps = 0; steps < 4096; ++steps) {
+  for (size_t steps = 0; steps < spec::kStepBudget; ++steps) {
     const StepResult result = machine.step();
     switch (result) {
     case StepResult::kContinue:
@@ -413,8 +415,10 @@ compare_to_machine(const CrosscheckCase &test_case)
   expected.regs[0] = 0;
   expected.memory = test_case.initial_memory;
   expected.gas_remaining = test_case.gas_limit;
-  const StepResult expected_result =
+  const std::optional<StepResult> expected_result =
       spec::run_spec(expected, test_case.instructions);
+  ASSERT_TRUE(expected_result.has_value())
+      << test_case.name << ": spec model did not stop";
 
   Machine machine(program,
                   static_cast<uint32_t>(test_case.initial_memory.size()),
@@ -484,7 +488,10 @@ compare_to_threaded_machine(const CrosscheckCase &test_case)
   spec::SpecState expected;
   expected.memory = test_case.initial_memory;
   expected.gas_remaining = gas_limit;
-  const StepResult expected_result = spec::run_spec(expected, instructions);
+  const std::optional<StepResult> expected_result =
+      spec::run_spec(expected, instructions);
+  ASSERT_TRUE(expected_result.has_value())
+      << test_case.name << ": spec model did not stop";
 
   const std::vector<uint32_t> words = words_for(instructions);
   const std::vector<uint8_t> bytes = test_program::code_from_words(words);
@@ -532,6 +539,19 @@ TEST(Rv32SpecModelCrosscheckTest, randomizedProgramsMatchSpecOnThreadedMachine)
     SCOPED_TRACE(test_case.name);
     compare_to_threaded_machine(test_case);
   }
+}
+
+TEST(Rv32SpecModelCrosscheckTest, specModelReportsARunThatDoesNotStop)
+{
+  // jal x0, 0 jumps to itself, and the gas never runs out.
+  const std::array<spec::SpecInstruction, 1> loop = {
+      spec(j_type(0, 0), Op::kJal, 0, 0, 0, 0)};
+  spec::SpecState state;
+  state.gas_remaining = std::numeric_limits<uint64_t>::max();
+  EXPECT_FALSE(spec::run_spec(state, loop).has_value());
+  EXPECT_EQ(state.trap, Trap::kNone);
+  EXPECT_FALSE(state.halted);
+  EXPECT_EQ(state.pc, 0U);
 }
 
 TEST(Rv32SpecModelCrosscheckTest, semanticTrapsMatchSpec)
