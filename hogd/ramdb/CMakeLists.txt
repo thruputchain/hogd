@@ -50,6 +50,7 @@ target_link_libraries(
 add_executable(
   ramdb_test
   db_test.cc
+  $<TARGET_OBJECTS:alloc_fault_test_support>
 )
 target_link_libraries(
   ramdb_test

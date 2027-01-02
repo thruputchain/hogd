@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "hogd/base/bits.h"
+#include "hogd/base/cleanup.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
@@ -336,17 +337,19 @@ Database::sync_and_snapshot(uint64_t begin_lsn)
   // race, exactly one proceeds and the rest return kBusy without reaching
   // sync(). The acquire pairs with the release in the snapshot thread,
   // ordering its max_snapshot_end_lsn_ update before the begin_lsn check
-  // below; every bail-out until the thread is spawned must release the
-  // claim.
+  // below.
   if (snapshot_running_.exchange(true, std::memory_order_acq_rel)) {
     warn("rejecting snapshot from lsn {}: a snapshot is already in flight",
          begin_lsn);
     return DBError{DBCode::kBusy};
   }
+  // Releases the claim on every exit, throws included, until the snapshot
+  // thread owns it.
+  Defer release_claim{
+      [this] { snapshot_running_.store(false, std::memory_order_release); }};
 
   DBStatus<uint64_t> ret = sync();
   if (!ret) [[unlikely]] {
-    snapshot_running_.store(false, std::memory_order_release);
     return ret.error();
   }
 
@@ -358,7 +361,6 @@ Database::sync_and_snapshot(uint64_t begin_lsn)
 
   if (begin_lsn > end_lsn) {
     warn("bad snapshot begin and end lsns {} to {}", begin_lsn, end_lsn);
-    snapshot_running_.store(false, std::memory_order_release);
     return DBError{DBCode::kTooBig};
   }
 
@@ -370,7 +372,6 @@ Database::sync_and_snapshot(uint64_t begin_lsn)
     error("snapshot begin_lsn {} exceeds max snapshot coverage {}; "
           "this would create an unrecoverable gap",
           begin_lsn, max_snapshot_end_lsn_);
-    snapshot_running_.store(false, std::memory_order_release);
     return DBError{DBCode::kTooBig};
   }
 
@@ -395,6 +396,7 @@ Database::sync_and_snapshot(uint64_t begin_lsn)
     snapshot_running_.store(false, std::memory_order_release);
     promise.set_value(std::move(result));
   });
+  release_claim.release();
 
   // wait for snapshotter thread to get writer initialized and map informed of
   // snapshot; after that the user can resume db operations.
