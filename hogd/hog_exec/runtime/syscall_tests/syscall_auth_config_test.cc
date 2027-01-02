@@ -2,7 +2,10 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -22,8 +25,11 @@
 #include "hogd/hog_exec/runtime/native_contract_test_framework.h"
 #include "hogd/hog_exec/runtime/native_runtime.h"
 #include "hogd/hog_exec/runtime/native_syscall_context.h"
+#include "hogd/hog_exec/runtime/runtime.h"
 #include "hogd/hog_exec/runtime/syscall_handler.h"
 #include "hogd/hog_exec/runtime/syscall_inner.h"
+#include "invoke_args.hh"
+#include "invoke_flag.hh"
 #include "syscall.hh"
 #include "syscall_error.hh"
 #include "transaction.hh"
@@ -1139,6 +1145,230 @@ TEST_F(SyscallAuthConfigTest, DuplicateSignerIsRefusedAtCommit)
     EXPECT_EQ(row.public_keys[0]->key.ed25519(), public_key);
     EXPECT_FALSE(row.public_keys[1]);
   }
+}
+
+// A driver calls the account several times in one transaction, so each call
+// after the first starts from a copy of the auth changes already pending.
+// NOLINTNEXTLINE(misc-use-internal-linkage)
+class PendingAuthChangesTest : public ::testing::Test,
+                               public NativeContractTestFramework {
+protected:
+  static constexpr ContractAddress kDriver = make_contract_address(0);
+  static constexpr ContractAddress kAccount = make_contract_address(1);
+
+  // A signer change: the slot, and the byte its new Ed25519 key is filled with,
+  // or nullopt to delete the slot's key.
+  struct KeyChange {
+    uint32_t slot;
+    std::optional<uint8_t> key;
+  };
+
+  // One call to the account contract.
+  struct AccountCall {
+    std::vector<KeyChange> changes;
+    std::optional<Weight> required_weight;
+    // The account fails after making its changes, and the driver carries on.
+    bool fails = false;
+  };
+
+  // Each committed signer's slot, with the byte its key is filled with.
+  using Signers = std::map<uint32_t, uint8_t>;
+
+  void SetUp() override
+  {
+    std::unordered_map<Runtime::MethodID, NativeContract::function_t> driver;
+    driver.emplace(0, [this](NativeSyscallContext &ctx) {
+      return call_account(ctx);
+    });
+    std::unordered_map<Runtime::MethodID, NativeContract::function_t> account;
+    account.emplace(0, [this](NativeSyscallContext &ctx) {
+      return change_auth(ctx);
+    });
+
+    std::unordered_map<int32_t, std::unique_ptr<NativeContract>> contracts;
+    contracts.emplace(0, std::make_unique<NativeContract>(std::move(driver)));
+    contracts.emplace(1, std::make_unique<NativeContract>(std::move(account)));
+    context_ = std::make_unique<NativeContext>(std::move(contracts));
+
+    int32_t contract_id = 0;
+    for (auto const &address : {kDriver, kAccount}) {
+      auto contract = make_native_contract(contract_id++);
+      write_contract(contract);
+      write_deployment(address, contract);
+      setup_grant_storage_token(address, 1'000'000'000);
+    }
+  }
+
+  // Makes [calls] in one transaction and commits it in a block of its own.
+  void commit_calls(std::vector<AccountCall> calls)
+  {
+    calls_ = std::move(calls);
+    auto handler = make_new_system_call_handler(
+        Transaction{.invocation =
+                        Invocation{.invoked_address = kDriver,
+                                   .entrypoint = entrypoint_from_method_id(0),
+                                   .gas_limit = kDefaultMaxTxGas,
+                                   .calldata = {}},
+                    .uniquifier = make_new_uniquifier()},
+        *context_);
+    auto root_res = handler.root_invoke()();
+    ASSERT_TRUE(root_res.is_root_success());
+    auto commit_res = handler.try_commit_transaction()();
+    ASSERT_EQ(commit_res, ExecResult::ExecResultOK);
+    advance_block();
+  }
+
+  // The account's committed signers, or nullopt if it has no auth row.
+  std::optional<Signers> committed_signers()
+  {
+    auto item =
+        lookup_storage_item_from_db(make_address_auth_data_addrkey(kAccount));
+    if (!item.has_value()) {
+      return std::nullopt;
+    }
+    Signers signers;
+    uint32_t slot = 0;
+    for (auto const &signer : item->auth_data().public_keys) {
+      if (signer) {
+        signers.emplace(slot, signer->key.ed25519()[0]);
+      }
+      ++slot;
+    }
+    return signers;
+  }
+
+private:
+  x23::Async<InvokeStatus<void>> call_account(NativeSyscallContext &ctx)
+  {
+    for (uint8_t i = 0; i < calls_.size(); ++i) {
+      bool const fails = calls_[i].fails;
+      CopyableInvokeInputs inputs{
+          .entrypoint_id = 0,
+          .gas_limit = UINT64_MAX,
+          .flags = std::to_underlying(fails ? InvokeFlag::TryInvoke
+                                            : InvokeFlag::None),
+      };
+      CopyableInvokeOutputs outputs{};
+      auto status = co_await ctx.syscall<SyscallNo::kInvoke>(
+          kAccount, std::as_bytes(std::span(&i, 1)), std::span<uint32_t>{},
+          inputs, outputs);
+      bool const returned =
+          outputs.frame_status == InvocationFrameStatusCode::Return;
+      if (!status.has_value() ||
+          status.value() != SyscallErrorCode::kSyscallErrorCodeNone ||
+          returned == fails) {
+        ADD_FAILURE() << "Unexpected result from account call " << int{i};
+        co_return InvokeError{InvokeErrorCode::Deterministic};
+      }
+    }
+    co_return InvokeStatus<void>{};
+  }
+
+  // Makes the changes of the call whose index is the one calldata byte.
+  x23::Async<InvokeStatus<void>> change_auth(NativeSyscallContext &ctx)
+  {
+    auto const &call = calls_.at(ctx.handler().get_calldata().at(0));
+    for (auto const &change : call.changes) {
+      int32_t const scheme = std::to_underlying(CryptographicScheme::Ed25519);
+      uint32_t const weight = 1;
+      bool const sets_key = change.key.has_value();
+      Ed25519PublicKey key{};
+      if (sets_key) {
+        key.fill(*change.key);
+      }
+      auto status =
+          co_await ctx.syscall<SyscallNo::kChangePublicKeyRegistration>(
+              change.slot, sets_key ? &scheme : nullptr,
+              sets_key ? std::as_bytes(std::span(key))
+                       : std::span<std::byte const>{},
+              sets_key ? &weight : nullptr);
+      if (!status.has_value() ||
+          status.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+        ADD_FAILURE() << "Failed to change slot " << change.slot;
+        co_return InvokeError{InvokeErrorCode::Deterministic};
+      }
+    }
+    if (call.required_weight.has_value()) {
+      auto status =
+          co_await ctx.syscall<SyscallNo::kWriteAddressRequiredWeight>(
+              *call.required_weight);
+      if (!status.has_value() ||
+          status.value() != SyscallErrorCode::kSyscallErrorCodeNone) {
+        ADD_FAILURE() << "Failed to write required weight";
+        co_return InvokeError{InvokeErrorCode::Deterministic};
+      }
+    }
+    if (call.fails) {
+      co_return InvokeError{InvokeErrorCode::Deterministic};
+    }
+    co_return InvokeStatus<void>{};
+  }
+
+  std::unique_ptr<RuntimeContext> context_;
+  std::vector<AccountCall> calls_;
+};
+
+// The deletion replaces the pending key, so nothing is registered and the
+// address gets no auth row.
+TEST_F(PendingAuthChangesTest, DeletesKeySetByEarlierCall)
+{
+  commit_calls({{.changes = {{.slot = 0, .key = 1}}},
+                {.changes = {{.slot = 0, .key = std::nullopt}}}});
+  EXPECT_EQ(committed_signers(), std::nullopt);
+}
+
+// The deletion clears the committed key as well as its pending replacement,
+// and leaves the other slots alone.
+TEST_F(PendingAuthChangesTest, DeletesCommittedKeyAfterReplacingIt)
+{
+  constexpr uint32_t kLastSlot = kMaxSigners - 1;
+  commit_calls(
+      {{.changes = {{.slot = 0, .key = 1}, {.slot = kLastSlot, .key = 2}}}});
+  ASSERT_EQ(committed_signers(), (Signers{{0, 1}, {kLastSlot, 2}}));
+
+  commit_calls({{.changes = {{.slot = kLastSlot, .key = 3}}},
+                {.changes = {{.slot = kLastSlot, .key = std::nullopt}}}});
+  EXPECT_EQ(committed_signers(), (Signers{{0, 1}}));
+}
+
+TEST_F(PendingAuthChangesTest, SetsKeyDeletedByEarlierCall)
+{
+  commit_calls({{.changes = {{.slot = 0, .key = 1}}}});
+  ASSERT_EQ(committed_signers(), (Signers{{0, 1}}));
+
+  commit_calls({{.changes = {{.slot = 0, .key = std::nullopt}}},
+                {.changes = {{.slot = 0, .key = 2}}}});
+  EXPECT_EQ(committed_signers(), (Signers{{0, 2}}));
+}
+
+TEST_F(PendingAuthChangesTest, FailedCallsDeletionIsDropped)
+{
+  commit_calls(
+      {{.changes = {{.slot = 0, .key = 1}}},
+       {.changes = {{.slot = 0, .key = std::nullopt}}, .fails = true}});
+  EXPECT_EQ(committed_signers(), (Signers{{0, 1}}));
+}
+
+TEST_F(PendingAuthChangesTest, DeletionSurvivesLaterFailedSet)
+{
+  commit_calls({{.changes = {{.slot = 0, .key = 1}}}});
+  ASSERT_EQ(committed_signers(), (Signers{{0, 1}}));
+
+  commit_calls({{.changes = {{.slot = 0, .key = std::nullopt}}},
+                {.changes = {{.slot = 0, .key = 2}}, .fails = true}});
+  EXPECT_EQ(committed_signers(), Signers{});
+}
+
+// A later call that leaves the slot alone still carries its deletion.
+TEST_F(PendingAuthChangesTest, DeletionSurvivesLaterUnrelatedChanges)
+{
+  commit_calls({{.changes = {{.slot = 0, .key = 1}}}});
+  ASSERT_EQ(committed_signers(), (Signers{{0, 1}}));
+
+  commit_calls({{.changes = {{.slot = 0, .key = std::nullopt}}},
+                {.changes = {{.slot = 1, .key = 2}}},
+                {.required_weight = Weight{1}}});
+  EXPECT_EQ(committed_signers(), (Signers{{1, 2}}));
 }
 
 // NOLINTEND(bugprone-unchecked-optional-access)
