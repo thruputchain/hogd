@@ -162,7 +162,8 @@ usage(bool error)
   --help       print usage and exit
   --strict     fail if there are any warnings
   --version    print version and exit
-  --ts         generate TypeScript code)",
+  --ts         generate TypeScript code
+  --c          generate C code (types only; RPC programs are skipped))",
                progname.string());
   exit(error ? 2 : 0);
 }
@@ -176,6 +177,7 @@ main(int argc, char **argv)
   std::filesystem::path outfile;
 
   bool ts_module = false;
+  bool c_module = false;
 
   int optind;
   for (optind = 1; optind < argc; ++optind) {
@@ -192,6 +194,9 @@ main(int argc, char **argv)
     }
     else if (opt == "--ts") {
       ts_module = true;
+    }
+    else if (opt == "--c") {
+      c_module = true;
     }
     else if (opt == "--strict")
       strict = true;
@@ -225,11 +230,16 @@ main(int argc, char **argv)
     if (outfile.extension() == ".x") {
       if (ts_module)
         outfile.replace_extension(".ts");
+      else if (c_module)
+        outfile.replace_extension(".h");
       else
         outfile.replace_extension(".hh");
     }
     else if (ts_module) {
       outfile += ".ts";
+    }
+    else if (c_module) {
+      outfile += ".h";
     }
     else {
       outfile += ".hh";
@@ -254,6 +264,9 @@ main(int argc, char **argv)
 
   if (ts_module) {
     res = gen_ts(&ctx.defs, ctx.header);
+  }
+  else if (c_module) {
+    res = gen_c(&ctx.defs, ctx.header);
   }
   else {
     res = gen_hh(&ctx.defs, ctx.header);
