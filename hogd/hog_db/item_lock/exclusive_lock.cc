@@ -18,7 +18,7 @@ namespace hogd {
 
 // NOLINTBEGIN(readability-convert-member-functions-to-static)
 HogDbStatus<int128_t>
-ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
+ExclusiveLock::try_atomic_change_lock(const ItemChange *before,
                                       const ItemChange *after,
                                       const AddressAuthData *committed_auth_row,
                                       const LockContext &ctx)
@@ -59,7 +59,12 @@ ExclusiveLock::try_atomic_change_lock(const ItemChange * /*unused*/,
     // Refused here, at reservation: the AuthLock admission that commit_change
     // runs comes after the transaction's balance changes are committed, and
     // a conflict there poisons the block.
-    if (item.introduces_duplicate_signer(committed_auth_row)) {
+    auto const *checked = before != nullptr
+                              ? before->get_inner<PointerItem<AuthDataItem>>()
+                              : nullptr;
+    if (item.introduces_duplicate_signer(committed_auth_row,
+                                         checked != nullptr ? checked->get()
+                                                            : nullptr)) {
       return ctx.conflict(DbConflictCode::DuplicateSigner);
     }
     // A change that leaves no row reserves nothing, as AuthLock charges it.

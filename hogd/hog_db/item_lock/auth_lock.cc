@@ -105,7 +105,8 @@ AuthLock::try_atomic_change_lock(const PointerItem<AuthDataItem> *before,
   if (after != nullptr) {
     // Refused before the lock is taken, so a rejected transaction leaves the
     // address open to the next one in the block.
-    if (after->get()->introduces_duplicate_signer(committed_row_)) {
+    if (after->get()->introduces_duplicate_signer(
+            committed_row_, before != nullptr ? before->get() : nullptr)) {
       return ctx.conflict(DbConflictCode::DuplicateSigner);
     }
     locked_ = true;

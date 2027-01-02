@@ -89,8 +89,8 @@ AuthDataItem::count_active_keys(AddressAuthData const *committed_row) const
 }
 
 bool
-AuthDataItem::introduces_duplicate_signer(
-    AddressAuthData const *committed_row) const
+AuthDataItem::introduces_duplicate_signer(AddressAuthData const *committed_row,
+                                          AuthDataItem const *checked) const
 {
   // The key a slot holds once this change is applied: its change where it
   // has one, the committed key otherwise. Null for an empty slot.
@@ -103,8 +103,13 @@ AuthDataItem::introduces_duplicate_signer(
                                     : nullptr;
   };
 
+  // checked passed against the same row, so only a pair including a slot
+  // whose change differs from checked's can be a new duplicate.
   for (size_t slot = 0; slot < kMaxSigners; ++slot) {
-    if (!pk_changes_[slot].has_value()) {
+    bool const recheck = checked != nullptr
+                             ? pk_changes_[slot] != checked->pk_changes_[slot]
+                             : pk_changes_[slot].has_value();
+    if (!recheck) {
       continue;
     }
     PublicKeyConfig const *registered = effective(slot);
@@ -112,7 +117,9 @@ AuthDataItem::introduces_duplicate_signer(
       continue; // a clear introduces nothing
     }
     for (size_t other = 0; other < kMaxSigners; ++other) {
-      if (other == slot) {
+      // A pair neither slot changes is a committed duplicate.
+      if (other == slot ||
+          (!pk_changes_[slot].has_value() && !pk_changes_[other].has_value())) {
         continue;
       }
       PublicKeyConfig const *held = effective(other);

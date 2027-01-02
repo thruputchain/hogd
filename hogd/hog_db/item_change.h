@@ -393,8 +393,11 @@ public:
   // reservation path refuses the change with DuplicateSigner. Only slots the
   // change sets are checked: a duplicate already committed does not block
   // changes that leave it alone, and a change that clears one copy while
-  // keeping the other is a move, not a duplicate.
-  bool introduces_duplicate_signer(AddressAuthData const *committed_row) const;
+  // keeping the other is a move, not a duplicate. checked, if not null, is a
+  // change that passed against the same committed_row; only slots that
+  // differ from it are compared.
+  bool introduces_duplicate_signer(AddressAuthData const *committed_row,
+                                   AuthDataItem const *checked) const;
 
 private:
   std::array<std::optional<PublicKeyConfigOpt>, kMaxSigners> pk_changes_;
