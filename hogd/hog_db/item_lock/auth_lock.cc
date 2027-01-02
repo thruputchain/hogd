@@ -65,6 +65,25 @@ AuthLock::writes_row() const
   });
 }
 
+bool
+AuthLock::changes_auth_data() const
+{
+  if (committed_row_ == nullptr) {
+    return writes_row();
+  }
+  if (required_weight_change_.has_value() &&
+      *required_weight_change_ != committed_row_->required_weight) {
+    return true;
+  }
+  for (size_t i = 0; i < kMaxSigners; ++i) {
+    auto const &change = pk_changes_[i];
+    if (change.has_value() && *change != committed_row_->public_keys[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
 int128_t
 AuthLock::committed_cost(const StorageCostModel &cost_model) const
 {
