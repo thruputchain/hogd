@@ -170,6 +170,9 @@ public:
   // returns pointer to the newly created view
   ItemView *add_item_view(FrameItemKey const &key, ItemView new_view);
 
+  // Gas for the payload bytes this frame's subtransaction push carries.
+  GasAmount push_gas() const;
+
   // Pushes the writes as a HogDb subtransaction, which on success counts
   // against this frame. Returns true on a successful lock acquisition, false
   // on contention failure.
@@ -431,10 +434,13 @@ public:
   // If try_invoke_conflict_out is non-null and this frame is a proposal-mode
   // try_invoke, it is set to the frame's post-acquire two-phase-commit conflict
   // (kDbDiagnosticNone on a successful acquire).
+  // gas_remaining is what the frame has left of its gas limit; a TryInvoke
+  // child whose push costs more runs out of gas instead of pushing.
   [[nodiscard]] x23::Async<SystemStatus<std::pair<InvokeResult, bool>>>
   finish_frame(InvokeStatus<void> result,
                ExecutionModeData &execution_mode_data,
-               DbConflictResult *try_invoke_conflict_out = nullptr);
+               DbConflictResult *try_invoke_conflict_out = nullptr,
+               GasAmount gas_remaining = std::numeric_limits<GasAmount>::max());
 
   void log_trace_finish(InvocationFrameTrace &trace);
 

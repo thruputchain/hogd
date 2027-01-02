@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -155,7 +156,8 @@ public:
   [[nodiscard]] x23::Async<SystemStatus<std::pair<InvokeResult, bool>>>
   finish_frame(
       InvokeStatus<void> result,
-      std::unique_ptr<InvocationFrameTrace> stashed_parent_trace) noexcept;
+      std::unique_ptr<InvocationFrameTrace> stashed_parent_trace,
+      GasAmount gas_remaining = std::numeric_limits<GasAmount>::max()) noexcept;
 
   InvocationFrameOutput get_most_recent_frame_output() const;
   TxEmissions get_most_recent_frame_emissions() const;

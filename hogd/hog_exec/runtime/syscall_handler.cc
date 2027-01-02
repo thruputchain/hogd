@@ -2,6 +2,7 @@
 #include "hogd/hog_exec/runtime/gas_cost_table.h"
 #include "hogd/hog_exec/runtime/item/deployed_contract.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstring>
@@ -864,8 +865,9 @@ SystemCallHandler::invoke(ContractAddress const &address,
   InvokeResult cumulative_result =
       co_await runtime.value()->invoke(method, gas_limit);
 
-  auto finish_status = co_await finish_frame(cumulative_result.result_,
-                                             std::move(stashed_parent_trace));
+  auto finish_status = co_await finish_frame(
+      cumulative_result.result_, std::move(stashed_parent_trace),
+      gas_limit - std::min(gas_limit, cumulative_result.gas_consumed_));
   if (!finish_status.has_value()) {
     // TODO(geoff): This status will result ending execution of the whole block.
     // We can add gas consumption here, but that would only affect the state of
@@ -917,7 +919,8 @@ SystemCallHandler::start_frame(Invocation invocation, InvokeFlagSet flags,
 x23::Async<SystemStatus<std::pair<InvokeResult, bool>>>
 SystemCallHandler::finish_frame(
     InvokeStatus<void> result,
-    std::unique_ptr<InvocationFrameTrace> stashed_parent_trace) noexcept
+    std::unique_ptr<InvocationFrameTrace> stashed_parent_trace,
+    GasAmount gas_remaining) noexcept
 {
   assert(!invocation_frame_stack_.empty());
   assert(!last_frame_finished_);
@@ -938,10 +941,10 @@ SystemCallHandler::finish_frame(
   // the conflict can be recorded on this (still-current) child frame's
   // trace.
   [[maybe_unused]] size_t stack_size = invocation_frame_stack_.size();
-  auto res =
-      co_await invocation_frame_stack_.finish_frame(result,
-                                                    execution_mode_data_,
-                                                    &try_invoke_conflict);
+  auto res = co_await invocation_frame_stack_.finish_frame(result,
+                                                           execution_mode_data_,
+                                                           &try_invoke_conflict,
+                                                           gas_remaining);
   [[maybe_unused]] size_t stack_size_after = invocation_frame_stack_.size();
   assert(stack_size_after == stack_size - 1);
   if (invocation_frame_stack_.empty()) {
