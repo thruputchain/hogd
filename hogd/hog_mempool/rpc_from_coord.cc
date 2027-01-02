@@ -1450,7 +1450,8 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
             co_await scheduler_guard(scheduler_->global_lock_);
             scheduler_->schedule(kMaxBlockSize / kNumSchedulerIterations,
                                  cache.tx_hashes, cache.signed_tx_hashes,
-                                 cache.txs, &pending_auth_);
+                                 cache.txs, &pending_auth_,
+                                 cache.block_execution.block_height);
           }
           const size_t start = state->num_scheduled;
           if (cache.tx_hashes.size() == start) {

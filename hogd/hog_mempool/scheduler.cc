@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <stop_token>
@@ -1301,7 +1302,7 @@ Scheduler::refresh_accounts_excluded_from_block()
   for (const ContractAddress &account :
        pending_nomination_.accounts_excluded_from_block) {
     erase_ready_account(account);
-    if (account_is_ready(account, /*remove_expired_txs=*/false)) {
+    if (account_is_ready(account)) {
       ready_accounts_.insert(get_account_key(account));
     }
   }
@@ -1320,39 +1321,42 @@ Scheduler::refresh_ready_accounts(
     if (account_excluded_from_block(account)) {
       continue;
     }
-    if (account_is_ready(account, /*remove_expired_txs=*/false)) {
+    if (account_is_ready(account)) {
       ready_accounts_.insert(get_account_key(account));
     }
   }
 }
 
-bool
-Scheduler::account_is_ready(const ContractAddress &account,
-                            bool remove_expired_txs)
+void
+Scheduler::erase_expired_txs(AccountState &account)
 {
-  auto [account_state, lock] = get_account_state(account);
-  std::map<TxKey, std::shared_ptr<TxValue>> &txs = account_state->txs;
-  const TxKey lower_bound{.expiry_block_height = current_block(),
-                          .tx_hash = {}};
-  auto lower_it = txs.lower_bound(lower_bound);
-  // We just check if there is a tx to run for this account. We do not check
-  // if the account has enough gas units to run the tx.
-  bool ret = (lower_it != txs.end());
-  if (remove_expired_txs) {
-    for (auto it = txs.begin(); it != lower_it; it++) {
-      const TransactionHash &tx_hash = it->first.tx_hash;
-      record_transaction_outcome(
-          tx_hash, SchedulerTransactionStatus::SchedulerTransactionDropped,
-          current_block(),
-          SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler,
-          static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired));
-      erase_cached_tx(tx_hash);
-    }
-    size_t to_remove = std::distance(txs.begin(), lower_it);
-    size_ -= to_remove;
-    txs.erase(txs.begin(), lower_it);
+  // Expiry is inclusive. Only the committed tip rules out every shorter fork.
+  const auto tip = current_block();
+  auto &txs = account.txs;
+  auto end = txs.begin();
+  size_t removed = 0;
+  while (end != txs.end() && end->first.expiry_block_height <= tip) {
+    const auto &hash = end->first.tx_hash;
+    record_transaction_outcome(
+        hash, SchedulerTransactionStatus::SchedulerTransactionDropped, tip,
+        SchedulerTransactionErrorSource::SchedulerTransactionErrorScheduler,
+        static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired));
+    erase_cached_tx(hash);
+    ++end;
+    ++removed;
   }
-  return ret;
+  if (removed) {
+    txs.erase(txs.begin(), end);
+    size_ -= removed;
+  }
+}
+
+bool
+Scheduler::account_is_ready(const ContractAddress &account)
+{
+  auto [state, lock] = get_account_state(account);
+  erase_expired_txs(*state);
+  return !state->txs.empty();
 }
 
 void
@@ -1365,8 +1369,6 @@ Scheduler::cycle_accounts_during_schedule_helper(
     // [pending_nomination_.accounts_excluded_from_block] at the same time.
     CHECK(!account_excluded_from_block(account));
 
-    // TODO(jhumphri): This is the same code as in [account_is_ready], but
-    // we have it here because we need the iterator. Clean this up.
     GasAmount gas_limit;
     {
       const auto [account_state, lock] = get_account_state(account);
@@ -1379,7 +1381,7 @@ Scheduler::cycle_accounts_during_schedule_helper(
     }
 
     cycle_if_needed(account, gas_limit);
-    if (account_is_ready(account, /*remove_expired_txs=*/false)) {
+    if (account_is_ready(account)) {
       CHECK(ready_accounts_.insert(get_account_key(account)).second);
     }
   }
@@ -1406,7 +1408,8 @@ Scheduler::AuthChecks::release(const ContractAddressBatch &accounts)
 void
 Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
                     SignedTransactionHashBatch &signed_tx_hashes,
-                    x23::XdrVec<SignedTransaction> &txs, AuthChecks *checks)
+                    x23::XdrVec<SignedTransaction> &txs, AuthChecks *checks,
+                    std::optional<BlockHeight> proposal_height)
 {
   if (checks)
     checks->positions.clear();
@@ -1422,8 +1425,10 @@ Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
               ? pending_nomination_.accounts_excluded_from_block
               : local_accounts_excluded_from_block;
 
-  const TxKey lower_bound = {.expiry_block_height = current_block(),
-                             .tx_hash = {}};
+  // Skip later-fork expirations before reserving gas or requesting auth.
+  const TxKey lower_bound{.expiry_block_height =
+                              proposal_height.value_or(current_block() + 1),
+                          .tx_hash = {}};
   auto account_it = ready_accounts_.begin();
   while (num_scheduled < num_txs && size_.load(std::memory_order_relaxed)) {
     if (account_it == ready_accounts_.end()) {
@@ -1447,32 +1452,12 @@ Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
             *account_state, account);
     std::map<TxKey, std::shared_ptr<TxValue>> &txs_to_schedule =
         account_state->txs;
+    erase_expired_txs(*account_state);
     const bool changed = checks && !checks->changed_accounts.empty() &&
                          checks->changed_accounts.contains(account);
     uint128_t native_tokens_spent_by_account = 0;
     while (num_scheduled < num_txs && size_.load(std::memory_order_relaxed)) {
       auto it = txs_to_schedule.lower_bound(lower_bound);
-      if (it != txs_to_schedule.begin()) {
-        // This removes expired txs.
-        for (auto it_remove = txs_to_schedule.begin(); it_remove != it;
-             it_remove++) {
-          const TransactionHash &tx_hash = it_remove->first.tx_hash;
-          record_transaction_outcome(
-              tx_hash,
-              /*status=*/
-              SchedulerTransactionStatus::SchedulerTransactionDropped,
-              current_block(),
-              /*error_source=*/
-              SchedulerTransactionErrorSource::
-                  SchedulerTransactionErrorScheduler,
-              /*error_code=*/
-              static_cast<int32_t>(SchedulerErrorCode::SchedulerErrorExpired));
-          erase_cached_tx(tx_hash);
-        }
-        size_t to_remove = std::distance(txs_to_schedule.begin(), it);
-        size_ -= to_remove;
-        it = txs_to_schedule.erase(txs_to_schedule.begin(), it);
-      }
       if (it == txs_to_schedule.end()) {
         account_it++;
         CHECK(removed_accounts.insert(account).second);
@@ -1594,7 +1579,7 @@ Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
 
   if (!pending_nomination_.block_id) {
     for (const ContractAddress &account : accounts_excluded_from_block) {
-      if (account_is_ready(account, /*remove_expired_txs=*/false)) {
+      if (account_is_ready(account)) {
         CHECK(ready_accounts_.insert(get_account_key(account)).second);
       }
     }
@@ -1700,7 +1685,7 @@ Scheduler::remove_from_scheduler(x23::span<const TransactionHash> tx_hashes)
         affected_accounts.push_back(kv.first);
       });
   for (const ContractAddress &account : affected_accounts) {
-    if (!account_is_ready(account, /*remove_expired_txs=*/true)) {
+    if (!account_is_ready(account)) {
       // We do not CHECK that the account is removed from [ready_accounts_]
       // because the account may not be currently in [ready_accounts_]. For
       // example, if a tx is submitted that the contract does not have enough

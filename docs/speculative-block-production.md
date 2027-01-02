@@ -229,12 +229,18 @@ discard conflicting local work before switching proposal paths. It can
 treat an unexpected proposal refusal or a validation service error as
 a disconnect. A deployment needs matching protocol revisions at registration.
 
+The scheduler checks transaction expiry against the candidate height before
+reserving gas or asking auth to recheck a signing. A transaction expiring at
+N can still execute at N. Building N+1 skips it, and switching back to a
+shorter fork can select it again. Once N commits, the scheduler can evict it
+the next time it visits the account.
+
 The scheduler uses committed balances and age priorities to select work.
 Once a chain is extended it recomputes age charges from each winner's
 transactions in commit order, using the existing validated-block path.
 Speculative transfers can change which work would have been chosen by a
 serial scheduler. A production implementation that needs identical scheduling
-must also version eligibility, balances, age charges and expiry decisions.
+must also version eligibility, balances and age charges.
 
 There is no automatic fork choice, speculative recovery or throughput
 claim. The prototype indexes each layer separately, can search up to K

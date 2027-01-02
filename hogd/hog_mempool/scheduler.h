@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stop_token>
 #include <thread>
@@ -127,18 +128,15 @@ public:
     void release(const ContractAddressBatch &accounts);
   };
 
-  // Chooses txs to schedule in the next block. [block_height] is the height of
-  // the block that is being scheduled. [block_size] is the maximum number of
-  // txs that will be included in the next block, though fewer txs than
-  // [block_size] may be included.
-  //
+  // Without an explicit proposal height, schedule on the committed tip.
   // Appends each scheduled tx to [txs], its [TransactionHash] to [tx_hashes]
   // and the [SignedTransactionHash] of its cached encoding to
   // [signed_tx_hashes], keeping the three aligned.
   void schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
                 SignedTransactionHashBatch &signed_tx_hashes,
                 x23::XdrVec<SignedTransaction> &txs,
-                AuthChecks *checks = nullptr);
+                AuthChecks *checks = nullptr,
+                std::optional<BlockHeight> proposal_height = std::nullopt);
 
   void reserve_validated_txs(const SignedTransactionBatch &txs,
                              const TransactionHashBatch &hashes);
@@ -532,8 +530,8 @@ private:
 
   AccountKey get_account_key(const ContractAddress &account);
 
-  bool account_is_ready(const ContractAddress &account,
-                        bool remove_expired_txs);
+  void erase_expired_txs(AccountState &account);
+  bool account_is_ready(const ContractAddress &account);
 
   bool add_txs_helper(const SignedTransaction &tx,
                       const TransactionHash &tx_hash,

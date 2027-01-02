@@ -405,6 +405,67 @@ TEST_F(Pipeline, FailedExtensionAndDiscardReleasePeerReservations)
   EXPECT_EQ(scheduler.tx_cache_size(), 0UL);
 }
 
+TEST_F(Pipeline, ExpiryIsRelativeToTheSelectedHeight)
+{
+  ASSERT_NO_FATAL_FAILURE(record(2));
+  MempoolTestInfra server;
+  auto client = server.mempool_coord_client();
+  const auto base = client.schedcoord_get_tip()().db_tip();
+  auto &scheduler = *server.mempool_coord_rpc().scheduler();
+  std::array<BlockID, 3> ids{base.id};
+  for (size_t i = 0; i < chain_.size(); ++i) {
+    auto empty = chain_[i].input;
+    empty.transactions = {};
+    const auto peer = client.schedulercoord_validate_block(ids[i], empty)();
+    ASSERT_EQ(peer.outcome(), SchedulerValidationOK);
+    ids[i + 1] = peer.block().block_id;
+  }
+
+  fib_client_t fib(MempoolTestInfra::kAccountAddresses[0]);
+  auto txs = generate_unsigned_txs(fib, ids.size());
+  for (size_t i = 0; i < txs.size(); ++i) {
+    txs[i].tx.uniquifier.block_expiry_height = chain_[0].input.block_height + i;
+  }
+  client.schedulercoord_submit_unvetted(t_to_parallel_batch(txs)())();
+
+  // Each shorter fork can still use a transaction the longer fork skipped.
+  for (size_t count = ids.size(); count > 0; --count) {
+    const size_t i = count - 1;
+    SCOPED_TRACE(i);
+    const auto result = client.schedulercoord_propose_block(
+        ids[i], ProposalContext{.block_timepoint = 102})();
+    ASSERT_EQ(result.outcome(), SchedulerProposalOK);
+    const auto &block = result.proposed_block();
+    SignedTransactionBatch included;
+    ASSERT_TRUE(parallel_batch_to_t(block.txs, included, kNoBatchSizeLimit)());
+    ASSERT_EQ(included.size(), txs.size() - i);
+    for (size_t j = i; j < txs.size(); ++j)
+      EXPECT_EQ(included[j - i], txs[j]);
+    EXPECT_EQ(scheduler.size(), i);
+    EXPECT_TRUE(cache_matches_runqueue(scheduler, included.size()));
+    if (i > 0) {
+      client.schedulercoord_discard_block(ids[i])();
+      ASSERT_EQ(scheduler.size(), txs.size());
+      continue;
+    }
+    const ConsensusValue value{.prev_hash = sha256(base.value),
+                               .proposal_header = block.proposal.header,
+                               .proposal_txs_hash =
+                                   proposal_txs_compatibility_hash(
+                                       block.proposal.transactions)};
+    ASSERT_EQ(client.schedulercoord_commit_block(block.block_id, value)(),
+              SchedulerCommitOK);
+  }
+  EXPECT_EQ(scheduler.tx_cache_size(), 0UL);
+  for (const auto &tx : txs) {
+    const auto statuses = client.schedcoord_lookup_transaction_outcomes(
+        TransactionHashBatch{sha256(tx.tx)})();
+    ASSERT_EQ(statuses.size(), 1UL);
+    EXPECT_EQ(statuses.front().status, SchedulerTransactionSucceeded);
+    EXPECT_EQ(statuses.front().height, chain_[0].input.block_height);
+  }
+}
+
 TEST_F(Pipeline, RestartDropsOnlyUncommittedWork)
 {
   ASSERT_NO_FATAL_FAILURE(record(3));
