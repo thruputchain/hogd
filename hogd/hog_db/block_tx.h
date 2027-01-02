@@ -4,7 +4,6 @@
 
 #include <atomic>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -58,14 +57,7 @@ public:
   HogDbDAO &get_db() const { return db_; }
   BlockTXID parent() const { return parent_; }
   std::shared_ptr<HogDbDAO> view() const { return view_; }
-  // Called under RPCContext::lock_ only while closed and unpublished.
-  std::shared_ptr<const RAMDB::Layer>
-  layer(const std::scoped_lock<std::mutex> & /*guard*/)
-  {
-    if (!layer_)
-      layer_ = RAMDB::index(changeset_);
-    return layer_;
-  }
+  const std::shared_ptr<const RAMDB::Layer> &layer() const { return layer_; }
   BlockHeight get_height() const { return block_height_; }
   BlockExecutionMode mode() const { return mode_; }
   NetworkConfigParams const &params() const { return params_; }

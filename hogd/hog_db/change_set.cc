@@ -1,6 +1,7 @@
 #include "hogd/hog_db/change_set.h"
 
 #include <cstddef>
+#include <limits>
 #include <span>
 #include <utility>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/materialized_change.h"
 #include "hogd/ramdb/db_status.h"
+#include "hogd/ramdb/scalable_map.h"
 #include "x23/serialize.h"
 
 namespace hogd {
@@ -49,7 +51,7 @@ ChangeSet::put(std::span<const std::byte> key, uint8_t type,
                std::span<const std::byte> value)
 {
   auto &alloc = *alloc_;
-  auto &changes = *changes_;
+  const ScalableMap::HashedKey query(key);
 
   auto item = alloc.store_item(key, type, value);
 
@@ -62,22 +64,22 @@ ChangeSet::put(std::span<const std::byte> key, uint8_t type,
   if (compute_hash_ && is_state_item(key)) {
     auto &hash = *hash_delta_;
     hash.add(key, type, value);
-    auto old = dao_->get_ramdb().get(key);
+    auto old = dao_->get_ramdb().get(query);
     if (old.has_value()) {
       hash.remove(key, old->type, old->value);
     }
   }
 
-  changes.push_back(change);
+  stage(change, query.hash);
 }
 
 void
 ChangeSet::remove(std::span<const std::byte> key)
 {
   auto &alloc = *alloc_;
-  auto &changes = *changes_;
+  const ScalableMap::HashedKey query(key);
 
-  auto old = dao_->get_ramdb().get(key);
+  auto old = dao_->get_ramdb().get(query);
   if (!old.has_value()) {
     CHECK(old.error() == DBCode::kNotFound);
     return;
@@ -92,7 +94,20 @@ ChangeSet::remove(std::span<const std::byte> key)
   change.key_len = key.size();
   change.item = alloc.store(key);
 
-  changes.push_back(change);
+  stage(change, query.hash);
+}
+
+void
+ChangeSet::stage(const MaterializedChange &change, uint64_t hash)
+{
+  CHECK_LE(change.key_len, std::numeric_limits<uint16_t>::max());
+  CHECK_LE(change.item.size(), std::numeric_limits<uint32_t>::max());
+  changes_->push_back(change);
+  (*index_parts_)[index_shard(hash)].push_back(
+      {.hash = hash,
+       .bytes = change.item.data(),
+       .item_len = static_cast<uint32_t>(change.item.size()),
+       .key_len = static_cast<uint16_t>(change.key_len)});
 }
 
 void // NOLINTNEXTLINE(misc-include-cleaner)
