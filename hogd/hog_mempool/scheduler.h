@@ -150,7 +150,7 @@ public:
   find_tx(const TransactionHash &tx_hash)
   {
     auto [tx_value_ptr, _] = txs_by_body_.find(tx_hash);
-    if (tx_value_ptr) {
+    if (tx_value_ptr && *tx_value_ptr) {
       return std::shared_ptr<const SignedTransaction>(*tx_value_ptr,
                                                       &(*tx_value_ptr)->tx);
     }
@@ -254,14 +254,9 @@ public:
     size_t num_inserted = 0;
     for (auto it = begin; it != end; it++) {
       const TransactionHash &tx_hash = *it;
-      std::shared_ptr<TxValue> tx_value;
-      {
-        const auto [tx_value_ptr, lock] = txs_by_body_.find(tx_hash);
-        // An earlier commit may have evicted a peer's cached signing.
-        if (!tx_value_ptr)
-          continue;
-        tx_value = *tx_value_ptr;
-      }
+      const auto tx_value = release_reservation(tx_hash);
+      if (!tx_value)
+        continue;
 
       const SignedTransaction &tx = tx_value->tx;
       const ContractAddress &account = tx.tx.invocation.invoked_address;
@@ -279,7 +274,7 @@ public:
       // transaction hash.
       {
         const auto [cached_value, txs_lock] = txs_by_body_.find(tx_hash);
-        if (!cached_value)
+        if (!cached_value || !*cached_value)
           continue;
         if (!rejected_at_tip || !(*cached_value)->auth_epoch.expired()) {
           if (account_state->txs.insert({key, *cached_value}).second)
@@ -537,6 +532,7 @@ private:
                       const TransactionHash &tx_hash,
                       const SignedTransactionHash &signed_tx_hash,
                       CachedVariant on_variant);
+  std::shared_ptr<TxValue> release_reservation(const TransactionHash &hash);
   // Removes the cached tx whose body hash is [tx_hash] from [txs_by_body_] and
   // [txs_], along with every other encoding of it. The caller holds the lock of
   // the tx's account, as every cache writer does, so the entry read here is
@@ -609,6 +605,8 @@ private:
   SynchronizedMap<SignedTransactionHash, std::shared_ptr<TxValue>,
                   SipHash24Hasher>
       txs_;
+  // A peer can reserve a body before committed admission. Its slot stays
+  // empty until admission supplies a signing or we release the reservation.
   SynchronizedMap<TransactionHash, std::shared_ptr<TxValue>, SipHash24Hasher>
       txs_by_body_;
   // Per-account scheduler state, including native-token ages and the account
