@@ -11,6 +11,7 @@
 #include "hogd/base/coropoll.h"
 #include "hogd/base/rpc_server.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
+#include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
 
@@ -23,6 +24,12 @@ namespace hogd {
 class MockAuthDBRpc {
 public:
   using rpc_service = AuthDB1;
+
+  bool authdb_stage_snapshot_auth(BlockID, BlockID, KeyChangeChunk)
+  {
+    return false;
+  }
+  void authdb_discard_snapshot_auth(BlockID, BlockHeight) {}
 
   MockAuthDBRpc() = default;
 
