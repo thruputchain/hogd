@@ -1,5 +1,9 @@
 #pragma once
 
+#include <cstddef>
+#include <cstring>
+#include <memory>
+#include <span>
 #include <utility>
 
 #include "hogd/base/types.h"
@@ -12,8 +16,33 @@ namespace hogd {
 
 class BytestringLock {
 public:
-  explicit BytestringLock(Bytes bytestring) : bytestring_(std::move(bytestring))
-  {}
+  // Keeps the bytes in ctx.arena if it has one, else owns a copy of them
+  // until publish().
+  BytestringLock(const Bytes &change, const LockContext &ctx)
+  {
+    if (ctx.arena != nullptr) {
+      bytestring_ = copy_for_publication(change, ctx);
+      return;
+    }
+    auto bytestring = change.value_view();
+    if (!bytestring.empty()) {
+      owned_ = std::make_unique_for_overwrite<std::byte[]>(bytestring.size());
+      std::memcpy(owned_.get(), bytestring.data(), bytestring.size());
+    }
+    bytestring_ = {owned_.get(), bytestring.size()};
+  }
+
+  // Copies the committing change's bytes into the block's arena.
+  static std::span<const std::byte>
+  copy_for_publication(const Bytes &change, const LockContext &ctx);
+
+  // Switches to the arena copy under ItemLock's mutex, before readers stop
+  // taking it, and returns the owned copy for the caller to free.
+  std::unique_ptr<std::byte[]> publish(std::span<const std::byte> committed)
+  {
+    bytestring_ = committed;
+    return std::move(owned_);
+  }
 
   using change_type = Bytes;
 
@@ -27,7 +56,7 @@ public:
   int128_t get_storage_cost_of_committed_value(
       const StorageCostModel *cost_model) const noexcept
   {
-    return cost_model->get_bytestring_cost(bytestring_.value_view().size());
+    return cost_model->get_bytestring_cost(bytestring_.size());
   }
 
   int128_t commit_change(bool did_finalize, int128_t snapshot_cost,
@@ -44,7 +73,8 @@ public:
                                             ChangeSet &changes) const;
 
 private:
-  const Bytes bytestring_;
+  std::unique_ptr<std::byte[]> owned_;
+  std::span<const std::byte> bytestring_;
 };
 
 static_assert(item_lock<BytestringLock>);

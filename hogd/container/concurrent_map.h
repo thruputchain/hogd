@@ -186,8 +186,8 @@ enum class ValueDisposal {
   // Destroy every value.
   kDestroy,
   // Never destroy values; disposal only leaves every head nullptr. The owner
-  // guarantees no value in the map owns anything outside the map's storage.
-  // Keys must be trivially destructible.
+  // guarantees no value in the map owns anything outside the map's storage,
+  // value_arena() included. Keys must be trivially destructible.
   kSkipDestructors,
 };
 
@@ -225,7 +225,8 @@ public:
     if (value_allocator_ == nullptr) {
       return; // dispose_in_background() took the storage
     }
-    Storage storage{std::move(buckets_), std::move(value_allocator_)};
+    Storage storage{std::move(buckets_), std::move(value_allocator_),
+                    std::move(value_arena_)};
     if (cleared_) {
       recycle(std::move(storage));
       return;
@@ -374,12 +375,17 @@ public:
     for_each_parallel_destructive(std::move(f), worker_width(pool), pool);
   }
 
+  // Memory for state the map's values own. It stays valid until the map's
+  // storage is recycled, after every value is destroyed or abandoned.
+  ValueArena &value_arena() { return *value_arena_; }
+
   // Like clear(), but a background worker walks the heads and recycles the
   // storage. The map must not be used again.
   void dispose_in_background()
   {
     assert(!cleared_);
-    spawn_dispose(Storage{std::move(buckets_), std::move(value_allocator_)});
+    spawn_dispose(Storage{std::move(buckets_), std::move(value_allocator_),
+                          std::move(value_arena_)});
     cleared_ = true;
   }
 
@@ -404,16 +410,18 @@ public:
   }
 
 private:
-  // The memory behind a map: the bucket-head array and the bump allocator
-  // that owns every value bucket.
+  // The memory behind a map: the bucket-head array, the bump allocator that
+  // owns every value bucket, and the values' arena.
   struct Storage {
     bucket_array_t buckets;
     std::unique_ptr<value_allocator_t> value_allocator;
+    std::unique_ptr<ValueArena> value_arena;
   };
 
   ConcurrentMap(Storage storage, Hasher hasher)
     : buckets_(std::move(storage.buckets)),
-      value_allocator_(std::move(storage.value_allocator)), hasher_(hasher)
+      value_allocator_(std::move(storage.value_allocator)),
+      value_arena_(std::move(storage.value_arena)), hasher_(hasher)
   {}
 
   // Cleared storages are recycled through a small bounded per-map-type pool,
@@ -454,7 +462,8 @@ private:
     }
     // The vector value-initializes every head to nullptr.
     return Storage{bucket_array_t(n_buckets),
-                   std::make_unique<value_allocator_t>()};
+                   std::make_unique<value_allocator_t>(),
+                   std::make_unique<ValueArena>()};
   }
 
   // Requires all heads to be nullptr and the allocator to have been reset.
@@ -486,6 +495,7 @@ private:
   static void recycle(Storage storage) noexcept
   {
     storage.value_allocator->reset_all_regions();
+    storage.value_arena->reset_all_regions();
     release_storage(std::move(storage));
   }
 
@@ -529,6 +539,7 @@ private:
 
   bucket_array_t buckets_;
   std::unique_ptr<value_allocator_t> value_allocator_;
+  std::unique_ptr<ValueArena> value_arena_;
   Hasher hasher_;
   bool cleared_ = false;
 };

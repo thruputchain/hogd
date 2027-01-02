@@ -35,7 +35,7 @@ TEST(BytestringLockTest, BasicUsage)
   const Bytes match(byte_view(kBytestring));
   const Bytes nomatch(byte_view(kOther));
   Bytes source = match;
-  BytestringLock lock(source);
+  BytestringLock lock(source, make_dummy_context());
   source = nomatch;
 
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &match, make_dummy_context())
@@ -56,7 +56,7 @@ TEST(BytestringLockTest, BasicUsage)
 TEST(BytestringLockTest, CommitCost)
 {
   Bytes item1(byte_view(kBytestring));
-  BytestringLock lock(item1);
+  BytestringLock lock(item1, make_dummy_context());
 
   EXPECT_TRUE(lock.try_atomic_change_lock(nullptr, &item1, make_dummy_context())
                   .has_value());
