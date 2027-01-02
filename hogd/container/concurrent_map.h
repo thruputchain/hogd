@@ -374,6 +374,22 @@ public:
     for_each_parallel_destructive(std::move(f), worker_width(pool), pool);
   }
 
+  // Destroy values synchronously when they borrow from another arena.
+  // The caller must have exclusive access, including all borrowed entries.
+  void clear_inline()
+  {
+    assert(!cleared_);
+    dispose_heads(buckets_);
+    cleared_ = true;
+  }
+
+  void reset_inline()
+  {
+    clear_inline();
+    value_allocator_->reset_all_regions();
+    cleared_ = false;
+  }
+
   // With kSkipDestructors this only zeroes the heads, on the calling thread.
   void clear(WorkerPool &pool = WorkerPool::get_default_pool(),
              size_t width = 1024)

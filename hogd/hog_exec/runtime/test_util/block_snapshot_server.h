@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cerrno>
 #include <condition_variable>
 #include <cstddef>
@@ -60,6 +61,7 @@ public:
   BlockHeight open_block_height() const { return tip_block_height_ + 1; }
 
   static void db_snapshot_read_null();
+  std::atomic<size_t> snapshot_reads{0};
 
   static RPCError commit_transaction(BlockID block, TransactionID tx,
                                      NewContractBatch const &new_contracts);

@@ -7,6 +7,7 @@
 #include <expected>
 #include <format>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <utility>
 
@@ -42,6 +43,7 @@ StorageSnapshotCache::StorageSnapshotCache(
 
 StorageSnapshotCache::~StorageSnapshotCache()
 {
+  snapshot_item_cache_.clear_inline();
   release_db_tip();
 }
 
@@ -256,12 +258,8 @@ StorageSnapshotCache::load_deployed_contract_hash(ContractAddress addr)
 x23::MaybeAsync<SystemStatus<const SnapshotStorageItem *>>
 StorageSnapshotCache::try_get_snapshot_item(FrameItemKey const &key)
 {
-  {
-    // Use shared lock for read-only cache lookup
-    auto [obj, sl] = snapshot_item_cache_.find_shared(key);
-    if (obj) {
-      return SystemStatus<const SnapshotStorageItem *>{obj};
-    }
+  if (auto *item = snapshot_item_cache_.get(key)) {
+    return SystemStatus<const SnapshotStorageItem *>{item};
   }
   return load_snapshot_item(key);
 }
@@ -269,35 +267,27 @@ StorageSnapshotCache::try_get_snapshot_item(FrameItemKey const &key)
 x23::Async<SystemStatus<const SnapshotStorageItem *>>
 StorageSnapshotCache::load_snapshot_item(FrameItemKey key)
 {
-  // The one place the XDR form is needed: the database reads by it, and the
-  // item keeps it for the retrocausal-queue reads it may make later.
-  const AddressAndKey addrkey = key.to_address_and_key();
+  auto addrkey = key.to_address_and_key();
   auto db_res = co_await db_proxy_.get_snapshot_item(block_id_, addrkey);
-  if (!db_res.has_value()) {
+  if (!db_res) {
     co_return db_res.error();
   }
 
-  // Measured here, before the item is moved out of the reply.
-  const size_t item_bytes = db_res->has_value() ? x23::xdr_size(**db_res) : 0;
-
-  // Another load may have cached the key while this one was at the database.
-  // Checked under the bucket's lock, before the item is built, so that only
-  // the load that caches the item copies its bytes into the arena.
-  auto [cached, ul] = snapshot_item_cache_.find(key);
-  if (cached != nullptr) {
+  // Recheck after I/O under a short writer lock. Only the winner copies
+  // bytes into the block arena. The map publishes a fully constructed item.
+  std::scoped_lock lock(publish_locks_[key.hash() % publish_locks_.size()]);
+  if (auto *cached = snapshot_item_cache_.get(key)) {
     co_return cached;
   }
-
-  // cache both positive and negative lookups.
+  const size_t item_bytes = db_res->has_value() ? x23::xdr_size(**db_res) : 0;
   auto entry = SnapshotStorageItem::make_variant(std::move(*db_res),
                                                  addrkey.key, item_bytes_);
   if (!entry) {
     co_return entry.error();
   }
-
-  auto *out = snapshot_item_cache_.emplace(key, ul, std::move(entry).value(),
-                                           addrkey, block_id_, db_proxy_);
-  CHECK_PTR(out);
+  auto *out = snapshot_item_cache_.insert_or_get(key, std::move(entry).value(),
+                                                 std::move(addrkey), block_id_,
+                                                 db_proxy_);
   HogexecMetrics::mark_snapshot_cache_item_load(item_bytes);
   co_return out;
 }

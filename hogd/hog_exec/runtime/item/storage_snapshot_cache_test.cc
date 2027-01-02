@@ -145,6 +145,43 @@ TEST_F(StorageSnapshotCacheTest, NegativeLookupIsCachedUnderTheFrameKey)
   EXPECT_EQ(via_frame.value(), via_xdr.value());
 }
 
+TEST_F(StorageSnapshotCacheTest, ConcurrentMissesRaceAndPublishOneItem)
+{
+  auto *db = server_->impl();
+  const auto key = contract_data_addrkey(8);
+  seed_bytestring(key, "shared");
+  db->setup_stall_item(key);
+  auto first = cache_->try_get_snapshot_item(key);
+  db->wait_for_stalled_item(key);
+  auto second = cache_->try_get_snapshot_item(FrameItemKey::from(key));
+  db->release_stalled_item(key);
+  auto a = first();
+  auto b = second();
+  ASSERT_TRUE(a.has_value());
+  ASSERT_TRUE(b.has_value());
+  EXPECT_EQ(*a, *b);
+  auto hit = cache_->try_get_snapshot_item(key);
+  ASSERT_TRUE(hit.has_value());
+  ASSERT_TRUE(hit.value().has_value());
+  EXPECT_EQ(*hit.value(), *a);
+  EXPECT_EQ(db->snapshot_reads.load(), 2U);
+}
+
+TEST_F(StorageSnapshotCacheTest, FailedItemReadDoesNotPublishAbsence)
+{
+  const auto key = contract_data_addrkey(9);
+  seed_bytestring(key, "retry");
+  cache_->set_block_id(BlockID{2});
+  auto failed = cache_->try_get_snapshot_item(key)();
+  ASSERT_FALSE(failed.has_value());
+  cache_->set_block_id(BlockID{1});
+  auto retry = cache_->try_get_snapshot_item(key)();
+  ASSERT_TRUE(retry.has_value());
+  ASSERT_NE(*retry, nullptr);
+  EXPECT_EQ((*retry)->type(), ItemViewType::kBytestring);
+  EXPECT_EQ(server_->impl()->snapshot_reads.load(), 2U);
+}
+
 // Each bytestring's bytes stay valid until the cache is reset, whatever is
 // loaded after it; after a reset the cache loads them again.
 TEST_F(StorageSnapshotCacheTest, BytestringsSurviveUntilResetAndReload)
