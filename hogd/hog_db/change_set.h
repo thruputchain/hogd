@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -9,6 +11,7 @@
 #include <vector>
 
 #include "auth_rpc.hh"
+#include "hogd/base/compiler.h"
 #include "hogd/base/perthread.h"
 #include "hogd/crypto/lthash16.h"
 #include "hogd/hog_db/byte_arena.h"
@@ -73,6 +76,25 @@ public:
   LtHash16 close();
 
 private:
+  // Assign cache-line-sized groups of Bloom words to the same writer.
+  static constexpr size_t kIndexShards = 32;
+  static constexpr size_t kWordsPerLine = kCacheLineSize / sizeof(uint64_t);
+  static constexpr size_t kParallelWords = kIndexShards * kWordsPerLine;
+  static_assert(std::has_single_bit(kParallelWords));
+  static size_t index_shard(uint64_t hash)
+  {
+    return (hash / kWordsPerLine) % kIndexShards;
+  }
+  struct IndexEntry {
+    uint64_t hash;
+    const std::byte *bytes;
+    uint32_t item_len;
+    uint16_t key_len;
+  };
+  using IndexParts = std::array<std::vector<IndexEntry>, kIndexShards>;
+  PerThread<IndexParts> index_parts_;
+  void stage(const MaterializedChange &change, uint64_t hash);
+
   HogDbDAO *dao_;
   bool compute_hash_;
   PerThread<ByteArena> alloc_;

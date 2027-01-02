@@ -18,6 +18,7 @@
 #include <latch>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -277,7 +278,6 @@ TEST_P(CommitSyncBoundaryTest, DenseLayerPreservesDistinctKeysAndBaseMisses)
   h.commit_genesis(original, 1000);
   auto &base = h.ctx->get_db();
   auto changes = std::make_shared<ChangeSet>(base, /*compute_hash=*/false);
-  // Fill 170 of 256 slots, including colliding probe sequences.
   constexpr uint8_t kRows = 170;
   for (uint8_t i = 1; i <= kRows; ++i) {
     AddressAuthData row{};
@@ -317,6 +317,56 @@ TEST_P(CommitSyncBoundaryTest, DenseLayerPreservesDistinctKeysAndBaseMisses)
   auto missing = child.read_address_auth_data(make_addr(201));
   ASSERT_FALSE(missing);
   EXPECT_EQ(missing.error(), HogDbCode::kNotFound);
+}
+
+TEST_P(CommitSyncBoundaryTest, ParallelCloseIndexesPutsAndTombstones)
+{
+  CommitHarness h(GetParam());
+  auto &base = h.ctx->get_db();
+  WorkerPool pool(4);
+  for (size_t n : {8U, 9U, 1024U, 1025U, 8193U}) {
+    SCOPED_TRACE(n);
+    auto writes = std::make_shared<ChangeSet>(base, /*compute_hash=*/true);
+    auto keys = std::views::iota(size_t{0}, n);
+    auto key = [](size_t i) {
+      return make_address_key(make_address(i), Prefix::kBalance);
+    };
+    pool.for_each_parallel(
+        keys,
+        [&](size_t i) {
+          writes->put(key(i), kNNInt128, int128_to_xdr_bytes(i + 1));
+        },
+        32);
+    writes->close();
+    HogDbDAO parent(RAMDB(base.get_ramdb(), {RAMDB::index(writes, pool)}));
+
+    auto deletes = std::make_shared<ChangeSet>(parent, /*compute_hash=*/true);
+    pool.for_each_parallel(
+        keys,
+        [&](size_t i) {
+          if (i % 2 == 0)
+            deletes->remove(key(i));
+        },
+        32);
+    deletes->close();
+    HogDbDAO child(RAMDB(parent.get_ramdb(), {RAMDB::index(deletes, pool)}));
+
+    for (auto i : keys) {
+      const auto address = make_address(i);
+      const auto original = parent.read_address_balance(address);
+      ASSERT_TRUE(original);
+      EXPECT_EQ(*original, static_cast<int128_t>(i + 1));
+      const auto inherited = child.read_address_balance(address);
+      if (i % 2 == 0) {
+        ASSERT_FALSE(inherited);
+        EXPECT_EQ(inherited.error(), HogDbCode::kNotFound);
+      }
+      else {
+        ASSERT_TRUE(inherited);
+        EXPECT_EQ(*inherited, *original);
+      }
+    }
+  }
 }
 
 TEST_P(CommitSyncBoundaryTest, EmptyAndLargeLayerValuesRetainTypeAndLength)
@@ -468,6 +518,9 @@ TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
   const auto addr = make_addr(1);
   h.commit_genesis(addr, 1000);
   const auto first = h.prepare_block1(addr, 1500);
+  auto *closed = h.ctx->get_block_tx(first, /*acquire_reference=*/false);
+  ASSERT_NE(closed, nullptr);
+  ASSERT_TRUE(closed->get().layer());
   const auto mode = BlockExecutionMode::kBlockExecutionModeProposal;
   const auto ok = DbSchedResult::DbSchedResultOK;
   ASSERT_EQ(h.sched->dbsched_create_snapshot(100, 110, mode)(), ok);

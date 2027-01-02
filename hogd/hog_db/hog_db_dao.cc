@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -56,8 +57,8 @@ namespace hogd {
 struct RAMDB::Layer {
   // apply() consumes the per-thread vectors. The slots borrow arena bytes.
   std::shared_ptr<ChangeSet> owner;
-  std::vector<Slot> slots;
   std::vector<uint64_t> filter;
+  std::array<std::vector<Slot>, ChangeSet::kIndexShards> shards;
 
   // Both Bloom bits share a word. A positive still requires a full key
   // comparison, including for tombstones.
@@ -71,59 +72,83 @@ struct RAMDB::Layer {
     return hash & (filter.size() - 1);
   }
 
-  // Probe by the low bits and compare high bits before touching the key.
-  size_t probe(uint64_t hash, std::span<const std::byte> key) const
+  // Skip the bits that select the shard when probing within it.
+  static size_t first_slot(uint64_t hash, size_t mask)
+  {
+    return (hash / ChangeSet::kParallelWords) & mask;
+  }
+
+  static size_t probe(const std::vector<Slot> &slots, uint64_t hash,
+                      std::span<const std::byte> key)
   {
     const auto mask = slots.size() - 1;
-    size_t i = hash & mask;
+    size_t i = first_slot(hash, mask);
     while (slots[i].bytes != nullptr) {
-      if (slots[i].tag == hash >> 48 && slots[i].key() == key) {
+      if (slots[i].tag == hash >> 48 && slots[i].key() == key)
         break;
-      }
       i = (i + 1) & mask;
     }
     return i;
   }
+
+  void build(size_t shard, const std::vector<ChangeSet::IndexParts> &parts)
+  {
+    auto &slots = shards[shard];
+    size_t count = 0;
+    for (const auto &part : parts)
+      count += part[shard].size();
+    slots.resize(std::bit_ceil(count + (count / 2) + 1));
+    for (const auto &part : parts) {
+      const auto &rows = part[shard];
+      constexpr size_t kBatch = 16;
+      for (size_t begin = 0; begin < rows.size(); begin += kBatch) {
+        const auto batch =
+            std::span(rows).subspan(begin,
+                                    std::min(kBatch, rows.size() - begin));
+        for (const auto &row : batch)
+          prefetch(&slots[first_slot(row.hash, slots.size() - 1)]);
+        for (const auto &row : batch) {
+          filter[filter_index(row.hash)] |= filter_bits(row.hash);
+          auto &slot = slots[probe(slots, row.hash, {row.bytes, row.key_len})];
+          CHECK(slot.bytes == nullptr);
+          slot = {.bytes = row.bytes,
+                  .item_len = row.item_len,
+                  .key_len = row.key_len,
+                  .tag = static_cast<uint16_t>(row.hash >> 48)};
+        }
+      }
+    }
+  }
 };
 
 std::shared_ptr<const RAMDB::Layer>
-RAMDB::index(std::shared_ptr<ChangeSet> changes)
+RAMDB::index(std::shared_ptr<ChangeSet> changes, WorkerPool &pool)
 {
   auto layer = std::make_shared<Layer>();
-  auto lock = changes->changes_.lock_threads();
+  std::vector<ChangeSet::IndexParts> parts;
   size_t count = 0;
-  changes->changes_.for_each(lock,
-                             [&](const auto &part) { count += part.size(); });
+  {
+    auto lock = changes->index_parts_.lock_threads();
+    changes->index_parts_.for_each(lock, [&](auto &part) {
+      for (const auto &rows : part)
+        count += rows.size();
+      parts.push_back(std::move(part));
+    });
+  }
 
   CHECK_LE(count, std::numeric_limits<uint32_t>::max());
-  // At least eight bits per row, with a single word for an empty layer.
+  // At least eight bits per staged row and one word for an empty layer.
   layer->filter.resize(std::bit_ceil((count + 7) / 8));
-  // Leave at least a third of the table empty for short, terminating probes.
-  layer->slots.resize(std::bit_ceil(count + (count / 2) + 1));
-  changes->changes_.for_each(lock, [&](const auto &part) {
-    constexpr size_t kBatch = 16;
-    std::array<uint64_t, kBatch> hashes{};
-    for (size_t begin = 0; begin < part.size(); begin += kBatch) {
-      const size_t n = std::min(kBatch, part.size() - begin);
-      for (size_t i = 0; i < n; ++i) {
-        hashes[i] = ScalableMap::HashedKey(part[begin + i].key()).hash;
-        prefetch(&layer->slots[hashes[i] & (layer->slots.size() - 1)]);
-      }
-      for (size_t i = 0; i < n; ++i) {
-        const auto &row = part[begin + i];
-        const auto hash = hashes[i];
-        layer->filter[layer->filter_index(hash)] |= Layer::filter_bits(hash);
-        auto &slot = layer->slots[layer->probe(hash, row.key())];
-        CHECK(slot.bytes == nullptr);
-        CHECK_LE(row.key_len, std::numeric_limits<uint16_t>::max());
-        CHECK_LE(row.item.size(), std::numeric_limits<uint32_t>::max());
-        slot = {.bytes = row.item.data(),
-                .item_len = static_cast<uint32_t>(row.item.size()),
-                .key_len = static_cast<uint16_t>(row.key_len),
-                .tag = static_cast<uint16_t>(hash >> 48)};
-      }
-    }
-  });
+  auto shards = std::views::iota(size_t{0}, ChangeSet::kIndexShards);
+  auto build = [&](size_t shard) { layer->build(shard, parts); };
+  // Small filters can map different shards to the same word.
+  if (layer->filter.size() < ChangeSet::kParallelWords ||
+      pool.worker_count() == 1) {
+    std::ranges::for_each(shards, build);
+  }
+  else {
+    pool.for_each_parallel(shards, build, 1);
+  }
   layer->owner = std::move(changes);
   return layer;
 }
@@ -136,7 +161,8 @@ RAMDB::lookup(ScalableMap::HashedKey query) const
   for (const auto &layer : layers_) {
     if ((layer->filter[layer->filter_index(hash)] & bits) != bits)
       continue;
-    const auto &slot = layer->slots[layer->probe(hash, key)];
+    const auto &slots = layer->shards[ChangeSet::index_shard(hash)];
+    const auto &slot = slots[Layer::probe(slots, hash, key)];
     if (slot.bytes != nullptr)
       return LayerHit{.row = &slot, .owner = &layer};
   }

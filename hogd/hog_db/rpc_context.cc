@@ -229,7 +229,7 @@ RPCContext::closed_view(BlockTXID bid)
 }
 
 std::optional<RPCContext::ClosedView>
-RPCContext::closed_view_locked(const std::scoped_lock<std::mutex> &guard,
+RPCContext::closed_view_locked(const std::scoped_lock<std::mutex> & /*guard*/,
                                BlockTXID bid)
 {
   RAMDB::Layers layers;
@@ -244,7 +244,7 @@ RPCContext::closed_view_locked(const std::scoped_lock<std::mutex> &guard,
     auto &tx = it->second.get();
     if (layers.empty())
       height = tx.get_height();
-    layers.push_back(tx.layer(guard));
+    layers.push_back(tx.layer());
     bid = tx.parent();
   }
   if (layers.empty())

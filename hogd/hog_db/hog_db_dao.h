@@ -74,7 +74,10 @@ public:
   // fallback for keys untouched by any uncommitted ancestor.
   struct Layer;
   using Layers = std::vector<std::shared_ptr<const Layer>>;
-  static std::shared_ptr<const Layer> index(std::shared_ptr<ChangeSet> changes);
+  // Consumes the scratch entries staged alongside the writes.
+  static std::shared_ptr<const Layer>
+  index(std::shared_ptr<ChangeSet> changes,
+        WorkerPool &pool = WorkerPool::get_default_pool());
   RAMDB(RAMDB &base, Layers layers) : base_(&base), layers_(std::move(layers))
   {
     // Keep a single search order even when a caller layers over a view.
@@ -276,8 +279,15 @@ public:
 
   HogDbStatus<DBItem> get(std::span<const std::byte> key)
   {
+    if (auto *rust = rust_db())
+      return rust->get(key);
+    return get(ScalableMap::HashedKey(key));
+  }
+
+  HogDbStatus<DBItem> get(ScalableMap::HashedKey query)
+  {
     return read<DBItem>(
-        key, [](auto &db, const auto &query) { return db.get(query); },
+        query, [](auto &db, const auto &query) { return db.get(query); },
         [](const LayerHit &hit) {
           return DBItem{.type = hit.row->type(), .value = hit.pin()};
         });
@@ -503,16 +513,24 @@ private:
   {
     if (!base_)
       return dispatch_status([&](auto &db) { return backend(db, key); });
-    const ScalableMap::HashedKey query(key);
-    const auto hit = lookup(query);
-    if (!hit) {
-      if (auto *rust = base_->rust_db())
-        return backend(*rust, key);
-      return backend(base_->cpp_db(), query).transform_error(to_hog_db_error);
+    return read<T>(ScalableMap::HashedKey(key), backend, overlay);
+  }
+
+  template<typename T, typename Backend, typename Overlay>
+  HogDbStatus<T> read(ScalableMap::HashedKey query, Backend backend,
+                      Overlay overlay)
+  {
+    if (base_) {
+      if (const auto hit = lookup(query)) {
+        if (hit->row->removed())
+          return HogDbError(HogDbCode::kNotFound);
+        return overlay(*hit);
+      }
     }
-    if (hit->row->removed())
-      return HogDbError(HogDbCode::kNotFound);
-    return overlay(*hit);
+    auto &db = base_ ? *base_ : *this;
+    if (auto *rust = db.rust_db())
+      return backend(*rust, query.key);
+    return backend(db.cpp_db(), query).transform_error(to_hog_db_error);
   }
 };
 
