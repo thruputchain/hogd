@@ -45,6 +45,7 @@
 #include "hogd/hog_db/invariant_native_token_age.h"
 #include "hogd/hog_db/invariant_native_token_conservation.h"
 #include "hogd/hog_db/invariant_shard_ownership.h"
+#include "hogd/hog_db/materialized_change.h"
 #include "hogd/hog_db/rust_ramdb.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/ramdb/db.h"
@@ -74,7 +75,13 @@ public:
   using Layers = std::vector<std::shared_ptr<const Layer>>;
   static std::shared_ptr<const Layer> index(std::shared_ptr<ChangeSet> changes);
   RAMDB(RAMDB &base, Layers layers) : base_(&base), layers_(std::move(layers))
-  {}
+  {
+    // Keep a single search order even when a caller layers over a view.
+    if (base.base_) {
+      layers_.insert(layers_.end(), base.layers_.begin(), base.layers_.end());
+      base_ = base.base_;
+    }
+  }
   RAMDB() = default;
   explicit RAMDB(std::unique_ptr<Database> db) : engine_(std::move(db))
   {
@@ -268,62 +275,51 @@ public:
 
   HogDbStatus<DBItem> get(std::span<const std::byte> key)
   {
-    if (base_) {
-      return lookup(key);
-    }
-    return dispatch_status([&](auto &db) { return db.get(key); });
+    return read<DBItem>(
+        key, [&](auto &db) { return db.get(key); },
+        [](const LayerHit &hit) {
+          return DBItem{.type = hit.row->type, .value = hit.pin()};
+        });
   }
 
   HogDbStatus<void> get_if_type(std::span<const std::byte> key, uint8_t type,
                                 std::span<std::byte> val_out)
   {
-    if (base_) {
-      auto item = get_if_type(key, type);
-      if (!item)
-        return item.error();
-      if (item->size() != val_out.size())
-        return HogDbError(HogDbCode::kTypeMismatch);
-      std::ranges::copy(*item, val_out.begin());
-      return {};
-    }
-    return dispatch_status(
-        [&](auto &db) { return db.get_if_type(key, type, val_out); });
+    return read<void>(
+        key, [&](auto &db) { return db.get_if_type(key, type, val_out); },
+        [&](const LayerHit &hit) -> HogDbStatus<void> {
+          const auto value = hit.row->value();
+          if (hit.row->type != type || value.size() != val_out.size())
+            return HogDbError(HogDbCode::kTypeMismatch);
+          std::ranges::copy(value, val_out.begin());
+          return {};
+        });
   }
 
   HogDbStatus<OwningSpan<const std::byte>>
   get_if_type(std::span<const std::byte> key, uint8_t type)
   {
-    if (base_) {
-      auto item = lookup(key);
-      if (!item)
-        return item.error();
-      if (item->type != type)
-        return HogDbError(HogDbCode::kTypeMismatch);
-      return std::move(item->value);
-    }
-    return dispatch_status([&](auto &db) { return db.get_if_type(key, type); });
+    return read<OwningSpan<const std::byte>>(
+        key, [&](auto &db) { return db.get_if_type(key, type); },
+        [&](const LayerHit &hit) -> HogDbStatus<OwningSpan<const std::byte>> {
+          if (hit.row->type != type)
+            return HogDbError(HogDbCode::kTypeMismatch);
+          return hit.pin();
+        });
   }
 
   HogDbStatus<size_t> get_size(std::span<const std::byte> key)
   {
-    if (base_) {
-      auto item = lookup(key);
-      if (!item)
-        return item.error();
-      return item->value.size();
-    }
-    return dispatch_status([&](auto &db) { return db.get_size(key); });
+    return read<size_t>(
+        key, [&](auto &db) { return db.get_size(key); },
+        [](const LayerHit &hit) { return hit.row->value().size(); });
   }
 
   HogDbStatus<uint8_t> get_type(std::span<const std::byte> key)
   {
-    if (base_) {
-      auto item = lookup(key);
-      if (!item)
-        return item.error();
-      return item->type;
-    }
-    return dispatch_status([&](auto &db) { return db.get_type(key); });
+    return read<uint8_t>(
+        key, [&](auto &db) { return db.get_type(key); },
+        [](const LayerHit &hit) { return hit.row->type; });
   }
 
   HogDbStatus<void> put(std::span<const std::byte> key, uint8_t type,
@@ -462,7 +458,34 @@ private:
   SyncHookForTest sync_hook_;
   RAMDB *base_ = nullptr;
   Layers layers_;
-  HogDbStatus<DBItem> lookup(std::span<const std::byte> key);
+
+  // The caller owns the view during a read. Only a span escaping that
+  // read needs to keep a reference to the layer.
+  struct LayerHit {
+    const MaterializedChange *row;
+    const std::shared_ptr<const Layer> *owner;
+    OwningSpan<const std::byte> pin() const
+    {
+      return OwningSpan<const std::byte>(row->value(), [keep = *owner] {});
+    }
+  };
+  std::optional<LayerHit> lookup(std::span<const std::byte> key) const;
+
+  // Preserve each backend's typed, size-only and fixed-buffer fast paths.
+  // A tombstone shadows the backend even for metadata reads.
+  template<typename T, typename Backend, typename Overlay>
+  HogDbStatus<T> read(std::span<const std::byte> key, Backend backend,
+                      Overlay overlay)
+  {
+    if (!base_)
+      return dispatch_status(backend);
+    const auto hit = lookup(key);
+    if (!hit)
+      return base_->dispatch_status(backend);
+    if (hit->row->op == MaterializedChange::Op::kRemove)
+      return HogDbError(HogDbCode::kNotFound);
+    return overlay(*hit);
+  }
 };
 
 // Prefix is a prefix appended to each key to form an overall key that
