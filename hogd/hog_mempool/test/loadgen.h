@@ -2,8 +2,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <format>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -158,7 +160,7 @@ public:
     info("Done initializing experiment. Now running.");
   }
 
-  x23::Detached run(bool print_stats)
+  x23::Detached run(bool print_stats, size_t lookahead = 0)
   {
     DbTip db_tip = init_block_db_tip_;
 
@@ -174,21 +176,28 @@ public:
     co_await sched_coord_client_.schedulercoord_submit_vetted(kValidatorId,
                                                               txs);
 
+    struct Pending {
+      BlockID id;
+      ConsensusValue value;
+      size_t transactions;
+    };
+    std::deque<Pending> pending;
+    SchedulerCoord1::try_client committing{sched_coord_client_.__send_call};
     size_t block_iteration_count = 0;
-    while (!shutdown_flag_.load(std::memory_order_acquire)) {
-      block_iteration_count++;
+    std::optional<x23::Async<SchedulerProposalResult>> propose_handle;
+    propose_handle.emplace(
+        sched_coord_client_.schedulercoord_propose_block(db_tip.id,
+                                                         ProposalContext{}));
+    while (propose_handle) {
       const std::chrono::steady_clock::time_point block_start =
           std::chrono::steady_clock::now();
-
-      x23::Async<SchedulerProposalResult> propose_handle =
-          sched_coord_client_.schedulercoord_propose_block(db_tip.id,
-                                                           ProposalContext{});
 
       txs = co_await loadgen_client_.get_transactions(kLoadgenTxBatchSize);
       x23::Async<void> submit_vetted_handle =
           sched_coord_client_.schedulercoord_submit_vetted(kValidatorId, txs);
 
-      SchedulerProposalResult res_propose = co_await propose_handle;
+      SchedulerProposalResult res_propose = co_await *propose_handle;
+      propose_handle.reset();
       CHECK_EQ(res_propose.outcome(),
                SchedulerProposalOutcome::SchedulerProposalOK);
       const SchedulerProposedBlock &proposed = res_propose.proposed_block();
@@ -197,28 +206,40 @@ public:
       value.proposal_header = proposed.proposal.header;
       value.proposal_txs_hash =
           proposal_txs_compatibility_hash(proposed.proposal.transactions);
-      x23::Async<SchedulerCommitOutcome> commit_handle =
-          sched_coord_client_.schedulercoord_commit_block(proposed.block_id,
-                                                          value);
-
-      co_await submit_vetted_handle;
-
-      ElapsedTimer timer;
-      CHECK_EQ(co_await commit_handle,
-               SchedulerCommitOutcome::SchedulerCommitOK);
-      info("commit handle took {} seconds", timer.elapsed());
-
-      size_t num_txs = 0;
       {
         SignedTransactionBatch proposed_txs;
         CHECK(co_await parallel_batch_to_t(proposed.txs, proposed_txs,
                                            kNoBatchSizeLimit));
-        num_txs = proposed_txs.size();
+        pending.push_back({proposed.block_id, value, proposed_txs.size()});
       }
+      db_tip = {.id = proposed.block_id, .value = std::move(value)};
+      co_await submit_vetted_handle;
 
-      db_tip = {.id = proposed.block_id,
-                .storage_long_hash = {},
-                .value = std::move(value)};
+      // Fill through N+K before asking to commit N. Once full, overlap
+      // refilling the tail with the single outstanding commit.
+      const bool more = !shutdown_flag_.load(std::memory_order_acquire);
+      if (more && pending.size() <= lookahead) {
+        propose_handle.emplace(sched_coord_client_.schedulercoord_propose_block(
+            db_tip.id, ProposalContext{}));
+        continue;
+      }
+      auto commit_handle =
+          committing.schedulercoord_commit_block(pending.front().id,
+                                                 pending.front().value);
+      if (more) {
+        propose_handle.emplace(sched_coord_client_.schedulercoord_propose_block(
+            db_tip.id, ProposalContext{}));
+      }
+      ElapsedTimer timer;
+      auto committed = co_await commit_handle;
+      CHECK(committed.has_value());
+      CHECK_EQ(*committed, SchedulerCommitOutcome::SchedulerCommitOK);
+      info("committed height {} with {} speculative successors in {} seconds",
+           pending.front().value.proposal_header.block_height,
+           pending.size() - 1, timer.elapsed());
+      const size_t num_txs = pending.front().transactions;
+      pending.pop_front();
+      block_iteration_count++;
 
       if (print_stats && block_iteration_count > kIgnoreFirstNBlocks) {
         // Compute and print the throughputs.
@@ -257,6 +278,13 @@ public:
         start = std::chrono::steady_clock::now();
         total_transactions_nominated = 0;
       }
+    }
+    for (const auto &block : pending) {
+      auto result =
+          co_await committing.schedulercoord_commit_block(block.id,
+                                                          block.value);
+      CHECK(result.has_value());
+      CHECK_EQ(*result, SchedulerCommitOutcome::SchedulerCommitOK);
     }
   }
 

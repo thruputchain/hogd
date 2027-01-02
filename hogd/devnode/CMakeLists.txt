@@ -1,6 +1,8 @@
+add_library(block_driver block_driver.cc)
+target_link_libraries(block_driver base crypto protocol)
+
 add_library(
   hog_devnode
-  block_driver.cc
   bootstrap_accounts.cc
   bootstrap_manifest.cc
   hog_devnode_node.cc
@@ -11,6 +13,7 @@ add_library(
 )
 target_link_libraries(
   hog_devnode
+  block_driver
   hog_auth
   base
   contract_loader

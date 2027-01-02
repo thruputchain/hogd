@@ -13,12 +13,16 @@
 #include <functional>
 #include <ios>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "auth_rpc.hh"
@@ -141,6 +145,10 @@ SchedulerValidationOutcome
 combine_batch_outcomes(SchedulerValidationOutcome a,
                        SchedulerValidationOutcome b)
 {
+  if (a == SchedulerValidationOutcome::SchedulerValidationDbFailed ||
+      b == SchedulerValidationOutcome::SchedulerValidationDbFailed) {
+    return SchedulerValidationOutcome::SchedulerValidationDbFailed;
+  }
   if (a == SchedulerValidationOutcome::SchedulerValidationExecutorFailed ||
       b == SchedulerValidationOutcome::SchedulerValidationExecutorFailed) {
     return SchedulerValidationOutcome::SchedulerValidationExecutorFailed;
@@ -336,13 +344,22 @@ MempoolCoordinatorRpc::submit_unvetted_with_outcomes(
 
 namespace {
 
-// Verifies [part] at [height] in one auth call over [client], writing its
-// results to [results] from index [start].
+// Each call writes one disjoint slice. Failed RPCs leave it at kAuthInternal.
 x23::Async<void>
-verify_auth_rpc(auth_sched_client_t &client, BlockHeight height,
+verify_auth_rpc(auth_sched_client_t &client,
+                std::variant<BlockHeight, SnapshotAuthParent> parent,
                 x23::span<const SignedTransaction> part,
                 AuthErrorCodeBatch &results, size_t start)
 {
+  if (const auto *id = std::get_if<SnapshotAuthParent>(&parent)) {
+    AuthMempool1::try_client auth{client.__send_call};
+    auto verified =
+        co_await auth.authmempool_verify_snapshot_transactions(*id, part);
+    if (verified && verified->size() == part.size())
+      std::ranges::copy(*verified, results.begin() + start);
+    co_return;
+  }
+  const auto height = std::get<BlockHeight>(parent);
   const AuthErrorCodeBatch verified =
       co_await client.authmempool_verify_transactions(height, part);
   CHECK_EQ(verified.size(), part.size());
@@ -352,8 +369,9 @@ verify_auth_rpc(auth_sched_client_t &client, BlockHeight height,
 } // namespace
 
 x23::Async<AuthErrorCodeBatch>
-MempoolCoordinatorRpc::verify_in_auth_rpcs(BlockHeight height,
-                                           const SignedTransactionBatch &txs)
+MempoolCoordinatorRpc::verify_in_auth_rpcs(
+    std::variant<BlockHeight, SnapshotAuthParent> parent,
+    const SignedTransactionBatch &txs)
 {
   // Every call writes its slots; a slot left unwritten fails closed.
   AuthErrorCodeBatch results;
@@ -365,7 +383,7 @@ MempoolCoordinatorRpc::verify_in_auth_rpcs(BlockHeight height,
     const size_t start = r * kAuthRpcTxs;
     const size_t end = std::min(start + kAuthRpcTxs, txs.size());
     calls.push_back(
-        verify_auth_rpc(*auth_clients_[r % auth_clients_.size()], height,
+        verify_auth_rpc(*auth_clients_[r % auth_clients_.size()], parent,
                         x23::span<const SignedTransaction>(txs.data() + start,
                                                            end - start),
                         results, start));
@@ -888,12 +906,14 @@ MempoolCoordinatorRpc::eventsched_abandon_block(BlockID block_id)
 }
 
 x23::Async<DbBlockResult>
-MempoolCoordinatorRpc::close_snapshot(BlockID block_id)
+MempoolCoordinatorRpc::close_snapshot(PendingBlock &block)
 {
-  // TODO(geoff): forward the root hash of the event block back to the block
-  // header
-  // TODO(geoff): consider whether this should be called from commit instead
-  return db_sched_client_->dbsched_close_snapshot(block_id);
+  DbSched1::try_client db{db_sched_client_->__send_call};
+  auto result = co_await db.dbsched_close_snapshot_with_auth(block.block_id);
+  if (!result)
+    co_return DbBlockResult(DbSchedResult::DbSchedResultError);
+  block.auth_writes = std::move(result->accounts);
+  co_return std::move(result->closed);
 }
 
 x23::Async<RPCError>
@@ -1136,7 +1156,7 @@ MempoolCoordinatorRpc::add_initialize_block_nodes(
   nodes.create_snapshot = dag.async<DbSchedResult>(
       "create proposal snapshot", deps, [&]() -> x23::Async<DbSchedResult> {
         const DbSchedResult result = co_await create_snapshot(
-            /*prev_block_id=*/last_committed_block_.id, cache.block_id,
+            cache.parent_id, cache.block_id,
             BlockExecutionMode::kBlockExecutionModeProposal);
         if (result == DbSchedResult::DbSchedResultOK) {
           snapshot_cleanup.arm();
@@ -1160,7 +1180,8 @@ MempoolCoordinatorRpc::add_initialize_block_nodes(
   nodes.open_proposal_blocks.reserve(one_client_per_executor().size());
   for (size_t i = 0; i < one_client_per_executor().size(); i++) {
     nodes.open_proposal_blocks.push_back(dag.async<ExecResult>(
-        "open executor proposal block", dag.after(nodes.open_event),
+        "open executor proposal block",
+        dag.after(nodes.open_event, nodes.create_snapshot),
         [&, i]() -> x23::Async<ExecResult> {
           const ExecResult result =
               co_await open_proposal_block(cache.block_id,
@@ -1204,6 +1225,78 @@ MempoolCoordinatorRpc::add_initialize_block_nodes(
   return nodes;
 }
 
+// Only send transactions affected by a speculative or committed key change.
+x23::Async<bool>
+MempoolCoordinatorRpc::check_parent_auth(PendingBlock &cache,
+                                         const std::vector<size_t> &positions)
+{
+  SignedTransactionBatch committed;
+  SignedTransactionBatch speculative;
+  for (auto i : positions) {
+    const auto &tx = cache.txs[i];
+    if (pending_auth_.changed_accounts.contains(
+            tx.tx.invocation.invoked_address)) {
+      speculative.push_back(tx);
+    }
+    else {
+      committed.push_back(tx);
+    }
+  }
+  AuthErrorCodeBatch pending_results;
+  AuthErrorCodeBatch committed_results;
+  if (!speculative.empty()) {
+    const SnapshotAuthParent parent{
+        .tip = last_committed_block_.id,
+        .parent = cache.parent_id,
+        .tip_height = last_committed_block_.value.proposal_header.block_height};
+    pending_results = co_await verify_in_auth_rpcs(parent, speculative);
+  }
+  if (!committed.empty()) {
+    committed_results =
+        co_await verify_in_auth_rpcs(scheduler_->current_block(), committed);
+  }
+
+  std::vector<size_t> rejected;
+  size_t pi = 0, ci = 0;
+  for (auto i : positions) {
+    const auto &address = cache.txs[i].tx.invocation.invoked_address;
+    const bool changed = pending_auth_.changed_accounts.contains(address);
+    const auto result =
+        changed ? pending_results[pi++] : committed_results[ci++];
+    if (result == AuthErrorCode::kAuthFailed) {
+      rejected.push_back(i);
+    }
+    else if (result != AuthErrorCode::kAuthSuccess) {
+      co_return false;
+    }
+    else if (!changed) {
+      scheduler_->confirm_committed_auth(address, cache.signed_tx_hashes[i]);
+    }
+  }
+  if (rejected.empty())
+    co_return true;
+
+  // Hold branch-local rejects out of later scheduling chunks. Discarding
+  // the parent can make them eligible again.
+  size_t write = rejected.front();
+  auto next = rejected.begin();
+  for (size_t i = write; i < cache.txs.size(); ++i) {
+    if (next != rejected.end() && *next == i) {
+      cache.deferred.push_back(cache.tx_hashes[i]);
+      ++next;
+      continue;
+    }
+    cache.txs[write] = std::move(cache.txs[i]);
+    cache.tx_hashes[write] = cache.tx_hashes[i];
+    cache.signed_tx_hashes[write] = cache.signed_tx_hashes[i];
+    ++write;
+  }
+  cache.txs.resize(write);
+  cache.tx_hashes.resize(write);
+  cache.signed_tx_hashes.resize(write);
+  co_return true;
+}
+
 MempoolCoordinatorRpc::ScheduleNodes
 MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
                                           x23::DagDeps scheduling_deps,
@@ -1228,7 +1321,6 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
   };
 
   struct ScheduleState {
-    x23::Vec<size_t> handle_end_indices;
     x23::Vec<ScheduledChunk> scheduled_chunks;
     x23::Vec<SummarizedChunk> summarized_chunks;
     x23::Vec<x23::XdrVec<TransactionHash>> txset_hash_chunks;
@@ -1238,7 +1330,6 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
     bool stopped{false};
   };
   auto state = std::make_shared<ScheduleState>();
-  state->handle_end_indices.reserve(kNumSchedulerIterations);
   state->scheduled_chunks.resize(kNumSchedulerIterations, {});
   state->summarized_chunks.resize(kNumSchedulerIterations, {});
   state->txset_hash_chunks.resize(kNumSchedulerIterations, {});
@@ -1251,6 +1342,9 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
       "rollback scheduler nomination", [&, state]() -> x23::Async<void> {
         scheduler_->reenqueue_txs(cache.tx_hashes.begin(),
                                   cache.tx_hashes.end());
+        scheduler_->reenqueue_txs(cache.deferred.begin(), cache.deferred.end(),
+                                  /*rejected_at_tip=*/cache.parent_id ==
+                                      last_committed_block_.id);
         {
           InstrumentedCoroGuard scheduler_guard(
               MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
@@ -1292,20 +1386,26 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
             co_await scheduler_guard(scheduler_->global_lock_);
             scheduler_->schedule(kMaxBlockSize / kNumSchedulerIterations,
                                  cache.tx_hashes, cache.signed_tx_hashes,
-                                 cache.txs);
+                                 cache.txs, &pending_auth_);
           }
           const size_t start = state->num_scheduled;
-          const size_t end = cache.tx_hashes.size();
-          if (end == start) {
+          if (cache.tx_hashes.size() == start) {
             state->stopped = true;
             co_return;
           }
+          if (!pending_auth_.positions.empty() &&
+              !(co_await check_parent_auth(cache, pending_auth_.positions))) {
+            dag.fail(x23::DagFailureKind::Cancelled, "parent auth lookup");
+            co_return;
+          }
+          const size_t end = cache.tx_hashes.size();
+          if (end == start)
+            co_return;
           state->scheduled_chunks[i] = ScheduledChunk{
               .start = start,
               .end = end,
               .active = true,
           };
-          state->handle_end_indices.push_back(end);
           state->num_scheduled = end;
         });
     nodes.schedule_chunks.push_back(schedule_node);
@@ -1361,7 +1461,7 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
             // so [tx_write_idx] tracks where to overwrite
             // successful txs to in [cache.txs].
             for (size_t tx_idx = state->num_tx_outcomes_processed;
-                 tx_idx < state->handle_end_indices[i]; tx_idx++) {
+                 tx_idx < state->scheduled_chunks[i].end; tx_idx++) {
               if (tx_succeeded(cache.statuses[tx_idx])) {
                 const TransactionHash &tx_hash = cache.tx_hashes[tx_idx];
                 cache.result_tx_hashes.push_back(tx_hash);
@@ -1378,7 +1478,7 @@ MempoolCoordinatorRpc::add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
                 cache.failed_tx_results.push_back(cache.statuses[tx_idx]);
               }
             }
-            state->num_tx_outcomes_processed = state->handle_end_indices[i];
+            state->num_tx_outcomes_processed = state->scheduled_chunks[i].end;
             state->summarized_chunks[i] = SummarizedChunk{
                 .start = result_start,
                 .end = cache.result_tx_hashes.size(),
@@ -1549,12 +1649,14 @@ MempoolCoordinatorRpc::add_finish_nominating_block_nodes(
   nodes.finish_executors =
       add_finish_all_executors_nodes(dag, cache, proposal_deps,
                                      executor_cleanups);
-  nodes.close_snapshot =
-      dag.async<DbBlockResult>("close proposal snapshot", proposal_deps,
-                               [&]() -> x23::Async<DbBlockResult> {
-                                 co_return co_await close_snapshot(
-                                     cache.block_id);
-                               });
+  nodes.close_snapshot = dag.async<DbBlockResult>(
+      "close proposal snapshot", proposal_deps,
+      [&]() -> x23::Async<DbBlockResult> {
+        auto result = co_await close_snapshot(cache);
+        if (result.result() != DbSchedResult::DbSchedResultOK)
+          dag.fail(x23::DagFailureKind::Cancelled, "close proposal snapshot");
+        co_return result;
+      });
   nodes.proposal_txs_hash = dag.cpu<ProposalTxsHash>(
       "compute proposal txs hash", proposal_txs_deps, [&cache] {
         return proposal_txs_compatibility_hash(
@@ -1622,19 +1724,52 @@ MempoolCoordinatorRpc::abandon_block(const PendingBlock &cache)
 }
 
 x23::Async<MempoolCoordinatorRpc::JointCommitResult>
-MempoolCoordinatorRpc::commit_block(const PendingBlock &cache)
+MempoolCoordinatorRpc::commit_block(BlockID block_id,
+                                    const ConsensusValue &value)
 {
   JointCommitResult result;
   auto commit_db = [&]() -> x23::Async<void> {
-    result.db = co_await commit_snapshot(cache.block_id, cache.db_tip.value);
+    result.db = co_await commit_snapshot(block_id, value);
   };
   auto commit_event = [&]() -> x23::Async<void> {
-    result.event_commit =
-        co_await eventsched_commit_block(cache.block_id, cache.db_tip.value);
+    result.event_commit = co_await eventsched_commit_block(block_id, value);
   };
   std::array<x23::Async<void>, 2> commits{commit_db(), commit_event()};
   co_await AsyncJoin::all(commits);
   co_return result;
+}
+
+// Descendant first, excluding the ancestor. A gap or a different branch
+// returns an empty path.
+x23::Async<std::vector<MempoolCoordinatorRpc::PendingBlock *>>
+MempoolCoordinatorRpc::pending_path(BlockID id, BlockID ancestor)
+{
+  x23::CoroGuard guard;
+  co_await guard(pending_blocks_lock_);
+  std::vector<PendingBlock *> path;
+  while (id != ancestor) {
+    auto it = pending_blocks_.find(id);
+    if (it == pending_blocks_.end())
+      co_return std::vector<PendingBlock *>{};
+    path.push_back(&it->second);
+    id = it->second.parent_id;
+  }
+  co_return path;
+}
+
+std::vector<BlockID>
+MempoolCoordinatorRpc::pending_subtree(BlockID root) const
+{
+  std::unordered_multimap<BlockID, BlockID> children;
+  for (const auto &[id, block] : pending_blocks_)
+    children.emplace(block.parent_id, id);
+  std::vector<BlockID> subtree{root};
+  for (size_t i = 0; i < subtree.size(); ++i) {
+    auto [it, end] = children.equal_range(subtree[i]);
+    for (; it != end; ++it)
+      subtree.push_back(it->second);
+  }
+  return subtree;
 }
 
 x23::Async<SchedulerProposalResult>
@@ -1661,58 +1796,77 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
   x23::CoroGuard cg;
   co_await cg(nominated_block_cache_lock_);
 
-  if (last_committed_block_.id != parent_id) {
-    debug("schedulercoord_nominate ret");
-    co_return SchedulerProposalResult(
-        SchedulerProposalOutcome::SchedulerProposalError);
-  }
-  if (last_committed_block_.value.proposal_header.block_height < 1) {
-    // The coordinator supplies height one's transactions through validation.
-    debug("schedulercoord_nominate ret");
-    co_return SchedulerProposalResult(
-        SchedulerProposalOutcome::SchedulerProposalError);
-  }
-  // The next block must have a [block_timepoint] that is >= the last committed
-  // block's timepoint.
-  if (context.block_timepoint <
-      last_committed_block_.value.proposal_header.block_timepoint) {
-    error("Refusing to nominate a block at timepoint {}: the committed tip is "
-          "at {}",
-          context.block_timepoint,
-          last_committed_block_.value.proposal_header.block_timepoint);
-    co_return SchedulerProposalResult(
-        SchedulerProposalOutcome::SchedulerProposalError);
-  }
-  if (nominated_block_cache_.block_id) {
-    // An identical retry (same parent, proposer and timepoint) replays the
-    // cached nomination until a commit clears it, so a lost reply does not
-    // wedge a lone validator. Anything else is refused.
-    const SchedulerProposalResult &cached =
-        nominated_block_cache_.proposal_result;
-    if (cached.outcome() != SchedulerProposalOutcome::SchedulerProposalOK ||
-        cached.proposed_block().block_id != nominated_block_cache_.block_id ||
-        nominated_block_cache_.db_tip.id != nominated_block_cache_.block_id ||
-        cached.proposed_block().proposal.header.proposer != context.proposer ||
-        cached.proposed_block().proposal.header.block_timepoint !=
-            context.block_timepoint) {
-      debug("schedulercoord_nominate ret");
+  auto can_extend = [&](const DbTip &tip) {
+    const auto &header = tip.value.proposal_header;
+    return header.block_height >= 1 &&
+           header.block_height < std::numeric_limits<BlockHeight>::max() &&
+           context.block_timepoint >= header.block_timepoint;
+  };
+  // A lost reply can be retried even after we extend that proposal.
+  const auto pending =
+      std::ranges::find(reserved_chain_, parent_id, &PendingBlock::parent_id);
+  if (pending != reserved_chain_.end()) {
+    const auto &block = **pending;
+    const auto &header = block.db_tip.value.proposal_header;
+    if (!block.proposed_here() || header.proposer != context.proposer ||
+        header.block_timepoint != context.block_timepoint) {
       co_return SchedulerProposalResult(
           SchedulerProposalOutcome::SchedulerProposalError);
     }
-    // Visible in the log: a recovered lost reply looks like one of these, and
-    // a reply that can never be delivered repeats it every tick.
     info("schedulercoord_propose_block returning pending block {} for parent "
          "{} at timepoint {}",
-         nominated_block_cache_.block_id, parent_id, context.block_timepoint);
+         block.block_id, parent_id, context.block_timepoint);
     nomination_telemetry.retry = true;
-    co_return nominated_block_cache_.rebuild_proposal_reply();
+    co_return block.rebuild_proposal_reply();
+  }
+  const auto &tail = reserved_chain_.empty() ? last_committed_block_
+                                             : reserved_chain_.back()->db_tip;
+  if (parent_id != tail.id) {
+    const auto path = co_await pending_path(parent_id, tail.id);
+    if (path.empty() || !can_extend(path.front()->db_tip)) {
+      co_return SchedulerProposalResult(
+          SchedulerProposalOutcome::SchedulerProposalError);
+    }
+    // Keep peer transactions schedulable until we select their branch.
+    co_await wait_for_auth_data(scheduler_->current_block());
+    co_await wait_for_transfer_data(scheduler_->current_block());
+    x23::CoroGuard guard;
+    co_await guard(scheduler_->global_lock_);
+    for (auto *peer : std::views::reverse(path)) {
+      CHECK(!peer->proposed_here());
+      reserved_chain_.push_back(peer);
+      pending_auth_.include(peer->auth_writes);
+      scheduler_->reserve_validated_txs(peer->txs, peer->tx_hashes);
+    }
+  }
+  const DbTip &parent = reserved_chain_.empty()
+                            ? last_committed_block_
+                            : reserved_chain_.back()->db_tip;
+  if (!can_extend(parent)) {
+    co_return SchedulerProposalResult(
+        SchedulerProposalOutcome::SchedulerProposalError);
   }
 
+  if (!reserved_chain_.empty()) {
+    auto &head = *reserved_chain_.front();
+    if (head.ages_pending) {
+      // Keep the transaction reservations. The scheduler has only one
+      // scratch age map, so replay ages in commit order like validation.
+      x23::CoroGuard guard;
+      co_await guard(scheduler_->global_lock_);
+      scheduler_->abandon_pending_nomination(head.block_id);
+      head.ages_pending = false;
+    }
+  }
+
+  PendingBlock cache{};
+  cache.parent_id = parent_id;
+  cache.statuses.resize(kMaxBlockSize, ExecResult::ExecResultSystemError);
   std::atomic<BlockID> proposal_block_id{0};
   x23::Dag nomination_dag("schedulercoord_nominate", default_threadpool());
   x23::DagCleanup cache_cleanup =
       nomination_dag.cleanup("clear proposal cache", [&]() -> x23::Async<void> {
-        nominated_block_cache_.clear_nomination();
+        cache.clear_nomination();
         co_return;
       });
   x23::DagCleanup snapshot_cleanup = nomination_dag.cleanup(
@@ -1756,50 +1910,31 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
 
   auto prepare_cache_node = nomination_dag.async<void>(
       "prepare nomination cache", [&]() -> x23::Async<void> {
-        nominated_block_cache_.block_id =
-            BlockIdGenerator::generate(BlockIdLane::kMempool);
+        cache.block_id = BlockIdGenerator::generate(BlockIdLane::kMempool);
         // Fixed before execution; every executor gets this same value.
-        nominated_block_cache_.block_execution = BlockExecutionContext{
-            .block_height =
-                last_committed_block_.value.proposal_header.block_height + 1,
+        cache.block_execution = BlockExecutionContext{
+            .block_height = parent.value.proposal_header.block_height + 1,
             .block_timepoint = context.block_timepoint,
         };
-        proposal_block_id.store(nominated_block_cache_.block_id);
+        proposal_block_id.store(cache.block_id);
         cache_cleanup.arm();
-        // We place the block txs and tx hashes into these vectors. We mark
-        // these vectors static and clear them on each call to [nominate()] so
-        // to avoid memory allocation/free overhead.
-        x23::XdrVec<SignedTransaction> tmp =
-            std::move(nominated_block_cache_.txs);
-        [](x23::XdrVec<SignedTransaction> to_clear) -> x23::Detached {
-          co_await default_coropoll().pool_.bg();
-          to_clear.clear();
-        }(std::move(tmp));
-
-        nominated_block_cache_.txs = {};
-        nominated_block_cache_.txs.reserve(kMaxBlockSize);
-        nominated_block_cache_.tx_hashes.clear();
-        nominated_block_cache_.signed_tx_hashes.clear();
-        nominated_block_cache_.result_tx_hashes.clear();
-        nominated_block_cache_.result_signed_tx_hashes.clear();
-        nominated_block_cache_.result_tx_nominations.clear();
-        nominated_block_cache_.txs.reserve(kMaxBlockSize);
-        nominated_block_cache_.tx_hashes.reserve(kMaxBlockSize);
-        nominated_block_cache_.signed_tx_hashes.reserve(kMaxBlockSize);
-        nominated_block_cache_.result_tx_hashes.reserve(kMaxBlockSize);
-        nominated_block_cache_.result_signed_tx_hashes.reserve(kMaxBlockSize);
-        nominated_block_cache_.result_tx_nominations.reserve(kMaxBlockSize);
+        cache.txs.reserve(kMaxBlockSize);
+        cache.tx_hashes.reserve(kMaxBlockSize);
+        cache.signed_tx_hashes.reserve(kMaxBlockSize);
+        cache.result_tx_hashes.reserve(kMaxBlockSize);
+        cache.result_signed_tx_hashes.reserve(kMaxBlockSize);
+        cache.result_tx_nominations.reserve(kMaxBlockSize);
         // We set the outcome here because doing so resets
-        // [nominated_block_cache_.proposal_result.proposed_block()]. We
+        // [cache.proposal_result.proposed_block()]. We
         // fill in [proposed_block()] throughout this function, so we want our
         // writes to it preserved.
-        nominated_block_cache_.proposal_result.outcome(
+        cache.proposal_result.outcome(
             SchedulerProposalOutcome::SchedulerProposalOK);
         co_return;
       });
 
   InitializeBlockNodes initialize_block_nodes =
-      add_initialize_block_nodes(nomination_dag, nominated_block_cache_,
+      add_initialize_block_nodes(nomination_dag, cache,
                                  nomination_dag.after(transfer_data_node,
                                                       auth_data_node,
                                                       prepare_cache_node),
@@ -1816,13 +1951,13 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
         co_return;
       });
   ScheduleNodes schedule_nodes =
-      add_schedule_nodes(nomination_dag, nominated_block_cache_,
+      add_schedule_nodes(nomination_dag, cache,
                          nomination_dag.after(transfer_data_node,
                                               auth_data_node,
                                               prepare_cache_node),
                          nomination_dag.after(check_initialize_block_node));
   FinishNominationNodes finish_nodes = add_finish_nominating_block_nodes(
-      nomination_dag, last_committed_block_, context, nominated_block_cache_,
+      nomination_dag, parent, context, cache,
       dag_deps_from_nodes(schedule_nodes.propose_chunks),
       dag_deps_from_nodes(schedule_nodes.serialize_chunks), executor_cleanups,
       schedule_nodes.txset_trie,
@@ -1839,8 +1974,10 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
     error("scheduler proposal cleanup '{}' failed: {}", failure.node,
           failure.message());
   }
-  if (!nomination_dag.ok() && nomination_dag.failure().exception) {
-    std::rethrow_exception(nomination_dag.failure().exception);
+  if (!nomination_dag.ok()) {
+    co_await release_validated_suffix();
+    if (nomination_dag.failure().exception)
+      std::rethrow_exception(nomination_dag.failure().exception);
   }
   if (const char *dot_dir = std::getenv("MEMPOOL_DAG_DOT_DIR");
       dot_dir != nullptr && *dot_dir != '\0') {
@@ -1859,38 +1996,59 @@ MempoolCoordinatorRpc::schedulercoord_propose_block(BlockID parent_id,
         SchedulerProposalOutcome::SchedulerProposalError);
   }
 
-  // We set [nominated_block_cache_.proposal_result.outcome()] to
+  // We set [cache.proposal_result.outcome()] to
   // [SchedulerProposalOutcome::SchedulerProposalOK] above. See the comments
   // there.
-  nominated_block_cache_.proposal_result.proposed_block().block_id =
-      nominated_block_cache_.block_id;
+  cache.proposal_result.proposed_block().block_id = cache.block_id;
   nomination_telemetry.succeeded = true;
-  nomination_telemetry.scheduled_tx_count =
-      nominated_block_cache_.tx_hashes.size();
-  nomination_telemetry.nominated_tx_count =
-      nominated_block_cache_.result_tx_hashes.size();
-  nomination_telemetry.failed_tx_count =
-      nominated_block_cache_.failed_tx_hashes.size();
-  const Proposal &proposal =
-      nominated_block_cache_.proposal_result.proposed_block().proposal;
+  nomination_telemetry.scheduled_tx_count = cache.tx_hashes.size();
+  nomination_telemetry.nominated_tx_count = cache.result_tx_hashes.size();
+  nomination_telemetry.failed_tx_count = cache.failed_tx_hashes.size();
+  const Proposal &proposal = cache.proposal_result.proposed_block().proposal;
   ConsensusValue value{.protocol = 0,
                        .ext = {},
-                       .prev_hash = sha256(last_committed_block_.value),
+                       .prev_hash = sha256(parent.value),
                        .proposal_header = proposal.header,
                        .proposal_txs_hash =
                            finish_nodes.proposal_txs_hash.get(),
                        .upgrades = {}};
-  // default_wallet and network_config come from the committed parent tip: the
+  // default_wallet and network_config come from the parent tip: the
   // cache's db_tip only ever receives storage/event hashes from the
   // scheduler's close result, never the chain-configuration fields.
-  nominated_block_cache_.db_tip = DbTip{
-      .id = nominated_block_cache_.proposal_result.proposed_block().block_id,
-      .storage_long_hash = nominated_block_cache_.db_tip.storage_long_hash,
-      .value = std::move(value),
-      .default_wallet = last_committed_block_.default_wallet,
-      .network_config = last_committed_block_.network_config};
+  cache.db_tip = DbTip{.id = cache.proposal_result.proposed_block().block_id,
+                       .storage_long_hash = cache.db_tip.storage_long_hash,
+                       .value = std::move(value),
+                       .default_wallet = parent.default_wallet,
+                       .network_config = parent.network_config};
   debug("schedulercoord_nominate ret");
-  co_return nominated_block_cache_.take_proposal_reply();
+  cache.ages_pending = reserved_chain_.empty() && cache.deferred.empty();
+  if (!cache.ages_pending) {
+    x23::CoroGuard guard;
+    co_await guard(scheduler_->global_lock_);
+    scheduler_->reenqueue_txs(cache.deferred.begin(), cache.deferred.end(),
+                              /*rejected_at_tip=*/cache.parent_id ==
+                                  last_committed_block_.id);
+    scheduler_->abandon_pending_nomination(cache.block_id);
+  }
+  auto reply = cache.take_proposal_reply();
+  // Keep the inputs for retry and commit. Release scheduling scratch space.
+  cache.statuses = {};
+  cache.result_tx_nominations.shrink_to_fit();
+  cache.transaction_nomination_chunks = {};
+  cache.signed_tx_hashes = {};
+  cache.result_signed_tx_hashes.shrink_to_fit();
+  cache.deferred = {};
+  cache.txs.shrink_to_fit();
+  cache.tx_hashes.shrink_to_fit();
+  cache.result_tx_hashes.shrink_to_fit();
+  pending_auth_.include(cache.auth_writes);
+  x23::CoroGuard guard;
+  co_await guard(pending_blocks_lock_);
+  const auto [it, inserted] =
+      pending_blocks_.emplace(cache.block_id, std::move(cache));
+  CHECK(inserted);
+  reserved_chain_.push_back(&it->second);
+  co_return reply;
 }
 
 SchedulerProposalResult
@@ -1928,7 +2086,8 @@ MempoolCoordinatorRpc::PendingBlock::rebuild_proposal_reply() const
     }
     batch.xdr.reserve(num_bytes);
     for (const auto &obj : objs) {
-      CHECK(x23::try_serialize_to(&batch.xdr, obj).has_value());
+      const auto status = x23::try_serialize_to(&batch.xdr, obj);
+      CHECK(status.has_value());
     }
     CHECK_EQ(batch.xdr.size(), num_bytes);
   };
@@ -1966,12 +2125,13 @@ x23::Async<MempoolCoordinatorRpc::PreparedValidationChunk>
 MempoolCoordinatorRpc::prepare_validation_chunk(
     x23::span<const SignedTransactionHash> signed_tx_hashes,
     x23::span<const NondeterministicProposalData> tx_nominations,
-    x23::span<TransactionHash> tx_hashes)
+    x23::span<TransactionHash> tx_hashes, const ValidationAuth &auth)
 {
   CHECK_EQ(tx_hashes.size(), signed_tx_hashes.size());
   PreparedValidationChunk prepared;
   prepared.proposed_txs.resize(signed_tx_hashes.size());
-  x23::Vec<bool> tx_found(signed_tx_hashes.size(), false);
+  enum class Lookup { kMissing, kVerified, kRecheck };
+  x23::Vec<Lookup> tx_found(signed_tx_hashes.size(), Lookup::kMissing);
 
   const std::vector<ChunkRange> lookup_chunks =
       make_chunks(signed_tx_hashes.size(), available_parallelism());
@@ -1985,7 +2145,7 @@ MempoolCoordinatorRpc::prepare_validation_chunk(
            x23::span<const NondeterministicProposalData> tx_nominations,
            x23::span<TransactionHash> tx_hashes,
            x23::Vec<ProposedTransaction> &proposed_txs,
-           x23::Vec<bool> &tx_found,
+           x23::Vec<Lookup> &tx_found,
            std::shared_ptr<Scheduler> scheduler) noexcept -> x23::Async<void> {
           co_await default_coropoll().pool_.bg();
 
@@ -1993,15 +2153,17 @@ MempoolCoordinatorRpc::prepare_validation_chunk(
             // The proposal names the exact encoding to execute. A body cached
             // under a different signing is missing, and the coordinator
             // fetches the proposer's encoding.
-            std::shared_ptr<const SignedTransaction> found_tx =
-                scheduler->find_signed_tx(signed_tx_hashes[i], &tx_hashes[i]);
+            bool needs_auth = false;
+            auto found_tx =
+                scheduler->find_signed_tx(signed_tx_hashes[i], &tx_hashes[i],
+                                          &needs_auth);
             if (!found_tx) {
               continue;
             }
             proposed_txs[i] = {.signed_tx = *found_tx,
                                .nondeterministic_proposal_data =
                                    tx_nominations[i]};
-            tx_found[i] = true;
+            tx_found[i] = needs_auth ? Lookup::kRecheck : Lookup::kVerified;
           }
           co_return;
         }(&lookup_chunk, signed_tx_hashes, tx_nominations, tx_hashes,
@@ -2011,13 +2173,56 @@ MempoolCoordinatorRpc::prepare_validation_chunk(
   }
   co_await AsyncJoin::all(lookup_handles);
 
+  SignedTransactionBatch recheck;
+  SignedTransactionBatch speculative;
+  std::vector<size_t> positions;
   for (size_t i = 0; i < tx_found.size(); i++) {
-    if (!tx_found[i]) {
+    if (tx_found[i] == Lookup::kMissing) {
       prepared.missing_signed_tx_hashes.push_back(signed_tx_hashes[i]);
+    }
+    else if (auth.checks.changed_accounts.contains(
+                 prepared.proposed_txs[i]
+                     .signed_tx.tx.invocation.invoked_address)) {
+      speculative.push_back(prepared.proposed_txs[i].signed_tx);
+    }
+    else if (tx_found[i] == Lookup::kRecheck) {
+      positions.push_back(i);
+      recheck.push_back(prepared.proposed_txs[i].signed_tx);
+    }
+  }
+  if (!recheck.empty()) {
+    auto codes =
+        co_await verify_in_auth_rpcs(scheduler_->current_block(), recheck);
+    for (size_t i = 0; i < codes.size(); ++i) {
+      if (codes[i] != AuthErrorCode::kAuthSuccess) {
+        prepared.missing_signed_tx_hashes.push_back(
+            signed_tx_hashes[positions[i]]);
+      }
+      else {
+        scheduler_->confirm_committed_auth(
+            recheck[i].tx.invocation.invoked_address,
+            signed_tx_hashes[positions[i]]);
+      }
     }
   }
 
-  if (!prepared.missing_signed_tx_hashes.empty()) {
+  // Never transfer a branch-local result into the committed admission cache.
+  if (!speculative.empty()) {
+    const auto codes = co_await verify_in_auth_rpcs(auth.parent, speculative);
+    for (const auto code : codes) {
+      if (code == AuthErrorCode::kAuthFailed) {
+        prepared.outcome =
+            SchedulerValidationOutcome::SchedulerValidationInvalid;
+      }
+      else if (code != AuthErrorCode::kAuthSuccess) {
+        prepared.outcome =
+            SchedulerValidationOutcome::SchedulerValidationDbFailed;
+        break;
+      }
+    }
+  }
+  if (!prepared.missing_signed_tx_hashes.empty() ||
+      prepared.outcome != SchedulerValidationOutcome::SchedulerValidationOK) {
     prepared.proposed_txs.clear();
   }
 
@@ -2028,19 +2233,20 @@ x23::Async<MempoolCoordinatorRpc::PreparedAndValidatedChunk>
 MempoolCoordinatorRpc::prepare_and_validate_chunk(
     BlockID block_id, x23::span<const SignedTransactionHash> signed_tx_hashes,
     x23::span<const NondeterministicProposalData> tx_nominations,
-    x23::span<TransactionHash> tx_hashes)
+    x23::span<TransactionHash> tx_hashes, const ValidationAuth &auth)
 {
   co_await default_coropoll().pool_.bg();
 
   PreparedValidationChunk prepared =
       co_await prepare_validation_chunk(signed_tx_hashes, tx_nominations,
-                                        tx_hashes);
+                                        tx_hashes, auth);
 
   PreparedAndValidatedChunk ret{
       .missing_signed_tx_hashes = std::move(prepared.missing_signed_tx_hashes),
-      .outcome = SchedulerValidationOutcome::SchedulerValidationOK,
+      .outcome = prepared.outcome,
   };
-  if (!ret.missing_signed_tx_hashes.empty()) {
+  if (!ret.missing_signed_tx_hashes.empty() ||
+      ret.outcome != SchedulerValidationOutcome::SchedulerValidationOK) {
     co_return ret;
   }
 
@@ -2138,11 +2344,8 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
   });
   // The open validation gate keeps commits, and so [last_committed_block_],
   // still from here on.
-  while (!increment_num_validations_in_progress()) {
-    co_await wait_for_validation_gate_open();
-  }
-  // Every exit, including a throw, releases the gate; a leaked increment would
-  // leave [close_validation_gate()], and so every commit, waiting forever.
+  co_await enter_validation_gate();
+  // Release on every exit so a commit waiting for validators can advance.
   x23::Defer release_validation_gate(
       [this] { decrement_num_validations_in_progress(); });
   const BlockHeight committed_height =
@@ -2161,23 +2364,14 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
     co_return SchedulerValidationResult(
         SchedulerValidationOutcome::SchedulerValidationInvalid);
   }
-  if (input.block_height > committed_height + 1) {
-    // The parent is above the committed tip, so answer at once instead of
-    // waiting: a waiting call would pin a coordinator connection.
+  const auto path = co_await pending_path(parent_id, last_committed_block_.id);
+  const DbTip &parent =
+      path.empty() ? last_committed_block_ : path.front()->db_tip;
+  const auto &header = parent.value.proposal_header;
+  if (parent.id != parent_id || header.block_height != input.block_height - 1) {
     validation_outcome =
         SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock;
-    debug("schedulercoord_validate ret");
-    co_return SchedulerValidationResult(
-        SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock);
-  }
-  CHECK_EQ(input.block_height, committed_height + 1);
-
-  if (last_committed_block_.id != parent_id) {
-    validation_outcome =
-        SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock;
-    debug("schedulercoord_validate ret");
-    co_return SchedulerValidationResult(
-        SchedulerValidationOutcome::SchedulerValidationUnknownParentBlock);
+    co_return SchedulerValidationResult(validation_outcome);
   }
   if (input.network_hash != network_hash_) {
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
@@ -2185,25 +2379,23 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
     co_return SchedulerValidationResult(
         SchedulerValidationOutcome::SchedulerValidationInvalid);
   }
-  const TimePoint committed_timepoint =
-      last_committed_block_.value.proposal_header.block_timepoint;
-  // The next block must have a [block_timepoint] that is >= the last committed
-  // block's timepoint.
-  if (input.context.block_timepoint < committed_timepoint) {
+  if (input.context.block_timepoint < header.block_timepoint) {
     validation_outcome = SchedulerValidationOutcome::SchedulerValidationInvalid;
-    error("Rejecting block at height {}: timepoint {} predates the committed "
-          "tip's {}",
-          input.block_height, input.context.block_timepoint,
-          committed_timepoint);
-    co_return SchedulerValidationResult(
-        SchedulerValidationOutcome::SchedulerValidationInvalid);
+    co_return SchedulerValidationResult(validation_outcome);
   }
+
+  ValidationAuth auth{.parent = {.tip = last_committed_block_.id,
+                                 .parent = parent_id,
+                                 .tip_height = committed_height}};
+  for (const auto *block : path)
+    auth.checks.include(block->auth_writes);
 
   // TODO(jhumphri): Need to ensure that the node that proposed the block is
   // following the expected scheduling policy.
   x23::XdrVec<NondeterministicProposalData> tx_nominations;
   SignedTransactionHashBatch missing_signed_tx_hashes;
   PendingBlock cache{};
+  cache.parent_id = parent_id;
   SchedulerValidationOutcome batch_outcome =
       SchedulerValidationOutcome::SchedulerValidationOK;
   SchedulerValidationResult result(
@@ -2313,7 +2505,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
                                  validation_dag.after(decode_node),
                                  [&]() -> x23::Async<void> {
                                    co_await wait_for_transfer_data(
-                                       input.block_height - 1);
+                                       committed_height);
                                    co_return;
                                  });
   auto auth_data_node =
@@ -2321,7 +2513,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
                                  validation_dag.after(decode_node),
                                  [&]() -> x23::Async<void> {
                                    co_await wait_for_auth_data(
-                                       input.block_height - 1);
+                                       committed_height);
                                    co_return;
                                  });
 
@@ -2330,7 +2522,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
       validation_dag.after(transfer_data_node, auth_data_node),
       [&]() -> x23::Async<void> {
         DbSchedResult snapshot_result = co_await create_snapshot(
-            /*prev_block_id=*/last_committed_block_.id, validation_block_id,
+            parent_id, validation_block_id,
             BlockExecutionMode::kBlockExecutionModeValidation);
         if (snapshot_result == DbSchedResult::DbSchedResultOK) {
           snapshot_cleanup.arm();
@@ -2412,10 +2604,9 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
                                                         chunk.start,
                                                     cache.tx_hashes.begin() +
                                                         chunk.end);
-          chunk_handles.push_back(
-              prepare_and_validate_chunk(validation_block_id,
-                                         signed_tx_hashes_span,
-                                         tx_nominations_span, tx_hashes_span));
+          chunk_handles.push_back(prepare_and_validate_chunk(
+              validation_block_id, signed_tx_hashes_span, tx_nominations_span,
+              tx_hashes_span, auth));
         }
 
         std::vector<PreparedAndValidatedChunk> chunk_results =
@@ -2432,6 +2623,11 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
   auto check_validation_node = validation_dag.async<void>(
       "check validation chunks", validation_dag.after(prepare_validate_node),
       [&]() -> x23::Async<void> {
+        if (batch_outcome !=
+            SchedulerValidationOutcome::SchedulerValidationOK) {
+          co_await cancel_with_result(batch_outcome, "check validation chunks");
+          co_return;
+        }
         if (!missing_signed_tx_hashes.empty()) {
           dag_outcome =
               SchedulerValidationOutcome::SchedulerValidationMissingTxs;
@@ -2443,12 +2639,6 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
           co_return;
         }
         CHECK_EQ(cache.txs.size(), tx_nominations.size());
-
-        if (batch_outcome !=
-            SchedulerValidationOutcome::SchedulerValidationOK) {
-          co_await cancel_with_result(batch_outcome, "check validation chunks");
-          co_return;
-        }
         co_return;
       });
 
@@ -2477,9 +2667,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
   }
   auto close_snapshot_node = validation_dag.async<DbBlockResult>(
       "close validation snapshot", validation_dag.after(check_validation_node),
-      [&]() -> x23::Async<DbBlockResult> {
-        co_return co_await close_snapshot(validation_block_id);
-      });
+      [&] { return close_snapshot(cache); });
   auto proposal_txs_hash_node = validation_dag.cpu<ProposalTxsHash>(
       "compute proposal txs hash", validation_dag.after(check_validation_node),
       [&input] { return proposal_txs_compatibility_hash(input.transactions); });
@@ -2487,8 +2675,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
       "close event block", validation_dag.after(check_validation_node),
       [&]() -> x23::Async<EventBlockResult> {
         co_return co_await eventsched_close_block(validation_block_id,
-                                                  scheduler_->current_block() +
-                                                      1);
+                                                  input.block_height);
       });
   x23::DagDeps close_validation_deps =
       merge_dag_deps(validation_dag.after(close_snapshot_node, close_event_node,
@@ -2509,7 +2696,7 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
         {
           DbBlockResult db_result = close_snapshot_node.get();
           // A forged RCQ observation can pass executor validation and be
-          // rejected only by hog_db at [dbsched_close_snapshot()], so an
+          // rejected only by hog_db at snapshot close, so an
           // invalid nominated block can reach this path.
           if (db_result.result() != DbSchedResult::DbSchedResultOK) {
             co_await cancel_with_result(
@@ -2547,19 +2734,17 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
       [&]() -> x23::Async<void> {
         ConsensusValue value{.protocol = 0,
                              .ext = {},
-                             .prev_hash = sha256(last_committed_block_.value),
+                             .prev_hash = sha256(parent.value),
                              .proposal_header =
                                  cache.db_tip.value.proposal_header,
                              .proposal_txs_hash = proposal_txs_hash_node.get(),
                              .upgrades = {}};
-        // default_wallet and network_config come from the committed parent
-        // tip (see the nomination-path comment).
         cache.db_tip =
             DbTip{.id = validation_block_id,
                   .storage_long_hash = cache.db_tip.storage_long_hash,
                   .value = std::move(value),
-                  .default_wallet = last_committed_block_.default_wallet,
-                  .network_config = last_committed_block_.network_config};
+                  .default_wallet = parent.default_wallet,
+                  .network_config = parent.network_config};
         co_await set_result(SchedulerValidationOutcome::SchedulerValidationOK);
         result.block().header = cache.db_tip.value.proposal_header;
         result.block().block_id = cache.db_tip.id;
@@ -2577,9 +2762,8 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
         const BlockID block_id = validation_block_id;
         {
           x23::CoroGuard cache_cg;
-          co_await cache_cg(validated_block_cache_lock_);
-          CHECK(!validated_block_cache_.contains(block_id));
-          validated_block_cache_[block_id] = std::move(cache);
+          co_await cache_cg(pending_blocks_lock_);
+          CHECK(pending_blocks_.emplace(block_id, std::move(cache)).second);
           validation_block_transferred.store(true, std::memory_order_release);
         }
         snapshot_cleanup.disarm();
@@ -2609,23 +2793,48 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
 }
 
 x23::Async<void>
-MempoolCoordinatorRpc::schedulercoord_discard_block(BlockID block_id)
+MempoolCoordinatorRpc::release_validated_suffix()
 {
-  // Commit takes the same lock while abandoning competing candidates.
+  if (reserved_chain_.empty() || reserved_chain_.back()->proposed_here())
+    co_return;
   x23::CoroGuard guard;
-  co_await guard(validated_block_cache_lock_);
-  auto it = validated_block_cache_.find(block_id);
-  if (it != validated_block_cache_.end()) {
-    co_await abandon_block(it->second);
-    validated_block_cache_.erase(it);
+  co_await guard(scheduler_->global_lock_);
+  while (!reserved_chain_.empty() && !reserved_chain_.back()->proposed_here()) {
+    auto &peer = *reserved_chain_.back();
+    scheduler_->restore_reservations(peer.tx_hashes);
+    pending_auth_.release(peer.auth_writes);
+    reserved_chain_.pop_back();
   }
 }
 
-// TODO(jhumphri): We could livelock in this method if we continue to receive
-// blocks to validate. We do not pause validations once
-// [schedulercoord_commit_block()] starts. If this becomes an issue (such as due
-// to a malicious node that keeps sending blocks to validate), we will need to
-// stop validations once a commit starts.
+x23::Async<void>
+MempoolCoordinatorRpc::schedulercoord_discard_block(BlockID block_id)
+{
+  x23::CoroGuard nominated;
+  co_await nominated(nominated_block_cache_lock_);
+  co_await close_validation_gate();
+  x23::Defer reopen([this]() noexcept { open_validation_gate(); });
+  if (!pending_blocks_.contains(block_id))
+    co_return;
+
+  const auto subtree = pending_subtree(block_id);
+  for (const auto id : std::views::reverse(subtree)) {
+    auto &block = pending_blocks_.at(id);
+    co_await abandon_block(block);
+    if (!reserved_chain_.empty() && reserved_chain_.back() == &block) {
+      x23::CoroGuard guard;
+      co_await guard(scheduler_->global_lock_);
+      scheduler_->restore_reservations(block.tx_hashes);
+      if (block.ages_pending)
+        scheduler_->abandon_pending_nomination(block.block_id);
+      pending_auth_.release(block.auth_writes);
+      reserved_chain_.pop_back();
+    }
+    pending_blocks_.erase(id);
+  }
+  co_await release_validated_suffix();
+}
+
 x23::Async<SchedulerCommitOutcome>
 MempoolCoordinatorRpc::schedulercoord_commit_block(
     BlockID block_id, ConsensusValue expected_value)
@@ -2668,22 +2877,20 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         remove_from_scheduler_size);
   };
 
-  if (!(co_await close_validation_gate())) {
-    // This is a concurrent call to [close_validation_gate()], so there must be
-    // another RPC that is already trying to commit the block.
+  if (committing_.test_and_set()) {
     emit_commit_stats(CommitMetricsOutcome::kConcurrent,
-                      /*reenqueue_size=*/0,
-                      /*remove_from_scheduler_size=*/0);
+                      /*reenqueue_size=*/0, /*remove_from_scheduler_size=*/0);
     co_return SchedulerCommitOutcome::SchedulerConcurrentCommit;
   }
+  x23::Defer finish_commit([this]() noexcept { committing_.clear(); });
 
-  // NOLINTNEXTLINE(bugprone-exception-escape)
+  x23::CoroGuard nominated_guard;
+  co_await nominated_guard(nominated_block_cache_lock_);
+  co_await close_validation_gate();
   x23::Defer reopen_validation_gate(
       [this]() noexcept { open_validation_gate(); });
 
-  // The tip committed again under the value it committed with is a retry of a
-  // commit whose answer the coordinator did not see: it is done. The closed
-  // gate keeps any other commit from moving [last_committed_block_].
+  // The committed tip and its exact value identify a lost reply.
   if (block_id == last_committed_block_.id &&
       expected_value == last_committed_block_.value) {
     info("schedulercoord_commit_block ret: the tip, committed again");
@@ -2692,7 +2899,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
 
   struct CommitPlan {
     const PendingBlock *committed_cache{nullptr};
-    bool committed_nominated{false};
+    bool committed_head{false};
     x23::Vec<BlockID> abandon_block_ids;
   };
 
@@ -2703,12 +2910,27 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
   size_t reenqueue_size = 0;
   size_t remove_from_scheduler_size = 0;
 
-  auto nominated_guard = std::make_shared<x23::CoroGuard>();
-  auto validated_guard = std::make_shared<x23::CoroGuard>();
-  auto commit_guard = std::make_shared<InstrumentedCoroGuard>(
+  const PendingBlock *head =
+      reserved_chain_.empty() ? nullptr : reserved_chain_.front();
+  auto winner = pending_blocks_.find(block_id);
+  if (winner == pending_blocks_.end() ||
+      winner->second.parent_id != last_committed_block_.id) {
+    emit_commit_stats(CommitMetricsOutcome::kBlockNotFound,
+                      /*reenqueue_size=*/0, /*remove_from_scheduler_size=*/0);
+    co_return SchedulerCommitOutcome::SchedulerCommitBlockNotFound;
+  }
+
+  // A promoted proposal did not wait for its parent's committed callbacks
+  // when it was built. Drain them before advancing the scheduler again.
+  if (!head || !head->ages_pending) {
+    co_await wait_for_auth_data(scheduler_->current_block());
+    co_await wait_for_transfer_data(scheduler_->current_block());
+  }
+
+  InstrumentedCoroGuard commit_guard(
       MempoolMetrics::instance().block_commit_lock_wait_seconds,
       MempoolMetrics::instance().block_commit_lock_hold_seconds);
-  auto native_token_age_guard = std::make_shared<x23::CoroGuard>();
+  x23::CoroGuard native_token_age_guard;
   x23::Dag commit_dag("schedulercoord_commit_block", default_threadpool());
   x23::DagCleanup fatal_commit_cleanup = commit_dag.cleanup(
       "fail internal commit error", [&]() -> x23::Async<void> {
@@ -2719,45 +2941,10 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
       });
   fatal_commit_cleanup.arm();
 
-  auto lock_nominated_node = commit_dag.async<void>(
-      "lock nominated block cache", [&, nominated_guard]() -> x23::Async<void> {
-        co_await (*nominated_guard)(nominated_block_cache_lock_);
-        co_return;
-      });
-
-  auto lock_validated_node = commit_dag.async<void>(
-      "lock validated block cache", [&, validated_guard]() -> x23::Async<void> {
-        co_await (*validated_guard)(validated_block_cache_lock_);
-        co_return;
-      });
-
-  auto check_block_node = commit_dag.async<void>(
-      "check block exists",
-      commit_dag.after(lock_nominated_node, lock_validated_node),
-      [&]() -> x23::Async<void> {
-        if ((!nominated_block_cache_.block_id ||
-             nominated_block_cache_.block_id != block_id) &&
-            !validated_block_cache_.contains(block_id)) {
-          emit_commit_stats(CommitMetricsOutcome::kBlockNotFound,
-                            /*reenqueue_size=*/0,
-                            /*remove_from_scheduler_size=*/0);
-          // A block with ID [block_id] was neither nominated nor validated, so
-          // it cannot be committed.
-          debug("schedulercoord_commit_block ret");
-          // This is a failure caused by an external user, not an internal
-          // commit failure.
-          fatal_commit_cleanup.disarm();
-          commit_dag.fail(x23::DagFailureKind::Cancelled, "check block exists");
-        }
-        co_return;
-      });
-
   auto lock_commit_node =
-      commit_dag.async<void>("lock commit", commit_dag.after(check_block_node),
-                             [&, commit_guard]() -> x23::Async<void> {
-                               co_await (*commit_guard)(commit_lock_);
-                               co_return;
-                             });
+      commit_dag.async<void>("lock commit", [&]() -> x23::Async<void> {
+        co_await commit_guard(commit_lock_);
+      });
 
   // We use [scheduler_->pending_native_token_age_update_lock_] to synchronize
   // native-token age updates with [MempoolDbRpc], which calls
@@ -2770,50 +2957,29 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
   // between scheduler groups for an account that no longer has any native
   // tokens.
   auto lock_native_token_age_node = commit_dag.async<void>(
-      "lock pending native-token age update",
-      commit_dag.after(check_block_node),
-      [&, native_token_age_guard]() -> x23::Async<void> {
-        co_await (*native_token_age_guard)(
+      "lock pending native-token age update", [&]() -> x23::Async<void> {
+        co_await native_token_age_guard(
             scheduler_->pending_native_token_age_update_lock_);
         co_return;
       });
 
   auto prepare_node = commit_dag.async<void>(
-      "prepare commit plan",
-      commit_dag.after(check_block_node, lock_commit_node),
+      "prepare commit plan", commit_dag.after(lock_commit_node),
       [&]() -> x23::Async<void> {
-        commit_plan.abandon_block_ids.clear();
-        if (nominated_block_cache_.block_id &&
-            nominated_block_cache_.block_id == block_id) {
-          // We are committing the block that we nominated.
-          commit_plan.committed_cache = &nominated_block_cache_;
-          commit_plan.committed_nominated = true;
-        }
-        else {
-          // We are committing a block that we validated.
-          auto it = validated_block_cache_.find(block_id);
-          CHECK(it != validated_block_cache_.end());
-          commit_plan.committed_cache = &it->second;
-          commit_plan.committed_nominated = false;
-          if (nominated_block_cache_.block_id) {
-            // We nominated a block, so we need to abandon the block.
-            commit_plan.abandon_block_ids.push_back(
-                nominated_block_cache_.block_id);
-          }
-        }
-
-        for (const auto &[_, cache] : validated_block_cache_) {
-          if (cache.block_id != block_id) {
-            commit_plan.abandon_block_ids.push_back(cache.block_id);
-          }
-        }
-        CHECK_PTR(commit_plan.committed_cache);
+        commit_plan.committed_cache = &winner->second;
+        commit_plan.committed_head = head == commit_plan.committed_cache;
         if (commit_plan.committed_cache->db_tip.value != expected_value) {
           debug("schedulercoord_commit_block ret");
           invalid_consensus_value = true;
           commit_outcome =
               SchedulerCommitOutcome::SchedulerCommitInvalidConsensusValue;
           co_return;
+        }
+        const auto subtree = pending_subtree(block_id);
+        std::unordered_set<BlockID> keep(subtree.begin(), subtree.end());
+        for (const auto &[id, _] : pending_blocks_) {
+          if (!keep.contains(id))
+            commit_plan.abandon_block_ids.push_back(id);
         }
         co_return;
       });
@@ -2825,17 +2991,12 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         if (invalid_consensus_value) {
           co_return JointCommitResult{};
         }
-        CHECK_PTR(commit_plan.committed_cache);
-        co_return co_await commit_block(*commit_plan.committed_cache);
+        // Only the checked value and id outlive the nomination cache.
+        co_return co_await commit_block(block_id, expected_value);
       });
 
-  // Size the committed block while the commit RPCs are in flight, so
-  // finalize only records it. Finalize must depend on this node: it clears
-  // [validated_block_cache_], which [committed_cache] may point into.
-  // [committed_cache->txs] is exactly the committed set in both branches: a
-  // nominated block's txs are compacted to the successful ones (its
-  // [tx_hashes] also holds nomination failures), and a validated block holds
-  // every tx of the block.
+  // The cache's compacted txs exclude failed nominations. Measure them
+  // before handing the cache to the next producer.
   auto measure_block_node =
       commit_dag.cpu<size_t>("measure committed block",
                              commit_dag.after(prepare_node), [&]() -> size_t {
@@ -2900,75 +3061,37 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
           co_return;
         }
 
-        // We need to do two things:
-        // 1. If the nominated block is not the committed block, we need to
-        // return the nominated block's txs to the scheduler.
-        //
-        // 2. Next, we need to remove the committed block's txs from the
-        // scheduler. Note that some of these txs may overlap with the txs in
-        // the nominated block, so we can optimize this by only returning to the
-        // scheduler the txs in the nominated block that are not in the
-        // committed block. Then we can remove all of the committed block's txs
-        // from the scheduler.
-        //
-        // Importantly, this logic must only look at txs that actually made it
-        // into the nominated block. [nominated_block_cache_.tx_hashes] includes
-        // every tx we attempted during scheduling, including txs that later
-        // failed proposal and were added to [failed_tx_hashes].
-        static std::unordered_set<TransactionHash, SipHash24Hasher>
-            return_to_runqueue;
-        return_to_runqueue.clear();
-
+        // A validated sibling replaces the entire speculative suffix.
+        // Return even failed attempts, except bodies included by the winner.
         CHECK_PTR(commit_plan.committed_cache);
-        const x23::XdrVec<TransactionHash> *remove_from_scheduler = nullptr;
-        if (commit_plan.committed_nominated) {
-          // The committed block is the block we nominated.
-          // [nominated_block_cache_.tx_hashes] also includes the failed txs (in
-          // [nominated_block_cache_.failed_tx_hashes]).
-          remove_from_scheduler = &nominated_block_cache_.tx_hashes;
-        }
-        else {
-          // The committed block is a block we validated.
-          if (nominated_block_cache_.block_id &&
-              nominated_block_cache_.block_id != block_id) {
-            // Return the nominated block's txs to the runqueue so they can be
-            // scheduled again. [nominated_block_cache_.tx_hashes] also
-            // includes the failed txs (in
-            // [nominated_block_cache_.failed_tx_hashes]).
-            return_to_runqueue.insert(nominated_block_cache_.tx_hashes.begin(),
-                                      nominated_block_cache_.tx_hashes.end());
+        const auto *remove_from_scheduler =
+            &commit_plan.committed_cache->tx_hashes;
+        std::unordered_set<TransactionHash, SipHash24Hasher> return_to_runqueue;
+        if (!commit_plan.committed_head && head) {
+          for (const auto *block : reserved_chain_) {
+            return_to_runqueue.insert(block->tx_hashes.begin(),
+                                      block->tx_hashes.end());
           }
-          remove_from_scheduler = &commit_plan.committed_cache->tx_hashes;
-
-          // Any of the txs in the committed (validated) block that were also in
-          // the nominated block should not be returned to the runqueue.
-          for (const TransactionHash &hash : *remove_from_scheduler) {
-            if (return_to_runqueue.empty()) {
-              break;
-            }
+          for (const auto &hash : *remove_from_scheduler)
             return_to_runqueue.erase(hash);
-          }
+          x23::CoroGuard guard;
+          co_await guard(scheduler_->global_lock_);
+          scheduler_->restore_reservations(return_to_runqueue);
         }
-
-        scheduler_->reenqueue_txs(return_to_runqueue.cbegin(),
-                                  return_to_runqueue.cend());
         reenqueue_size = return_to_runqueue.size();
         CHECK_PTR(remove_from_scheduler);
         remove_from_scheduler_size = remove_from_scheduler->size();
-        if (commit_plan.committed_nominated) {
+        if (commit_plan.committed_cache->proposed_here()) {
           // We committed the block we nominated.
           co_await scheduler_->record_committed_transaction_outcomes(
-              x23::span<const TransactionHash>(
-                  nominated_block_cache_.result_tx_hashes),
+              x23::span<const TransactionHash>(head->result_tx_hashes),
               expected_value.proposal_header.block_height);
-          CHECK_EQ(nominated_block_cache_.failed_tx_hashes.size(),
-                   nominated_block_cache_.failed_tx_results.size());
-          for (size_t i = 0; i < nominated_block_cache_.failed_tx_hashes.size();
-               i++) {
-            const ExecResult result =
-                nominated_block_cache_.failed_tx_results[i];
+          CHECK_EQ(head->failed_tx_hashes.size(),
+                   head->failed_tx_results.size());
+          for (size_t i = 0; i < head->failed_tx_hashes.size(); i++) {
+            const ExecResult result = head->failed_tx_results[i];
             scheduler_->record_transaction_outcome(
-                /*tx_hash=*/nominated_block_cache_.failed_tx_hashes[i],
+                /*tx_hash=*/head->failed_tx_hashes[i],
                 /*status=*/transaction_status_for_exec(result),
                 /*height=*/expected_value.proposal_header.block_height,
                 /*error_source=*/
@@ -2985,22 +3108,17 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         }
         co_await scheduler_->remove_from_scheduler(
             x23::span<const TransactionHash>(*remove_from_scheduler));
-        if (commit_plan.committed_nominated) {
-          InstrumentedCoroGuard cg(
-              MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-              MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
-          co_await cg(scheduler_->global_lock_);
-          scheduler_->commit_pending_nomination(block_id);
-        }
-        else {
-          if (nominated_block_cache_.block_id) {
-            InstrumentedCoroGuard cg(
-                MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
-                MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
-            co_await cg(scheduler_->global_lock_);
-            scheduler_->abandon_pending_nomination(
-                nominated_block_cache_.block_id);
+        if (head && head->ages_pending) {
+          x23::CoroGuard guard;
+          co_await guard(scheduler_->global_lock_);
+          if (commit_plan.committed_head) {
+            scheduler_->commit_pending_nomination(block_id);
           }
+          else {
+            scheduler_->abandon_pending_nomination(head->block_id);
+          }
+        }
+        if (!commit_plan.committed_head || !head->ages_pending) {
           // [apply_committed_block_native_token_ages] acquires
           // [scheduler_->global_lock_] for us, so we do not need to do it here.
           co_await scheduler_->apply_committed_block_native_token_ages(
@@ -3011,23 +3129,44 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         co_return;
       });
 
-  // HogDb commit publishes transfer deltas, and MempoolDbRpc writes average
-  // native-token ages to DB after processing those deltas. Keep this lock held
-  // until the scheduler has applied pending native-token ages and DB commit is
-  // complete, matching the synchronization the pre-DAG code relied on.
-  auto release_native_token_age_node =
-      commit_dag.async<void>("release pending native-token age update",
-                             commit_dag.after(scheduler_update_node,
-                                              commit_block_node),
-                             [native_token_age_guard]() -> x23::Async<void> {
-                               (*native_token_age_guard).reset();
-                               co_return;
-                             });
+  auto advance_node = commit_dag.async<size_t>(
+      "advance scheduler for next proposal",
+      commit_dag.after(scheduler_update_node, measure_block_node),
+      [&]() -> x23::Async<size_t> {
+        if (invalid_consensus_value) {
+          co_return 0;
+        }
+        CHECK_PTR(commit_plan.committed_cache);
+        const size_t tx_count = commit_plan.committed_cache->txs.size();
+        last_committed_block_ = commit_plan.committed_cache->db_tip;
+        commit_plan.committed_cache = nullptr;
+        if (commit_plan.committed_head) {
+          pending_auth_.release(head->auth_writes);
+          reserved_chain_.pop_front();
+        }
+        else {
+          pending_auth_.changed_accounts.clear();
+          reserved_chain_.clear();
+        }
+        for (const auto id : commit_plan.abandon_block_ids)
+          pending_blocks_.erase(id);
+        pending_blocks_.erase(block_id);
+        co_await scheduler_->increment_current_block();
+
+        // Both successor paths wait for this height's auth and transfers.
+        // Let both callbacks run during DB sync and event commit.
+        native_token_age_guard.reset();
+        commit_guard.reset();
+        reopen_validation_gate.release();
+        open_validation_gate();
+        nominated_guard.reset();
+        co_return tx_count;
+      });
 
   commit_dag.async<void>(
       "finalize commit",
-      commit_dag.after(release_native_token_age_node, abandon_snapshots_node,
-                       abandon_events_node, measure_block_node),
+      commit_dag.after(advance_node, abandon_snapshots_node,
+                       abandon_events_node, commit_block_node),
       [&]() -> x23::Async<void> {
         if (invalid_consensus_value) {
           co_return;
@@ -3035,21 +3174,6 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         const JointCommitResult &joint_commit = commit_block_node.get();
         CHECK_EQ(joint_commit.db.result(), DbSchedResult::DbSchedResultOK);
         CHECK_EQ(joint_commit.event_commit, RPCError::kRPCNone);
-        // Do not publish the tip until both subsystems have committed it. Copy
-        // before clearing the caches because [committed_cache] may point into
-        // [validated_block_cache_].
-        CHECK_PTR(commit_plan.committed_cache);
-        last_committed_block_ = commit_plan.committed_cache->db_tip;
-        const size_t committed_tx_count =
-            commit_plan.committed_cache->txs.size();
-        // Be careful to not do [nominated_block_cache_ = {}]. We pre-allocate
-        // elements in the vectors in [nominated_block_cache_], so if we clear
-        // those vectors, we will experience segfaults because we will later
-        // attempt to read/write indices that do not exist.
-        nominated_block_cache_.clear_nomination();
-        validated_block_cache_.clear();
-
-        co_await scheduler_->increment_current_block();
         co_await Health::instance().set_current_block_height(
             last_committed_block_.value.proposal_header.block_height);
         MempoolMetrics::instance().current_block_height.record(
@@ -3065,12 +3189,10 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
                           remove_from_scheduler_size);
         debug("schedulercoord_commit_block ret");
         MempoolMetrics::instance().block_transactions.record(
-            static_cast<double>(committed_tx_count));
+            static_cast<double>(advance_node.get()));
         MempoolMetrics::instance().block_transaction_bytes.record(
             static_cast<double>(measure_block_node.get()));
-        // Read [last_commit_] only here, under [commit_lock_]: an attempt that
-        // reads it before closing the validation gate races the previous
-        // commit's write below, and only a commit has an interval to record.
+        // The commit reservation lasts through publication.
         MempoolMetrics::instance().last_commit_interval_ms.record(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 commit_started_at - last_commit_)
@@ -3175,7 +3297,7 @@ MempoolCoordinatorRpc::auth_data_changed(
     co_return;
   }
 
-  // Held through re-verification; block production waits on the same lock.
+  // The producer waits for the auth watermark before scheduling.
   InstrumentedCoroGuard cg(
       MempoolMetrics::instance().auth_changed_commit_lock_wait_seconds,
       MempoolMetrics::instance().auth_changed_commit_lock_hold_seconds);
@@ -3195,21 +3317,12 @@ MempoolCoordinatorRpc::auth_data_changed(
     }
   }
 
-  static TransactionHashBatch tx_hashes;
-  static SignedTransactionBatch txs;
-  tx_hashes.clear();
-  txs.clear();
+  TransactionHashBatch tx_hashes;
+  SignedTransactionHashBatch signed_hashes;
+  SignedTransactionBatch txs;
   for (const KeyChange &change : key_changes) {
-    // Get all txs for [change.address] and re-verify them. Remove any that fail
-    // verification.
-    static TransactionHashBatch change_tx_hashes;
-    static SignedTransactionBatch change_txs;
-    change_tx_hashes.clear();
-    change_txs.clear();
-    scheduler_->get_txs_for_account(change.address, change_tx_hashes,
-                                    change_txs);
-    tx_hashes += change_tx_hashes;
-    txs += change_txs;
+    scheduler_->invalidate_account_auth(change.address, tx_hashes,
+                                        signed_hashes, txs);
   }
   AuthErrorCodeBatch auth_ret =
       co_await verify_in_auth_rpcs(scheduler_->current_block(), txs);
@@ -3219,6 +3332,10 @@ MempoolCoordinatorRpc::auth_data_changed(
     const AuthErrorCode &code = auth_ret[i];
     if (code != AuthErrorCode::kAuthSuccess) {
       to_remove.push_back(tx_hashes[i]);
+    }
+    else {
+      scheduler_->confirm_committed_auth(txs[i].tx.invocation.invoked_address,
+                                         signed_hashes[i]);
     }
   }
   co_await scheduler_->remove_from_scheduler(to_remove);

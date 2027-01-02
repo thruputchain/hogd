@@ -1,12 +1,14 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstring>
 #include <exception>
 #include <format>
 #include <limits>
 #include <memory>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <string_view>
@@ -56,6 +58,7 @@
 #include "storage_cost.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/corosync.h"
 #include "x23/serialize.h"
 #include "x23/vec.h"
 
@@ -81,6 +84,50 @@ make_account_address(uint8_t i)
   addr[0] = i;
   return addr;
 }
+
+class GatedAuthDBRpc : public AuthDBRpc {
+public:
+  x23::CoroFutex<bool> paused{false};
+
+  x23::Async<bool> authdb_stage_snapshot_auth(BlockID id, BlockID parent,
+                                              KeyChangeChunk chunk)
+  {
+    co_await paused.wait(true);
+    co_return co_await AuthDBRpc::authdb_stage_snapshot_auth(id, parent,
+                                                             std::move(chunk));
+  }
+};
+
+class CountingAuthMempoolRpc : public AuthMempoolRpc {
+public:
+  std::atomic<size_t> committed{0};
+  std::atomic<size_t> speculative{0};
+  std::counting_semaphore<> snapshot_requests{0};
+  std::atomic<bool> truncate_next_reply{false};
+
+  x23::Async<AuthErrorCodeBatch>
+  authmempool_verify_transactions(BlockHeight height,
+                                  SignedTransactionBatch txs)
+  {
+    committed.fetch_add(txs.size());
+    return AuthMempoolRpc::authmempool_verify_transactions(height,
+                                                           std::move(txs));
+  }
+
+  x23::Async<AuthErrorCodeBatch>
+  authmempool_verify_snapshot_transactions(SnapshotAuthParent parent,
+                                           SignedTransactionBatch txs)
+  {
+    speculative.fetch_add(txs.size());
+    auto verifying = AuthMempoolRpc::authmempool_verify_snapshot_transactions(
+        parent, std::move(txs));
+    snapshot_requests.release();
+    auto results = co_await verifying;
+    if (truncate_next_reply.exchange(false) && !results.empty())
+      results.pop_back();
+    co_return results;
+  }
+};
 
 class MempoolTestInfra {
 public:
@@ -274,6 +321,15 @@ public:
   }
 
   RPCContext &db_context() { return *ctx_; }
+
+  AuthServer &auth_server() { return *auth_server_; }
+
+  x23::CoroFutex<bool> &pause_snapshot_delivery()
+  {
+    return auth_db_server_.impl()->paused;
+  }
+
+  CountingAuthMempoolRpc &auth_checks() { return *auth_mempool_server_.impl(); }
 
   // This getter is used by [auth_test.cc].
   MempoolCoordinatorRpc &mempool_coord_rpc()
@@ -551,8 +607,8 @@ private:
   RpcServer<MempoolExecutorRpc> sched_exec_server_;
 
   std::unique_ptr<AuthServer> auth_server_;
-  RpcServer<AuthDBRpc> auth_db_server_;
-  RpcServer<AuthMempoolRpc> auth_mempool_server_;
+  RpcServer<GatedAuthDBRpc> auth_db_server_;
+  RpcServer<CountingAuthMempoolRpc> auth_mempool_server_;
 };
 
 } // namespace hogd

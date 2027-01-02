@@ -143,6 +143,21 @@ that error unless you intend to discard its chain state. Deterministic signing
 keys remain the same, but fresh native account addresses differ from the old
 contract-wallet addresses.
 
+## Pipelined block production
+
+After height one, start from the committed tip or a locally validated
+child of the tip. Pass each proposed block's ID to the next
+`schedulercoord_propose_block` call. A coordinator can finish blocks N
+through N+K before sending the first commit. Commit in order or call
+`schedulercoord_discard_block` on the first unwanted proposal to release
+its suffix. The public tip tracks committed blocks.
+
+The load-generator coordinator accepts an optional lookahead, for example
+`coordinator MEMPOOL_ADDRESS LOADGEN_ADDRESS 2`. The default of zero keeps
+the existing overlap with disk sync. See the
+[prototype design](docs/speculative-block-production.md) for RPC ordering,
+parent-state reads, authorization checks and protocol limitations.
+
 ## Update instructions
 
 To update to the latest version in the upstream git repository, do the
