@@ -8,6 +8,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -267,6 +268,38 @@ std::string
 backend_param_name(const ::testing::TestParamInfo<RamdbBackend> &info)
 {
   return info.param == RamdbBackend::kRust ? "Rust" : "Cpp";
+}
+
+TEST_P(CommitSyncBoundaryTest, DenseLayerPreservesDistinctKeysAndBaseMisses)
+{
+  CommitHarness h(GetParam());
+  const auto original = make_addr(200);
+  h.commit_genesis(original, 1000);
+  auto &base = h.ctx->get_db();
+  auto changes = std::make_shared<ChangeSet>(base, /*compute_hash=*/false);
+  // Fill 170 of 256 slots, including colliding probe sequences.
+  constexpr uint8_t kRows = 170;
+  for (uint8_t i = 1; i <= kRows; ++i) {
+    AddressAuthData row{};
+    row.last_written_height = i;
+    changes->stage_auth(
+        {.address = make_addr(i), .auth_data = x23::Ptr<AddressAuthData>(row)});
+  }
+
+  HogDbDAO parent(RAMDB(base.get_ramdb(), {RAMDB::index(changes)}));
+  auto empty = std::make_shared<ChangeSet>(parent, /*compute_hash=*/false);
+  HogDbDAO child(RAMDB(parent.get_ramdb(), {RAMDB::index(empty)}));
+  for (uint8_t i = 1; i <= kRows; ++i) {
+    auto row = child.read_address_auth_data(make_addr(i));
+    ASSERT_TRUE(row);
+    EXPECT_EQ(row->last_written_height, i);
+  }
+  auto untouched = child.read_address_auth_data(original);
+  ASSERT_TRUE(untouched);
+  EXPECT_EQ(untouched->last_written_height, 0);
+  auto missing = child.read_address_auth_data(make_addr(201));
+  ASSERT_FALSE(missing);
+  EXPECT_EQ(missing.error(), HogDbCode::kNotFound);
 }
 
 TEST_P(CommitSyncBoundaryTest, ClosedLayersShadowOlderWritesAndPinStorage)

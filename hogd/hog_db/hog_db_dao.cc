@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -13,7 +15,6 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -42,6 +43,7 @@
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
+#include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/change_set.h"
 #include "hogd/hog_db/db_hash.h"
 #include "hogd/hog_db/hog_types.h"
@@ -54,20 +56,29 @@
 namespace hogd {
 
 struct RAMDB::Layer {
-  // apply() consumes the change vectors. Keep their backing arenas alive
-  // and index copies of the spans so children can finish reading across it.
+  // apply() consumes the per-thread vectors. Keep the arenas alive and copy
+  // only the spans. No per-key allocation or rehash while opening a child.
   std::shared_ptr<ChangeSet> owner;
-  struct KeyHash {
-    size_t operator()(std::string_view key) const
-    {
-      return SipHash24::get_default()(std::as_bytes(std::span(key)));
-    }
+  std::vector<MaterializedChange> rows;
+  struct Slot {
+    uint32_t tag;
+    uint32_t row; // One-based, zero means empty.
   };
-  std::unordered_map<std::string_view, MaterializedChange, KeyHash> rows;
+  std::vector<Slot> slots;
 
-  static std::string_view key(std::span<const std::byte> k)
+  // Probe by the low bits of the hash. The high bits rule out most misses
+  // without touching a row. Always check the entire key before accepting it.
+  size_t probe(uint64_t hash, std::span<const std::byte> key) const
   {
-    return {reinterpret_cast<const char *>(k.data()), k.size()};
+    const auto mask = slots.size() - 1;
+    size_t i = hash & mask;
+    while (slots[i].row != 0) {
+      if (slots[i].tag == hash >> 32 && rows[slots[i].row - 1].key() == key) {
+        break;
+      }
+      i = (i + 1) & mask;
+    }
+    return i;
   }
 };
 
@@ -76,11 +87,21 @@ RAMDB::index(std::shared_ptr<ChangeSet> changes)
 {
   auto layer = std::make_shared<Layer>();
   auto lock = changes->changes_.lock_threads();
+  size_t count = 0;
+  changes->changes_.for_each(lock,
+                             [&](const auto &part) { count += part.size(); });
+  CHECK_LE(count, std::numeric_limits<uint32_t>::max());
+  layer->rows.reserve(count);
+  // Leave at least a third of the table empty for short, terminating probes.
+  layer->slots.resize(std::bit_ceil(count + count / 2 + 1));
   changes->changes_.for_each(lock, [&](const auto &part) {
     for (const auto &row : part) {
-      const auto [_, inserted] =
-          layer->rows.emplace(Layer::key(row.key()), row);
-      CHECK(inserted);
+      const auto hash = SipHash24::get_default()(row.key());
+      auto &slot = layer->slots[layer->probe(hash, row.key())];
+      CHECK_EQ(slot.row, 0U);
+      layer->rows.push_back(row);
+      slot = {.tag = static_cast<uint32_t>(hash >> 32),
+              .row = static_cast<uint32_t>(layer->rows.size())};
     }
   });
   layer->owner = std::move(changes);
@@ -90,13 +111,14 @@ RAMDB::index(std::shared_ptr<ChangeSet> changes)
 HogDbStatus<DBItem>
 RAMDB::lookup(std::span<const std::byte> key)
 {
+  const auto hash = SipHash24::get_default()(key);
   auto *view = this;
   for (; view->base_; view = view->base_) {
     for (const auto &layer : view->layers_) {
-      auto it = layer->rows.find(Layer::key(key));
-      if (it == layer->rows.end())
+      const auto index = layer->slots[layer->probe(hash, key)].row;
+      if (index == 0)
         continue;
-      const auto &row = it->second;
+      const auto &row = layer->rows[index - 1];
       if (row.op == MaterializedChange::Op::kRemove)
         return HogDbError(HogDbCode::kNotFound);
       return DBItem{.type = row.type,
