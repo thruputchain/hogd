@@ -93,28 +93,32 @@ remove_indices(x23::XdrVec<T> &remove_from, const x23::Vec<size_t> &indices)
 x23::Async<void>
 hash_transactions(const SignedTransactionBatch &txs,
                   TransactionHashBatch &tx_hashes,
-                  SignedTransactionHashBatch &signed_tx_hashes)
+                  SignedTransactionHashBatch &signed_tx_hashes,
+                  size_t encoded_bytes)
 {
   tx_hashes.resize(txs.size());
   signed_tx_hashes.resize(txs.size());
+  auto hash_range = [&](ChunkRange chunk) {
+    for (size_t i = chunk.start; i < chunk.end; i++) {
+      const SignedTransactionHashes hashes = hash_signed_transaction(txs[i]);
+      tx_hashes[i] = hashes.tx_hash;
+      signed_tx_hashes[i] = hashes.signed_tx_hash;
+    }
+  };
+  if (run_batch_inline(txs.size(), encoded_bytes)) {
+    hash_range({.start = 0, .end = txs.size()});
+    co_return;
+  }
   const std::vector<ChunkRange> chunks =
       make_chunks(txs.size(), available_parallelism());
   std::vector<x23::Async<void>> handles;
   handles.reserve(chunks.size());
   for (const ChunkRange &chunk : chunks) {
-    handles.push_back([](const ChunkRange *chunk,
-                         const SignedTransactionBatch &txs,
-                         TransactionHashBatch &tx_hashes,
-                         SignedTransactionHashBatch &signed_tx_hashes) noexcept
-                          -> x23::Async<void> {
-      co_await default_coropoll().pool_.bg();
-      for (size_t i = chunk->start; i < chunk->end; i++) {
-        const SignedTransactionHashes hashes = hash_signed_transaction(txs[i]);
-        tx_hashes[i] = hashes.tx_hash;
-        signed_tx_hashes[i] = hashes.signed_tx_hash;
-      }
-      co_return;
-    }(&chunk, txs, tx_hashes, signed_tx_hashes));
+    handles.push_back(
+        [](ChunkRange chunk, auto &hash_range) noexcept -> x23::Async<void> {
+          co_await default_coropoll().pool_.bg();
+          hash_range(chunk);
+        }(chunk, hash_range));
   }
   co_await AsyncJoin::all(handles);
   co_return;
@@ -470,6 +474,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch)
       MempoolMetrics::instance().ingestion_commit_lock_wait_seconds,
       MempoolMetrics::instance().ingestion_commit_lock_hold_seconds);
   x23::Dag submit_dag("schedulercoord_submit_unvetted", default_threadpool());
+  const size_t batch_bytes = batch.xdr.size();
 
   auto decode_node =
       submit_dag.async<void>("decode batch", [&]() -> x23::Async<void> {
@@ -505,11 +510,14 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch)
         co_return;
       });
 
-  auto hash_node = submit_dag.async<void>(
-      "hash transactions", submit_dag.after(decode_node),
-      [&, tx_hashes, signed_tx_hashes]() -> x23::Async<void> {
-        co_await hash_transactions(*txs, *tx_hashes, *signed_tx_hashes);
-      });
+  auto hash_node =
+      submit_dag.async<void>("hash transactions", submit_dag.after(decode_node),
+                             [&, tx_hashes,
+                              signed_tx_hashes]() -> x23::Async<void> {
+                               co_await hash_transactions(*txs, *tx_hashes,
+                                                          *signed_tx_hashes,
+                                                          batch_bytes);
+                             });
 
   auto verify_node = submit_dag.async<AuthErrorCodeBatch>(
       "verify transactions", submit_dag.after(ready_node, hash_node),
@@ -660,7 +668,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch)
         const SchedGatewaySubmitOutcomeBatch add_outcomes =
             co_await scheduler_->add_txs(
                 *txs, *tx_hashes, *signed_tx_hashes,
-                Scheduler::CachedVariant::kSubmitUnvetted);
+                Scheduler::CachedVariant::kSubmitUnvetted, batch_bytes);
         CHECK_EQ(add_outcomes.size(), txs->size());
         CHECK_EQ(original_indices->size(), txs->size());
         SignedTransactionBatch admitted_txs;
@@ -676,11 +684,9 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch)
         *txs = std::move(admitted_txs);
         MempoolMetrics::instance().accepted_unvetted_tx_count.increment(
             txs->size());
-        // [commit_guard] is a smart pointer that has a [reset()] method just
-        // like [x23::CoroGuard]. clang-tidy prefers that we dereference
-        // [commit_guard] with [*] below rather than write
-        // [commit_guard->reset()], just so that this is more readable.
-        (*commit_guard).reset();
+        // An inline add never leaves this stack, so resuming the next waiter
+        // here would nest one admission per queued submission.
+        commit_guard->reset_no_yield(default_threadpool());
         co_return;
       });
 
@@ -689,11 +695,15 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch)
       [&, txs]() -> x23::Async<void> {
         pending_detached_coroutines_.fetch_add(1, std::memory_order_acquire);
         [](MempoolCoordinatorRpc &coord,
-           std::shared_ptr<SignedTransactionBatch> txs) -> x23::Detached {
+           std::shared_ptr<SignedTransactionBatch> txs,
+           size_t batch_bytes) -> x23::Detached {
           // We serialize and send the response in a detached coroutine so that
           // the admission RPC does not wait on the coordinator notification.
+          // The admitted txs are a subset of the submission, so its encoded
+          // size bounds theirs.
           ParallelBatch response;
-          if (auto status = co_await t_to_parallel_batch(*txs, response);
+          if (auto status =
+                  co_await t_to_parallel_batch(*txs, response, batch_bytes);
               !status) {
             error("failed to encode vetted transactions: {}", status.error());
             coord.pending_detached_coroutines_.fetch_sub(
@@ -703,7 +713,7 @@ MempoolCoordinatorRpc::submit_unvetted(ParallelSignedTransactionBatch batch)
           co_await coord.coord_client_->coordscheduler_notify_vetted(response);
           coord.pending_detached_coroutines_.fetch_sub(
               1, std::memory_order_release);
-        }(*this, txs);
+        }(*this, txs, batch_bytes);
         co_return;
       });
 
@@ -771,6 +781,7 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
       MempoolMetrics::instance().ingestion_commit_lock_wait_seconds,
       MempoolMetrics::instance().ingestion_commit_lock_hold_seconds);
   x23::Dag submit_dag("schedulercoord_submit_vetted", default_threadpool());
+  const size_t batch_bytes = batch.xdr.size();
 
   auto decode_node =
       submit_dag.async<void>("decode batch", [&]() -> x23::Async<void> {
@@ -787,11 +798,14 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
         co_return;
       });
 
-  auto hash_node = submit_dag.async<void>(
-      "hash transactions", submit_dag.after(decode_node),
-      [&, tx_hashes, signed_tx_hashes]() -> x23::Async<void> {
-        co_await hash_transactions(*txs, *tx_hashes, *signed_tx_hashes);
-      });
+  auto hash_node =
+      submit_dag.async<void>("hash transactions", submit_dag.after(decode_node),
+                             [&, tx_hashes,
+                              signed_tx_hashes]() -> x23::Async<void> {
+                               co_await hash_transactions(*txs, *tx_hashes,
+                                                          *signed_tx_hashes,
+                                                          batch_bytes);
+                             });
 
   auto verify_node = submit_dag.async<AuthErrorCodeBatch>(
       "verify transactions", submit_dag.after(hash_node),
@@ -830,14 +844,13 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
         // validation executes, so they replace other encodings of their
         // bodies.
         co_await scheduler_->add_txs(*txs, *tx_hashes, *signed_tx_hashes,
-                                     Scheduler::CachedVariant::kSubmitVetted);
+                                     Scheduler::CachedVariant::kSubmitVetted,
+                                     batch_bytes);
         MempoolMetrics::instance().accepted_vetted_tx_count.increment(
             txs->size());
-        // [commit_guard] is a smart pointer that has a [reset()] method just
-        // like [x23::CoroGuard]. clang-tidy prefers that we dereference
-        // [commit_guard] with [*] below rather than write
-        // [commit_guard->reset()], just so that this is more readable.
-        (*commit_guard).reset();
+        // An inline add never leaves this stack, so resuming the next waiter
+        // here would nest one admission per queued submission.
+        commit_guard->reset_no_yield(default_threadpool());
         co_return;
       });
 

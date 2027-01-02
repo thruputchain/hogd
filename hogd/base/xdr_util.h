@@ -195,6 +195,22 @@ xdr_cpu_to_be(T value)
 // to/from a parallel batch.
 constexpr size_t kNumThreadsForParallelBatch = 20;
 
+// Run a batch on the calling thread only if it is small; the byte bound keeps
+// a few large transactions from tying up an RPC read loop.
+inline constexpr size_t kMinParallelBatchSize = 32;
+inline constexpr size_t kMaxInlineBatchBytes = 64 * 1024;
+
+constexpr bool
+run_batch_inline(size_t num_objects, size_t num_bytes)
+{
+  return num_objects < kMinParallelBatchSize &&
+         num_bytes <= kMaxInlineBatchBytes;
+}
+
+// Encoded size for callers that do not know it. Such batches keep the pool
+// dispatch: sizing nested XDR just to decide would itself walk the batch.
+inline constexpr size_t kUnknownEncodedBytes = SIZE_MAX;
+
 // [max_objects] for input this node produced itself.  Grep it to find every
 // decode that trusts its source.
 inline constexpr size_t kNoBatchSizeLimit = SIZE_MAX;
@@ -270,54 +286,62 @@ parallel_batch_to_t(const ParallelBatch &parallel, x23::XdrVec<T> &objs,
 
   const std::vector<ChunkRange> chunks =
       make_chunks(parallel.segment_tokens.size(), kNumThreadsForParallelBatch);
+  auto decode_chunk = [&](ChunkRange chunk) {
+    for (size_t i = chunk.start; i < chunk.end; i++) {
+      const unsigned int num_segment_tokens = parallel.segment_tokens[i];
+      const unsigned int num_segment_bytes = parallel.segment_bytes[i];
+
+      size_t inner_obj_offset = 0;
+      size_t inner_xdr_offset = 0;
+      for (size_t j = 0; j < num_segment_tokens; j++) {
+        if (inner_xdr_offset >= num_segment_bytes) {
+          info("failed to deserialize: segment {} claims {} tokens but "
+               "byte offset {} reached segment size {}",
+               i, num_segment_tokens, inner_xdr_offset, num_segment_bytes);
+          return false;
+        }
+
+        const size_t obj_idx = obj_offsets[i] + inner_obj_offset;
+        auto num_consumed = x23::try_deserialize_from(
+            &objs[obj_idx],
+            x23::BufView(&parallel.xdr[byte_offsets[i] + inner_xdr_offset],
+                         num_segment_bytes - inner_xdr_offset));
+        if (!num_consumed) [[unlikely]] {
+          info("failed to deserialize: {}", num_consumed.error());
+          return false;
+        }
+        inner_obj_offset++;
+        inner_xdr_offset += *num_consumed;
+        // if inner_xdr_offset > num_segment_bytes, then try_deserialize_from
+        // would have read beyond the end of the supplied buffer.
+        CHECK_LE(inner_xdr_offset, num_segment_bytes);
+      }
+
+      if (inner_xdr_offset != num_segment_bytes) {
+        info("failed to deserialize: segment {} left {} trailing bytes", i,
+             num_segment_bytes - inner_xdr_offset);
+        return false;
+      }
+    }
+    return true;
+  };
+  // Empty segments cost a scan but no payload bytes, so cap their count too.
+  if (run_batch_inline(total_segment_tokens, parallel.xdr.size()) &&
+      parallel.segment_tokens.size() <= kNumThreadsForParallelBatch) {
+    bool ret = true;
+    for (ChunkRange chunk : chunks) {
+      ret = decode_chunk(chunk) && ret;
+    }
+    co_return ret;
+  }
   x23::Vec<x23::Async<bool>> handles;
   handles.reserve(chunks.size());
-  for (const ChunkRange &chunk : chunks) {
-    handles.push_back([](const ChunkRange &chunk, const ParallelBatch &parallel,
-                         x23::XdrVec<T> &objs,
-                         const std::vector<size_t> &byte_offsets,
-                         const std::vector<size_t> &obj_offsets) noexcept
-                          -> x23::Async<bool> {
-      co_await default_coropoll().pool_.bg();
-
-      for (size_t i = chunk.start; i < chunk.end; i++) {
-        const unsigned int num_segment_tokens = parallel.segment_tokens[i];
-        const unsigned int num_segment_bytes = parallel.segment_bytes[i];
-
-        size_t inner_obj_offset = 0;
-        size_t inner_xdr_offset = 0;
-        for (size_t j = 0; j < num_segment_tokens; j++) {
-          if (inner_xdr_offset >= num_segment_bytes) {
-            info("failed to deserialize: segment {} claims {} tokens but "
-                 "byte offset {} reached segment size {}",
-                 i, num_segment_tokens, inner_xdr_offset, num_segment_bytes);
-            co_return false;
-          }
-
-          const size_t obj_idx = obj_offsets[i] + inner_obj_offset;
-          auto num_consumed = x23::try_deserialize_from(
-              &objs[obj_idx],
-              x23::BufView(&parallel.xdr[byte_offsets[i] + inner_xdr_offset],
-                           num_segment_bytes - inner_xdr_offset));
-          if (!num_consumed) [[unlikely]] {
-            info("failed to deserialize: {}", num_consumed.error());
-            co_return false;
-          }
-          inner_obj_offset++;
-          inner_xdr_offset += *num_consumed;
-          // if inner_xdr_offset > num_segment_bytes, then try_deserialize_from
-          // would have read beyond the end of the supplied buffer.
-          CHECK_LE(inner_xdr_offset, num_segment_bytes);
-        }
-
-        if (inner_xdr_offset != num_segment_bytes) {
-          info("failed to deserialize: segment {} left {} trailing bytes", i,
-               num_segment_bytes - inner_xdr_offset);
-          co_return false;
-        }
-      }
-      co_return true;
-    }(chunk, parallel, objs, byte_offsets, obj_offsets));
+  for (ChunkRange chunk : chunks) {
+    handles.push_back(
+        [](ChunkRange range, auto &decode) noexcept -> x23::Async<bool> {
+          co_await default_coropoll().pool_.bg();
+          co_return decode(range);
+        }(chunk, decode_chunk));
   }
   const std::vector<bool> decoded = co_await AsyncJoin::all(handles);
   co_return std::ranges::all_of(decoded, std::identity{});
@@ -327,7 +351,8 @@ parallel_batch_to_t(const ParallelBatch &parallel, x23::XdrVec<T> &objs,
 // joined.
 template<std::ranges::contiguous_range R>
 [[nodiscard]] inline x23::Async<x23::XdrStatus<void>>
-append_to_parallel_batch(const R &input, ParallelBatch &parallel)
+append_to_parallel_batch(const R &input, ParallelBatch &parallel,
+                         size_t encoded_bytes = kUnknownEncodedBytes)
 {
   using T = std::ranges::range_value_t<R>;
   const x23::span<const T> objs(input);
@@ -345,10 +370,6 @@ append_to_parallel_batch(const R &input, ParallelBatch &parallel)
       co_return x23::XdrError{x23::XdrErrorCode::kMalformed};
     }
   }
-  x23::Vec<x23::Async<x23::XdrStatus<void>>> handles;
-  handles.reserve(chunks.size());
-  x23::Vec<x23::XdrVec<std::uint8_t>> xdrs;
-  xdrs.resize(chunks.size(), {});
   const size_t byte_offset = parallel.xdr.size();
   parallel.segment_bytes.resize(segment_offset + chunks.size(), 0);
   parallel.segment_tokens.resize(segment_offset + chunks.size(), 0);
@@ -357,6 +378,33 @@ append_to_parallel_batch(const R &input, ParallelBatch &parallel)
                                             byte_offset) /
                                                sizeof(T) / 3) *
                      sizeof(T) * 3));
+  x23::XdrStatus<void> result;
+  auto undo_on_error = [&] {
+    if (!result) {
+      parallel.segment_bytes.resize(segment_offset);
+      parallel.segment_tokens.resize(segment_offset);
+      parallel.xdr.resize(byte_offset);
+    }
+  };
+  // Segment boundaries are part of the wire encoding. Keep the same chunks
+  // even when serializing directly into the destination on this thread.
+  if (run_batch_inline(objs.size(), encoded_bytes)) {
+    for (size_t i = 0; i < chunks.size() && result; i++) {
+      const size_t start = parallel.xdr.size();
+      for (size_t j = chunks[i].start; j < chunks[i].end && result; j++) {
+        result = x23::try_serialize_to(&parallel.xdr, objs[j]);
+      }
+      parallel.segment_tokens[segment_offset + i] =
+          chunks[i].end - chunks[i].start;
+      parallel.segment_bytes[segment_offset + i] = parallel.xdr.size() - start;
+    }
+    undo_on_error();
+    co_return result;
+  }
+  x23::Vec<x23::Async<x23::XdrStatus<void>>> handles;
+  handles.reserve(chunks.size());
+  x23::Vec<x23::XdrVec<std::uint8_t>> xdrs;
+  xdrs.resize(chunks.size(), {});
   for (size_t i = 0; i < chunks.size(); i++) {
     handles.push_back([](const ChunkRange &chunk,
                          x23::XdrVec<std::uint8_t> &xdr,
@@ -380,7 +428,6 @@ append_to_parallel_batch(const R &input, ParallelBatch &parallel)
   }
   const std::vector<x23::XdrStatus<void>> statuses =
       co_await AsyncJoin::all(handles);
-  x23::XdrStatus<void> result;
   for (size_t i = 0; i < chunks.size(); i++) {
     const x23::XdrStatus<void> &status = statuses[i];
     if (!result) {
@@ -400,20 +447,17 @@ append_to_parallel_batch(const R &input, ParallelBatch &parallel)
       parallel.xdr += xdrs[i];
     }
   }
-  if (!result) {
-    parallel.segment_bytes.resize(segment_offset);
-    parallel.segment_tokens.resize(segment_offset);
-    parallel.xdr.resize(byte_offset);
-  }
+  undo_on_error();
   co_return result;
 }
 
 template<std::ranges::contiguous_range R>
 [[nodiscard]] inline x23::Async<x23::XdrStatus<void>>
-t_to_parallel_batch(const R &objs, ParallelBatch &parallel)
+t_to_parallel_batch(const R &objs, ParallelBatch &parallel,
+                    size_t encoded_bytes = kUnknownEncodedBytes)
 {
   parallel = {};
-  return append_to_parallel_batch(objs, parallel);
+  return append_to_parallel_batch(objs, parallel, encoded_bytes);
 }
 
 template<std::size_t N>

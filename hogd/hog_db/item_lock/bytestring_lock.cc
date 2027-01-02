@@ -3,7 +3,7 @@
 #include <cassert>
 
 #include "db_conflict.hh"
-#include "hogd/base/span.h"
+#include "hogd/base/span.h" // IWYU pragma: keep
 #include "hogd/base/types.h"
 #include "hogd/hog_db/change_set.h"
 #include "hogd/hog_db/hog_db_dao.h"
