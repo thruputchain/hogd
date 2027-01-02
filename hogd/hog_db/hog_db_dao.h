@@ -279,7 +279,7 @@ public:
     return read<DBItem>(
         key, [](auto &db, const auto &query) { return db.get(query); },
         [](const LayerHit &hit) {
-          return DBItem{.type = hit.row->type, .value = hit.pin()};
+          return DBItem{.type = hit.row->type(), .value = hit.pin()};
         });
   }
 
@@ -293,7 +293,7 @@ public:
         },
         [&](const LayerHit &hit) -> HogDbStatus<void> {
           const auto value = hit.row->value();
-          if (hit.row->type != type || value.size() != val_out.size())
+          if (hit.row->type() != type || value.size() != val_out.size())
             return HogDbError(HogDbCode::kTypeMismatch);
           std::ranges::copy(value, val_out.begin());
           return {};
@@ -309,7 +309,7 @@ public:
           return db.get_if_type(query, type);
         },
         [&](const LayerHit &hit) -> HogDbStatus<OwningSpan<const std::byte>> {
-          if (hit.row->type != type)
+          if (hit.row->type() != type)
             return HogDbError(HogDbCode::kTypeMismatch);
           return hit.pin();
         });
@@ -326,7 +326,7 @@ public:
   {
     return read<uint8_t>(
         key, [](auto &db, const auto &query) { return db.get_type(query); },
-        [](const LayerHit &hit) { return hit.row->type; });
+        [](const LayerHit &hit) { return hit.row->type(); });
   }
 
   HogDbStatus<void> put(std::span<const std::byte> key, uint8_t type,
@@ -466,10 +466,27 @@ private:
   RAMDB *base_ = nullptr;
   Layers layers_;
 
-  // The caller owns the view during a read. Only a span escaping that
-  // read needs to keep a reference to the layer.
+  // The arena stores just the key for a deletion and key, type, value
+  // for a put. An empty value still has a type byte.
+  struct Slot {
+    const std::byte *bytes;
+    uint32_t item_len;
+    uint16_t key_len;
+    uint16_t tag;
+
+    std::span<const std::byte> key() const { return {bytes, key_len}; }
+    bool removed() const { return item_len == key_len; }
+    uint8_t type() const { return std::to_integer<uint8_t>(bytes[key_len]); }
+    std::span<const std::byte> value() const
+    {
+      return std::span(bytes, item_len).subspan(key_len + 1);
+    }
+  };
+  static_assert(sizeof(Slot) == 16);
+
+  // Only a span escaping the read needs to keep a reference to the layer.
   struct LayerHit {
-    const MaterializedChange *row;
+    const Slot *row;
     const std::shared_ptr<const Layer> *owner;
     OwningSpan<const std::byte> pin() const
     {
@@ -493,7 +510,7 @@ private:
         return backend(*rust, key);
       return backend(base_->cpp_db(), query).transform_error(to_hog_db_error);
     }
-    if (hit->row->op == MaterializedChange::Op::kRemove)
+    if (hit->row->removed())
       return HogDbError(HogDbCode::kNotFound);
     return overlay(*hit);
   }
