@@ -25,15 +25,6 @@
 
 namespace hogd {
 
-// Whether a view may run at `stated` against a snapshot whose tip is at
-// `tip_timepoint` (both Unix nanoseconds): the next real block cannot be
-// earlier than the tip, so neither can a view of it.
-constexpr bool
-view_block_timepoint_admissible(TimePoint tip_timepoint, TimePoint stated)
-{
-  return stated >= tip_timepoint;
-}
-
 // Executor-owned read-only invocation server exposed to the public RPC gateway.
 // The response height is captured from the DbTip used to construct the
 // execution snapshot for the successful attempt.
@@ -58,6 +49,22 @@ public:
   viewgateway_view_batch(ViewGatewayBatchQuery query);
 
   void shut_down();
+
+  // Whether a view may run at `stated` against a snapshot whose tip is at
+  // `tip_timepoint` (both Unix nanoseconds): the next real block cannot be
+  // earlier than the tip, so neither can a view of it.
+  static constexpr bool view_block_timepoint_admissible(TimePoint tip_timepoint,
+                                                        TimePoint stated)
+  {
+    return stated >= tip_timepoint;
+  }
+
+  static ViewGatewayResult
+  view_gateway_result_from_raw_view_result(BlockHeight height,
+                                           ExpectedViewResult raw);
+
+  static TransactionViewQuery
+  normalize_public_view_query(TransactionViewQuery query);
 
   // Signal that the current ViewState should be replaced with a fresh
   // snapshot before the next view attempt.  This is a no-op if there is
@@ -170,11 +177,5 @@ public:
     : RpcServer(db_executor_address, event_host, event_exec_port, view_traces)
   {}
 };
-
-ViewGatewayResult
-view_gateway_result_from_raw_view_result(BlockHeight height,
-                                         ExpectedViewResult raw);
-
-TransactionViewQuery normalize_public_view_query(TransactionViewQuery query);
 
 } // namespace hogd
