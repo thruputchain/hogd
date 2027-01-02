@@ -568,6 +568,15 @@ class HeightOrderedMockAuthDBRpc {
 public:
   using rpc_service = AuthDB1;
 
+  static bool authdb_stage_snapshot_auth(BlockID /*id*/, BlockID /*parent*/,
+                                         const KeyChangeChunk & /*chunk*/)
+  {
+    return false;
+  }
+  static void authdb_discard_snapshot_auth(BlockID /*id*/,
+                                           BlockHeight /*height*/)
+  {}
+
   x23::Async<void> authdb_forward_key_changes_chunk(KeyChangeChunk chunk)
   {
     const BlockHeight height = chunk.height;
