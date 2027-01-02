@@ -309,16 +309,17 @@ CoroPollImpl::try_check(int timeout)
   return 0;
 }
 
-void
+RefPtr<WriteBuffer>
 CoroPollImpl::reset(BorrowedFd fd)
 {
   auto fdp = getfd(fd);
-  fdp->buf_clear();
+  auto w = fdp->buf_clear();
 #if X23_FD_TRACE
   *fdp->info_.take() =
       std::format("fd {} reset stack trace\n{}", fd.get(), stacktrace());
 #endif // X23_FD_TRACE
   setmode(fdp, FdState::Mode::kFree);
+  return w;
 }
 
 void
