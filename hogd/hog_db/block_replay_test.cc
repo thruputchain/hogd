@@ -88,6 +88,8 @@
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invoke_tx.h"
+#include "hogd/hog_db/ramdb_test_support.h"
+#include "hogd/hog_db/rust_ramdb.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/storage_cost/storage_cost_model.h"
@@ -734,14 +736,13 @@ describe(const Genesis &genesis)
 // A fresh database.
 class Chain {
 public:
-  explicit Chain(const Genesis &genesis = {})
+  Chain(const Genesis &genesis, RamdbBackend backend)
   {
     auto dir = Directory::open_temporary();
     CHECK(dir.has_value());
     path_ = dir->get_path();
-    auto db = Database::open(path_, Database::estimate_heap_size(10_MiB), 0);
-    CHECK(db.has_value());
-    dao_ = std::make_unique<HogDbDAO>(RAMDB(std::move(*db)));
+    dao_ = std::make_unique<HogDbDAO>(
+        TestRamdb::open(path_, Database::estimate_heap_size(10_MiB), backend));
     for (size_t a = 0; a < kAddresses; ++a) {
       auto const &balance = genesis.balance[a];
       if (balance.has_value()) {
@@ -988,7 +989,6 @@ struct ProposedBlock {
 
 struct Shape {
   size_t blocks = 3;
-  size_t validators = 2;
   size_t max_transactions = 5;
   // The most frames a transaction pushes before its root frame.
   size_t max_child_frames = 3;
@@ -1686,10 +1686,18 @@ struct Totals {
   size_t unaffordable = 0;
 };
 
+class ReplayTest : public testing::Test {
+protected:
+  AuthChangeSubscriptionManager subscription_manager_;
+  BackgroundCommitWorker background_commit_worker_ =
+      BackgroundCommitWorker(subscription_manager_, nullptr);
+};
+
 } // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
-class BlockReplayTest : public testing::Test {
+class BlockReplayTest : public ReplayTest,
+                        public testing::WithParamInterface<RamdbBackend> {
 protected:
   static constexpr BlockExecutionMode kProposal =
       BlockExecutionMode::kBlockExecutionModeProposal;
@@ -1730,18 +1738,22 @@ protected:
                          const std::vector<std::vector<KeyDelta>> &batches,
                          const StorageLongHash &proposed)
   {
-    Chain chain(genesis);
-    OpenBlock block = open(chain, kValidation);
-    for (size_t i = 0; i < batches.size(); ++i) {
-      auto tx = block.begin_transaction();
-      ASSERT_EQ(try_push(*tx, batches[i]), Pushed::kAccepted)
-          << "a validator cannot take the locks of transaction " << i
-          << ", which the proposer committed: " << why_;
-      ASSERT_TRUE(tx->commit().has_value());
+    for (auto backend : TestRamdb::kBackends) {
+      SCOPED_TRACE(
+          std::format("validator {}", RustRamdb::backend_name(backend)));
+      Chain chain(genesis, backend);
+      OpenBlock block = open(chain, kValidation);
+      for (size_t i = 0; i < batches.size(); ++i) {
+        auto tx = block.begin_transaction();
+        ASSERT_EQ(try_push(*tx, batches[i]), Pushed::kAccepted)
+            << "a validator cannot take the locks of transaction " << i
+            << ", which the proposer committed: " << why_;
+        ASSERT_TRUE(tx->commit().has_value());
+      }
+      expect_sound(block.finish({}));
+      EXPECT_EQ(chain.tip(), proposed)
+          << "the validator reached a different state than the proposer";
     }
-    expect_sound(block.finish({}));
-    EXPECT_EQ(digest(chain.tip()), digest(proposed))
-        << "the validator reached a different state than the proposer";
   }
 
   // Runs one transaction that a proposer executes as two pushes: [child], for
@@ -1765,7 +1777,7 @@ protected:
     committed_ = false;
     root.push_back(nonce_at(1));
 
-    Chain chain(genesis);
+    Chain chain(genesis, GetParam());
     OpenBlock block = open(chain, kProposal);
     {
       auto tx = block.begin_transaction();
@@ -1802,7 +1814,7 @@ protected:
     KeyDelta insert = insert_at(1, 0, {0xd4});
     insert.exclusive = exclusive;
 
-    Chain chain(genesis);
+    Chain chain(genesis, GetParam());
     OpenBlock block = open(chain, kProposal);
     commit_one(block, {insert, nonce_at(1)});
     const std::optional<QueueEntry> seen = concurrent_head(block, 1, 0);
@@ -1827,9 +1839,6 @@ protected:
   // Whether the proposer of run_two_pushes committed its transaction.
   bool committed_ = false;
   std::string why_;
-  AuthChangeSubscriptionManager subscription_manager_;
-  BackgroundCommitWorker background_commit_worker_ =
-      BackgroundCommitWorker(subscription_manager_, nullptr);
 };
 
 //
@@ -1852,7 +1861,7 @@ protected:
 // go to one of them. The owner cannot cover 12008, so the validator refuses a
 // transaction that is in the block.
 //
-TEST_F(BlockReplayTest, QueueInsertAfterADeletionAnEarlierFramePushed)
+TEST_P(BlockReplayTest, QueueInsertAfterADeletionAnEarlierFramePushed)
 {
   run_two_pushes(bytestring_whose_owner_holds(5000), {deletion_at(1, 0)},
                  {insert_at(1, 0, {0xa1})});
@@ -1860,7 +1869,7 @@ TEST_F(BlockReplayTest, QueueInsertAfterADeletionAnEarlierFramePushed)
 
 // The same after any other change of type: here the earlier frame overwrote
 // the bytestring with a shorter one.
-TEST_F(BlockReplayTest, QueueInsertAfterABytestringAnEarlierFramePushed)
+TEST_P(BlockReplayTest, QueueInsertAfterABytestringAnEarlierFramePushed)
 {
   run_two_pushes(bytestring_whose_owner_holds(5000), {bytes_at(1, 0, 1)},
                  {insert_at(1, 0, {0xa1})});
@@ -1871,7 +1880,7 @@ TEST_F(BlockReplayTest, QueueInsertAfterABytestringAnEarlierFramePushed)
 // before its root frame pushed. A change that follows an exclusive one stays
 // exclusive, though not permanently so (#3006), and the validator, which sees
 // only the unflagged push, takes the shared lock.
-TEST_F(BlockReplayTest, QueueInsertPushedWithTheExclusiveFlagAndThenWithout)
+TEST_P(BlockReplayTest, QueueInsertPushedWithTheExclusiveFlagAndThenWithout)
 {
   KeyDelta flagged = insert_at(1, 0, {0xa1});
   flagged.exclusive = true;
@@ -1881,7 +1890,7 @@ TEST_F(BlockReplayTest, QueueInsertPushedWithTheExclusiveFlagAndThenWithout)
 
 // Control: an owner that can cover either reservation. Both sides commit and
 // charge the same.
-TEST_F(BlockReplayTest, QueueInsertAfterADeletionAnEarlierFramePushedRichOwner)
+TEST_P(BlockReplayTest, QueueInsertAfterADeletionAnEarlierFramePushedRichOwner)
 {
   run_two_pushes(bytestring_whose_owner_holds(kBalanceAtStart),
                  {deletion_at(1, 0)}, {insert_at(1, 0, {0xa1})});
@@ -1903,7 +1912,7 @@ TEST_F(BlockReplayTest, QueueInsertAfterADeletionAnEarlierFramePushedRichOwner)
 // kInvalidExecutorBehavior. That is not a conflict: the proposer's executor
 // reports the transaction as unrecoverable.
 //
-TEST_F(BlockReplayTest, QueueRecreatedAfterAFrameConsumedItsOwnInsert)
+TEST_P(BlockReplayTest, QueueRecreatedAfterAFrameConsumedItsOwnInsert)
 {
   KeyDelta consumed{.kind = KeyDelta::Kind::kQueue, .address = 1, .key = 0};
   consumed.queue.consume.status(RetrocausalQueueConsume::kRcqConsume);
@@ -1924,13 +1933,13 @@ TEST_F(BlockReplayTest, QueueRecreatedAfterAFrameConsumedItsOwnInsert)
 // checked, and is refused. Had it asked first, the insert would have been
 // refused instead.
 //
-TEST_F(BlockReplayTest, EntryInsertedUnderAnExclusiveLockPeekedAtByAnother)
+TEST_P(BlockReplayTest, EntryInsertedUnderAnExclusiveLockPeekedAtByAnother)
 {
   run_insert_then_peek(/*exclusive=*/true);
 }
 
 // Control: without the flag the observation shares the queue's lock.
-TEST_F(BlockReplayTest, EntryInsertedWithoutAnExclusiveLockPeekedAtByAnother)
+TEST_P(BlockReplayTest, EntryInsertedWithoutAnExclusiveLockPeekedAtByAnother)
 {
   run_insert_then_peek(/*exclusive=*/false);
 }
@@ -1940,13 +1949,13 @@ TEST_F(BlockReplayTest, EntryInsertedWithoutAnExclusiveLockPeekedAtByAnother)
 // fails and the transaction goes on without the consume. What it read is
 // recorded for the transaction, not for the frame, so the validator's push
 // still lists it.
-TEST_F(BlockReplayTest, EntryInsertedUnderAnExclusiveLockConsumedByAFailedFrame)
+TEST_P(BlockReplayTest, EntryInsertedUnderAnExclusiveLockConsumedByAFailedFrame)
 {
   const Genesis genesis;
   KeyDelta insert = insert_at(1, 0, {0xd4});
   insert.exclusive = true;
 
-  Chain chain(genesis);
+  Chain chain(genesis, GetParam());
   OpenBlock block = open(chain, kProposal);
   commit_one(block, {insert, nonce_at(1)});
   ASSERT_FALSE(HasFatalFailure());
@@ -1976,22 +1985,32 @@ TEST_F(BlockReplayTest, EntryInsertedUnderAnExclusiveLockConsumedByAFailedFrame)
   expect_replayable(genesis, {{insert, nonce_at(1)}, reader}, chain.tip());
 }
 
+INSTANTIATE_TEST_SUITE_P(Proposers, BlockReplayTest,
+                         testing::ValuesIn(TestRamdb::kBackends),
+                         TestRamdb::param_name);
+
 // NOLINTNEXTLINE(misc-use-internal-linkage)
-class RandomBlockReplayTest : public BlockReplayTest,
+class RandomBlockReplayTest : public ReplayTest,
                               public testing::WithParamInterface<uint64_t> {
 protected:
-  // Runs the case [seed] generates. Returns false if it failed.
-  bool run_case(uint64_t seed, const Shape &shape, Totals *totals)
+  // The first proposer records the state at each height. The others must
+  // reach the same states from the same seed.
+  bool run_case(uint64_t seed, const Shape &shape, RamdbBackend backend,
+                std::vector<StorageLongHash> &hashes, Totals *totals)
   {
     Rng rng(seed);
     std::vector<std::string> log;
     const Genesis genesis = random_genesis(rng, shape);
     log.push_back(describe(genesis));
-    Chain proposer_chain(genesis);
+    Chain proposer_chain(genesis, backend);
+    // Start with the proposer's backend so each validator gets each
+    // shuffled schedule once across the runs of this seed.
+    auto validators = TestRamdb::kBackends;
+    std::ranges::rotate(validators, std::ranges::find(validators, backend));
     std::vector<std::unique_ptr<Chain>> validator_chains;
-    validator_chains.reserve(shape.validators);
-    for (size_t i = 0; i < shape.validators; ++i) {
-      validator_chains.push_back(std::make_unique<Chain>(genesis));
+    validator_chains.reserve(validators.size());
+    for (auto validator : validators) {
+      validator_chains.push_back(std::make_unique<Chain>(genesis, validator));
     }
     std::vector<UsedNonce> used_nonces;
     uint64_t next_nonce = 1;
@@ -2020,15 +2039,24 @@ protected:
           return fail(problems);
         }
       }
+      if (b == hashes.size()) {
+        hashes.push_back(proposed.hash);
+      }
+      else if (proposed.hash != hashes[b]) {
+        return fail({"expected proposer state " + digest(hashes[b])});
+      }
       ++totals->blocks;
       totals->transactions += proposed.transactions;
       totals->committed += proposed.committed.size();
       totals->pushes += proposed.pushes;
       totals->conflicts += proposed.conflicts;
       totals->unaffordable += proposed.unaffordable;
-      for (auto &chain : validator_chains) {
-        if (auto problems = validate(*chain, background_commit_worker_, height,
-                                     proposed, rng, log);
+      for (size_t i = 0; i < validator_chains.size(); ++i) {
+        SCOPED_TRACE(std::format("validator {}",
+                                 RustRamdb::backend_name(validators[i])));
+        if (auto problems =
+                validate(*validator_chains[i], background_commit_worker_,
+                         height, proposed, rng, log);
             !problems.empty()) {
           return fail(problems);
         }
@@ -2058,9 +2086,17 @@ protected:
     Totals totals;
     size_t failed = 0;
     for (uint64_t seed = first_seed; seed < first_seed + cases; ++seed) {
-      if (!run_case(seed, shape, &totals) && ++failed >= 3) {
-        break;
+      std::vector<StorageLongHash> hashes;
+      for (auto backend : TestRamdb::kBackends) {
+        SCOPED_TRACE(
+            std::format("proposer {}", RustRamdb::backend_name(backend)));
+        if (!run_case(seed, shape, backend, hashes, &totals)) {
+          ++failed;
+          break;
+        }
       }
+      if (failed >= 3)
+        break;
     }
     std::cout << std::format(
         "{} blocks, {} transactions, {} committed; {} pushes, {} conflicts, "
