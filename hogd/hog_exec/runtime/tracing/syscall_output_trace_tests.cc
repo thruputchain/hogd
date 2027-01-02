@@ -179,6 +179,7 @@ public:
 class SyscallOutputTraceTest : public ::testing::Test,
                                public NativeContractTestFramework {
 protected:
+  // The root frame's budget: make_tx's limit adds the replay-nonce charge.
   constexpr static GasAmount kGasLimit = 100'000;
   constexpr static ContractAddress kAddr = make_contract_address(0);
 
@@ -201,13 +202,12 @@ protected:
   SignedTransaction make_tx()
   {
     return SignedTransaction{
-        .tx = Transaction{.invocation =
-                              Invocation{.invoked_address = kAddr,
-                                         .entrypoint =
-                                             entrypoint_from_method_id(0),
-                                         .gas_limit = kGasLimit,
-                                         .calldata = {}},
-                          .uniquifier = make_new_uniquifier()}};
+        .tx = Transaction{
+            .invocation = Invocation{.invoked_address = kAddr,
+                                     .entrypoint = entrypoint_from_method_id(0),
+                                     .gas_limit = kReplayNonceCost + kGasLimit,
+                                     .calldata = {}},
+            .uniquifier = make_new_uniquifier()}};
   }
 };
 
