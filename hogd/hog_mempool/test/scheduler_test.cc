@@ -222,6 +222,37 @@ TEST(Scheduler, AddVettedTx)
   EXPECT_EQ(scheduler->size(), 1UL);
 }
 
+TEST(Scheduler, ReleasePeerReservationsBeforeFirstAccountAdmission)
+{
+  MempoolTestInfra server;
+  const auto scheduler = server.mempool_coord_rpc().scheduler();
+  const auto account = make_account_address(99);
+  fib_client_t fib(account);
+  const auto txs = generate_unsigned_txs(fib, 2);
+  const auto hashes = hash_txs(txs);
+  x23::CoroGuard guard;
+  [&]() -> x23::Async<void> { co_await guard(scheduler->global_lock_); }()();
+  scheduler->reserve_validated_txs(txs, hashes);
+  EXPECT_EQ(scheduler->size(), 0);
+  EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
+  for (size_t i = 0; i < txs.size(); ++i) {
+    EXPECT_FALSE(scheduler->is_pending(txs[i], hashes[i]));
+    EXPECT_EQ(scheduler->find_tx(hashes[i]), nullptr);
+    EXPECT_EQ(scheduler->find_signed_tx(sha256(txs[i])), nullptr);
+  }
+
+  // Discard one reservation and commit the other while neither has a signing.
+  scheduler->restore_reservations(TransactionHashBatch{hashes[0]});
+  guard.reset();
+  scheduler->remove_from_scheduler(
+      x23::span<const TransactionHash>(hashes.data() + 1, 1))();
+  server.set_native_tokens(account, kNativeTokenAgeGroupToSchedule, /*age=*/0,
+                           txs.front().tx.invocation.gas_limit * txs.size());
+  scheduler->add_txs(txs, hashes)();
+  EXPECT_EQ(scheduler->size(), txs.size());
+  EXPECT_TRUE(cache_matches_runqueue(*scheduler, 0));
+}
+
 TEST(Scheduler, AddVettedTxFromUnknownAccount)
 {
   const ContractAddress kUnknownAccount = make_account_address(99);

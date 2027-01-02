@@ -6902,9 +6902,28 @@ TEST(Mempool, RepairsSigningAuthorizedOnlyOnPendingParent)
   EXPECT_TRUE(nominated_hashes(next.proposed_block().proposal).empty());
   rpc.schedulercoord_discard_block(next.proposed_block().block_id)();
   EXPECT_EQ(rpc.scheduler()->size(), 0UL);
+  auto extension = propose_block(server, peer);
+  ASSERT_EQ(extension.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_EQ(rpc.scheduler()->find_tx(sha256(weak.tx)), nullptr);
   ASSERT_EQ(commit_block(server, tip, first),
             SchedulerCommitOutcome::SchedulerCommitOK);
+
+  // The threshold now permits ordinary admission. The peer block still
+  // owns the reservation until we drop its last local descendant.
+  submit();
+  ASSERT_NE(rpc.scheduler()->find_signed_tx(hash), nullptr);
+  EXPECT_EQ(rpc.scheduler()->size(), 0UL);
+  EXPECT_TRUE(cache_matches_runqueue(*rpc.scheduler(), 1));
+  rpc.schedulercoord_discard_block(extension.proposed_block().block_id)();
+  EXPECT_EQ(rpc.scheduler()->size(), 1UL);
+  EXPECT_TRUE(cache_matches_runqueue(*rpc.scheduler(), 0));
+  auto retry = propose_block(server, peer);
+  ASSERT_EQ(retry.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  EXPECT_EQ(retry.proposed_block().proposal, next.proposed_block().proposal);
   ASSERT_EQ(rpc.schedulercoord_commit_block(peer.id, peer.value)(),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  EXPECT_EQ(rpc.scheduler()->tx_cache_size(), 0UL);
+  ASSERT_EQ(commit_block(server, peer, retry.proposed_block()),
             SchedulerCommitOutcome::SchedulerCommitOK);
   EXPECT_EQ(
       rpc.schedcoord_lookup_transaction_outcomes({sha256(weak.tx)})[0].height,

@@ -229,8 +229,14 @@ Scheduler::reserve_validated_txs(const SignedTransactionBatch &txs,
     const auto &account = tx.invocation.invoked_address;
     const TxKey key{.expiry_block_height = tx.uniquifier.block_expiry_height,
                     .tx_hash = hashes[i]};
-    auto [state, lock] = get_account_state(account);
-    removed += state->txs.erase(key);
+    auto [state, lock] = accounts_.find(account);
+    if (!state || !state->txs.erase(key)) {
+      // A fork-local repair has no admitted signing and may have no account
+      // state. Reserve just the hash under the same locks as admission.
+      txs_by_body_.find_or_insert(hashes[i], nullptr);
+      continue;
+    }
+    ++removed;
     if (state->txs.empty()) {
       lock.unlock();
       ready_accounts_.erase(get_account_key(account));
@@ -776,14 +782,10 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
   // deadlock.
   if (!account_state->auth_epoch)
     account_state->auth_epoch = std::make_shared<AuthEpoch>();
-  const auto [tx_ptr, txs_lock, inserted] = txs_by_body_.find_or_insert(
-      tx_hash, std::make_shared<TxValue>(
-                   TxValue{.tx = tx,
-                           .tx_hash = tx_hash,
-                           .signed_tx_hash = signed_tx_hash,
-                           .auth_epoch = account_state->auth_epoch}));
+  const auto [tx_ptr, txs_lock, inserted] =
+      txs_by_body_.find_or_insert(tx_hash, nullptr);
   CHECK_PTR(tx_ptr);
-  if (!inserted) {
+  if (*tx_ptr) {
     if (on_variant == CachedVariant::kSubmitUnvetted ||
         (*tx_ptr)->signed_tx_hash == signed_tx_hash) {
       return false;
@@ -823,12 +825,31 @@ Scheduler::add_txs_helper(const SignedTransaction &tx,
     txs_.insert_or_assign(signed_tx_hash, std::move(replacement));
     return false;
   }
+  *tx_ptr = std::make_shared<TxValue>(
+      TxValue{.tx = tx,
+              .tx_hash = tx_hash,
+              .signed_tx_hash = signed_tx_hash,
+              .auth_epoch = account_state->auth_epoch});
   CHECK_PTR(txs_.insert(signed_tx_hash, *tx_ptr).first);
   // [txs_by_body_.find_or_insert()] acquires a lock, so the increment to
   // [tx_cache_size_] happens after the tx is added to the cache from the
   // perspective of anyone accessing the tx in the cache.
   tx_cache_size_.fetch_add(1, std::memory_order_relaxed);
-  return account_state->txs.insert({key, *tx_ptr}).second;
+  // Filling a peer reservation makes the signing visible only to lookup.
+  return inserted && account_state->txs.insert({key, *tx_ptr}).second;
+}
+
+std::shared_ptr<Scheduler::TxValue>
+Scheduler::release_reservation(const TransactionHash &hash)
+{
+  auto [slot, lock] = txs_by_body_.find(hash);
+  if (!slot)
+    return {};
+  if (*slot)
+    return *slot;
+  const auto removed = txs_by_body_.remove(hash, lock);
+  CHECK_EQ(removed, 1UL);
+  return {};
 }
 
 void
@@ -861,7 +882,7 @@ Scheduler::is_pending(const SignedTransaction & /*tx*/,
                       const TransactionHash &tx_hash)
 {
   const auto [tx_value_ptr, lock] = txs_by_body_.find(tx_hash);
-  return tx_value_ptr != nullptr;
+  return tx_value_ptr != nullptr && *tx_value_ptr != nullptr;
 }
 
 x23::Async<SchedGatewaySubmitOutcomeBatch>
@@ -1632,15 +1653,9 @@ Scheduler::remove_from_scheduler(x23::span<const TransactionHash> tx_hashes)
             // are on the runqueue and remove them. We cannot skip this step and
             // just remove txs from the cache, even if the *nominated* block is
             // being committed rather than a *validated* block.
-            std::shared_ptr<TxValue> tx_value;
-            {
-              const auto [tx_value_ptr, txs_lock] =
-                  scheduler.txs_by_body_.find(tx_hash);
-              // A closed peer block can outlive its admission cache entry.
-              if (!tx_value_ptr)
-                continue;
-              tx_value = *tx_value_ptr;
-            }
+            const auto tx_value = scheduler.release_reservation(tx_hash);
+            if (!tx_value)
+              continue;
 
             const SignedTransaction &tx = tx_value->tx;
             const ContractAddress &account = tx.tx.invocation.invoked_address;
