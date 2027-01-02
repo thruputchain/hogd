@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -30,6 +31,10 @@ using test_program::r_type;
 using test_program::s_type;
 using test_program::u_type;
 
+// A register value no case's instructions produce, so a case that expects it
+// back shows the register was not written.
+constexpr uint32_t kUntouchedSentinel = 0xa5a5a5a5U;
+
 struct RegValue {
   size_t index = 0;
   uint32_t value = 0;
@@ -52,10 +57,9 @@ struct ConformanceCase {
   Trap expected_trap = Trap::kNone;
   bool expected_halted = true;
   uint32_t expected_halt_code = 0;
-  bool check_pc = true;
   uint32_t expected_pc = 0;
-  bool check_gas_consumed = false;
-  uint64_t expected_gas_consumed = 0;
+  // Unset: the case does not pin gas.
+  std::optional<uint64_t> expected_gas_consumed;
   std::vector<RegValue> expected_regs;
   std::vector<MemoryValue> expected_memory;
 };
@@ -110,7 +114,6 @@ conformance_cases()
                 r_type(0, 2, 1, 3, 6), r_type(0, 2, 1, 4, 7),
                 r_type(0, 2, 1, 6, 8), r_type(0, 2, 1, 7, 9), 0x00000073U},
        .expected_pc = 40,
-       .check_gas_consumed = true,
        .expected_gas_consumed = 10,
        .expected_regs = {{3, 4},
                          {4, 10},
@@ -179,7 +182,6 @@ conformance_cases()
       {.name = "fence_is_ordering_noop_in_single_threaded_vm",
        .code = {addi(1, 0, 1), 0x0000000fU, addi(2, 1, 2), 0x00000073U},
        .expected_pc = 16,
-       .check_gas_consumed = true,
        .expected_gas_consumed = 4,
        .expected_regs = {{1, 1}, {2, 3}}},
       {.name = "ebreak_is_deterministic_runtime_trap",
@@ -188,7 +190,6 @@ conformance_cases()
        .expected_trap = Trap::kBreakpoint,
        .expected_halted = true,
        .expected_pc = 4,
-       .check_gas_consumed = true,
        .expected_gas_consumed = 2,
        .expected_regs = {{1, 7}}},
       {.name = "unimp_is_deterministic_invalid_instruction_trap",
@@ -197,7 +198,6 @@ conformance_cases()
        .expected_trap = Trap::kInvalidInstruction,
        .expected_halted = true,
        .expected_pc = 4,
-       .check_gas_consumed = true,
        .expected_gas_consumed = 2,
        .expected_regs = {{1, 7}}},
       {.name = "unaligned_load_reassembles_little_endian",
@@ -205,7 +205,6 @@ conformance_cases()
                 s_type(2, 1, 2, 0), addi(3, 1, 1), load(4, 2, 3, 0),
                 0x00000073U},
        .expected_pc = 28,
-       .check_gas_consumed = true,
        .expected_gas_consumed = (6 * kBaseInstructionGas) + kWideLoadGas,
        .expected_regs = {{4, 0x00deadbeU}},
        .expected_memory = {{32, {0xef, 0xbe, 0xad, 0xde}}}},
@@ -215,20 +214,18 @@ conformance_cases()
        .initial_memory = {{32,
                            {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11}}},
        .expected_pc = 20,
-       .check_gas_consumed = true,
        .expected_gas_consumed = 5,
        .expected_memory = {{32,
                             {0x11, 0xef, 0xbe, 0xad, 0xde, 0x11, 0x11, 0x11}}}},
       {.name = "unaligned_out_of_bounds_load_traps_bad_memory",
        .code = {addi(1, 0, 253), load(2, 2, 1, 0), 0x00000073U},
-       .initial_regs = {{2, 0}},
+       .initial_regs = {{2, kUntouchedSentinel}},
        .expected_result = StepResult::kTrap,
        .expected_trap = Trap::kBadMemory,
        .expected_halted = true,
        .expected_pc = 4,
-       .check_gas_consumed = true,
        .expected_gas_consumed = kBaseInstructionGas + kWideLoadGas,
-       .expected_regs = {{2, 0}}},
+       .expected_regs = {{2, kUntouchedSentinel}}},
       {.name = "taken_branch_to_bad_pc_traps_after_gas",
        .code = {addi(1, 0, 1), b_type(0, 1, 1, 12), addi(2, 0, 1)},
        .initial_regs = {{2, 0}},
@@ -236,7 +233,6 @@ conformance_cases()
        .expected_trap = Trap::kBadPc,
        .expected_halted = true,
        .expected_pc = 4,
-       .check_gas_consumed = true,
        .expected_gas_consumed = kBaseInstructionGas + kBranchInstructionGas,
        .expected_regs = {{2, 0}}},
       {.name = "out_of_gas_has_no_partial_mutation",
@@ -246,7 +242,6 @@ conformance_cases()
        .expected_trap = Trap::kOutOfGas,
        .expected_halted = true,
        .expected_pc = 0,
-       .check_gas_consumed = true,
        .expected_gas_consumed = 0,
        .expected_regs = {{1, 0}}},
   };
@@ -291,12 +286,10 @@ TEST_P(Rv32ConformanceTest, matchesExpectedMachineState)
     EXPECT_EQ(machine.halt_code(), test_case.expected_halt_code)
         << test_case.name;
   }
-  if (test_case.check_pc) {
-    EXPECT_EQ(machine.pc(), test_case.expected_pc) << test_case.name;
-  }
-  if (test_case.check_gas_consumed) {
+  EXPECT_EQ(machine.pc(), test_case.expected_pc) << test_case.name;
+  if (test_case.expected_gas_consumed.has_value()) {
     EXPECT_EQ(test_case.gas_limit - machine.gas_remaining(),
-              test_case.expected_gas_consumed)
+              test_case.expected_gas_consumed.value())
         << test_case.name;
   }
   for (const RegValue &reg : test_case.expected_regs) {
