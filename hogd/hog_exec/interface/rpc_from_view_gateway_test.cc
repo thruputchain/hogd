@@ -271,12 +271,30 @@ public:
     ASSERT_TRUE(tx.commit_transaction()().has_value());
   }
 
-  static ViewGatewayBatchQuery single_read_batch()
+  // A gateway on the framework's database, or on the one serving `db_port`.
+  ViewGatewayRpc
+  make_gateway(View::Traces traces = View::Traces::kOmitted,
+               std::optional<std::uint16_t> db_port = std::nullopt)
   {
-    return ViewGatewayBatchQuery{.calls = {make_read_query()},
+    return ViewGatewayRpc(std::format("localhost:{}",
+                                      db_port.value_or(
+                                          framework_.get_db_exec_port())),
+                          "localhost", framework_.get_event_exec_port(),
+                          traces);
+  }
+
+  static ViewGatewayBatchQuery
+  make_batch(decltype(ViewGatewayBatchQuery::calls) calls)
+  {
+    return ViewGatewayBatchQuery{.calls = std::move(calls),
                                  .min_height = {},
                                  .budget_millis = 30'000,
                                  .max_response_bytes = 1'048'576};
+  }
+
+  static ViewGatewayBatchQuery single_read_batch()
+  {
+    return make_batch({make_read_query()});
   }
 
   static TransactionViewQuery make_read_query()
@@ -303,10 +321,7 @@ TEST_F(ViewGatewayRefreshTest, ViewRefreshesAfterCommittedBlock)
   commit_bytestring("old-value");
   framework_.advance_block();
 
-  std::string db_addr =
-      std::format("localhost:{}", framework_.get_db_exec_port());
-  ViewGatewayRpc gateway(db_addr, "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
 
   // First view warms the gateway's ViewState cache.
   ViewGatewayResult r1 = gateway.viewgateway_view(make_read_query())();
@@ -353,10 +368,7 @@ TEST_F(ViewGatewayRefreshTest, RefreshWithNoNewBlockIsHarmless)
   commit_bytestring("value");
   framework_.advance_block();
 
-  std::string db_addr =
-      std::format("localhost:{}", framework_.get_db_exec_port());
-  ViewGatewayRpc gateway(db_addr, "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
 
   ViewGatewayResult r1 = gateway.viewgateway_view(make_read_query())();
   ASSERT_EQ(r1.outcome(), ViewGatewayOutcome::ViewGatewayOk);
@@ -396,10 +408,7 @@ TEST_F(ViewGatewayRefreshTest, ShutdownDuringRefreshClearsPinUnderTheLock)
   commit_bytestring("value");
   framework_.advance_block();
 
-  std::string db_addr =
-      std::format("localhost:{}", framework_.get_db_exec_port());
-  ViewGatewayRpc gateway(db_addr, "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
 
   // A view pins [current_view_block_id_] to a non-zero id, so the worker's
   // read of it is the one that matters rather than an early-out on zero.
@@ -426,10 +435,7 @@ TEST_F(ViewGatewayRefreshTest, IntroMismatchAndViewAfterShutdown)
   commit_bytestring("value");
   framework_.advance_block();
 
-  std::string db_addr =
-      std::format("localhost:{}", framework_.get_db_exec_port());
-  ViewGatewayRpc gateway(db_addr, "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
 
   EXPECT_EQ(gateway.viewgateway_intro(protocol_from_text("not-a-protocol")),
             ViewGatewayIntroOutcome::ViewGatewayIntroMismatchedProtocol);
@@ -450,10 +456,7 @@ TEST_F(ViewGatewayRefreshTest, ViewOmitsTraceUnlessIncluded)
   commit_bytestring("value");
   framework_.advance_block();
 
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   x23::Defer cleanup([&] { gateway.shut_down(); });
 
   ViewGatewayResult result = gateway.viewgateway_view(make_read_query())();
@@ -472,10 +475,7 @@ TEST_F(ViewGatewayRefreshTest, ViewsIncludeTheirTraces)
   commit_bytestring("value");
   framework_.advance_block();
 
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kIncluded);
+  auto gateway = make_gateway(View::Traces::kIncluded);
   x23::Defer cleanup([&] { gateway.shut_down(); });
 
   ViewGatewayResult result = gateway.viewgateway_view(make_read_query())();
@@ -507,10 +507,7 @@ TEST_F(ViewGatewayRefreshTest, RotationOnStaleSnapshotServesFreshHeight)
   commit_bytestring("value-0");
   framework_.advance_block();
 
-  std::string db_addr =
-      std::format("localhost:{}", framework_.get_db_exec_port());
-  ViewGatewayRpc gateway(db_addr, "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
 
   ViewGatewayResult warm = gateway.viewgateway_view(make_read_query())();
   ASSERT_EQ(warm.outcome(), ViewGatewayOutcome::ViewGatewayOk);
@@ -552,10 +549,7 @@ TEST_F(ViewGatewayRefreshTest, ViewNormalizesFlagsEndToEnd)
   commit_bytestring("value");
   framework_.advance_block();
 
-  std::string db_addr =
-      std::format("localhost:{}", framework_.get_db_exec_port());
-  ViewGatewayRpc gateway(db_addr, "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
 
   auto query = make_read_query();
   query.invoke_flags = std::to_underlying(InvokeFlag::TryInvoke) |
@@ -669,11 +663,8 @@ public:
   static ViewGatewayBatchQuery make_batch_with_gas(GasAmount first,
                                                    GasAmount second)
   {
-    return ViewGatewayBatchQuery{.calls = {make_read_query_with_gas(first),
-                                           make_read_query_with_gas(second)},
-                                 .min_height = {},
-                                 .budget_millis = 30'000,
-                                 .max_response_bytes = 1'048'576};
+    return make_batch(
+        {make_read_query_with_gas(first), make_read_query_with_gas(second)});
   }
 };
 
@@ -681,10 +672,7 @@ TEST_F(ViewGatewayGasCapTest, ViewGasIsCappedAtTheChainsMaxTxGas)
 {
   commit_bytestring("value");
   framework_.advance_block();
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   x23::Defer cleanup([&] { gateway.shut_down(); });
 
   ViewGatewayResult at_cap =
@@ -709,10 +697,7 @@ TEST_F(ViewGatewayGasCapTest, BatchGasIsCappedInAggregate)
 {
   commit_bytestring("value");
   framework_.advance_block();
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   x23::Defer cleanup([&] { gateway.shut_down(); });
 
   constexpr GasAmount kHalf = kChainMaxTxGas / 2;
@@ -745,10 +730,7 @@ TEST_F(ViewGatewayRefreshTest, ViewCalldataIsCappedAtTheChainsMaxCalldataLen)
 {
   commit_bytestring("value");
   framework_.advance_block();
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   x23::Defer cleanup([&] { gateway.shut_down(); });
 
   auto query_with_calldata_len = [](size_t len) {
@@ -776,10 +758,7 @@ TEST_F(ViewGatewayRefreshTest, ViewCalldataIsCappedAtTheChainsMaxCalldataLen)
     second.invocation.gas_limit = kDefaultMaxTxGas / 2;
     auto first = make_read_query();
     first.invocation.gas_limit = kDefaultMaxTxGas / 2;
-    return ViewGatewayBatchQuery{.calls = {first, second},
-                                 .min_height = {},
-                                 .budget_millis = 30'000,
-                                 .max_response_bytes = 1'048'576};
+    return make_batch({first, second});
   };
   EXPECT_EQ(gateway
                 .viewgateway_view_batch(
@@ -857,10 +836,7 @@ public:
     ContractTraitClient<view_gateway_test::ViewGatewayTest> client(kAddr);
     second.invocation = client.make_invocation<u8"read_value">(
         10'000'000, NativeContractTestFramework::make_storage_key("other_key"));
-    return ViewGatewayBatchQuery{.calls = {first, second},
-                                 .min_height = {},
-                                 .budget_millis = 30'000,
-                                 .max_response_bytes = 1'048'576};
+    return make_batch({first, second});
   }
 
   // One view attempt on the current snapshot, judged against a tip whose
@@ -927,10 +903,7 @@ TEST_F(ViewGatewayBatchTest, RejectsAViewStatedBeforeTheTip)
 {
   commit_bytestring("value");
   framework_.advance_block();
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   x23::Defer cleanup([&] { gateway.shut_down(); });
 
   constexpr TimePoint kTip = 5'000;
@@ -958,10 +931,7 @@ TEST_F(ViewGatewayBatchTest, PreservesClaimsForOrdinaryAndWalletInvocations)
   framework_.write_deployment(address, contract);
   commit_bytestring("value");
   framework_.advance_block();
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   x23::Defer cleanup([&] { gateway.shut_down(); });
 
   ContractTraitClient<authclaim_test::AuthClaimTest> ordinary(address);
@@ -1045,10 +1015,7 @@ TEST_F(ViewGatewayBatchTest, ReturnsOrderedResultsAtOneHeight)
 {
   commit_bytestring("value");
   framework_.advance_block();
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   auto query = batch();
   auto first = gateway.viewgateway_view(query.calls[0])();
   auto second = gateway.viewgateway_view(query.calls[1])();
@@ -1073,10 +1040,7 @@ TEST_F(ViewGatewayBatchTest, IsolatesWritesAndPreservesCallerAndMixedOutcomes)
   framework_.write_deployment(address, contract);
   framework_.setup_grant_storage_token(address, 1'000'000'000);
   framework_.advance_block();
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   x23::Defer cleanup([&] { gateway.shut_down(); });
   ContractTraitClient<manual_revert_test::ManualRevertTest> client(address);
   auto read = make_query();
@@ -1089,10 +1053,7 @@ TEST_F(ViewGatewayBatchTest, IsolatesWritesAndPreservesCallerAndMixedOutcomes)
   auto write = read;
   write.invocation =
       client.make_invocation<u8"test_basic_manual_revert">(10'000'000, false);
-  ViewGatewayBatchQuery query{.calls = {write, read},
-                              .min_height = {},
-                              .budget_millis = 30'000,
-                              .max_response_bytes = 1'048'576};
+  auto query = make_batch({write, read});
   for (uint32_t mode = 0; mode < 3; ++mode) {
     auto call = read;
     call.parent_address =
@@ -1124,9 +1085,7 @@ TEST_F(ViewGatewayBatchTest, MinimumHeightUsesSharedRefreshWithoutRequestingOne)
   framework_.advance_block();
   RpcServer<ControlledViewDb> proxy(framework_.get_db_exec_port());
   proxy.start_server(0);
-  ViewGatewayRpc gateway(std::format("localhost:{}", proxy.port()), "localhost",
-                         framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway(View::Traces::kOmitted, proxy.port());
   stop_refresh_worker(gateway);
   auto warm = gateway.viewgateway_view(make_read_query())();
   const auto height = warm.payload().height;
@@ -1159,10 +1118,7 @@ TEST_F(ViewGatewayBatchTest, MinimumHeightUsesSharedRefreshWithoutRequestingOne)
 
 TEST_F(ViewGatewayBatchTest, RejectsInvalidBatchBeforeExecution)
 {
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   auto invalid = [&](ViewGatewayBatchQuery query) {
     EXPECT_EQ(gateway.viewgateway_view_batch(std::move(query))().outcome(),
               ViewGatewayBatchOutcome::ViewGatewayBatchInvalidRequest);
@@ -1189,10 +1145,7 @@ TEST_F(ViewGatewayBatchTest, InvalidCallRejectsTheWholeGroup)
 {
   commit_bytestring("value");
   framework_.advance_block();
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   x23::Defer cleanup([&] { gateway.shut_down(); });
   auto query = batch();
   query.calls[1].parent_address = kAddr;
@@ -1204,10 +1157,7 @@ TEST_F(ViewGatewayBatchTest, UsesGatewayBudgetsInsteadOfProtocolDefaults)
 {
   commit_bytestring("value");
   framework_.advance_block();
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   x23::Defer cleanup([&] { gateway.shut_down(); });
   auto query = batch();
   query.calls.resize(17, query.calls[0]);
@@ -1224,10 +1174,7 @@ TEST_F(ViewGatewayBatchTest, EachCallKeepsItsOwnGasLimit)
 {
   commit_bytestring("value");
   framework_.advance_block();
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   x23::Defer cleanup([&] { gateway.shut_down(); });
   auto query = batch();
   query.calls[1] = query.calls[0];
@@ -1248,19 +1195,13 @@ TEST_F(ViewGatewayBatchTest, EachCallKeepsItsOwnGasLimit)
 TEST_F(ViewGatewayBatchTest, IncludesEventsInTheAggregateResponseLimit)
 {
   framework_.advance_block();
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   x23::Defer cleanup([&] { gateway.shut_down(); });
   ContractTraitClient<view_gateway_test::ViewGatewayTest> client(kAddr);
   auto call = make_query();
   call.invocation =
       client.make_invocation<u8"emit_events">(10'000'000, uint32_t{64});
-  ViewGatewayBatchQuery query{.calls = {call},
-                              .min_height = {},
-                              .budget_millis = 30'000,
-                              .max_response_bytes = 1'048'576};
+  auto query = make_batch({call});
   auto result = gateway.viewgateway_view_batch(query)();
   ASSERT_EQ(result.outcome(), ViewGatewayBatchOutcome::ViewGatewayBatchOk);
   ASSERT_EQ(result.payload().results[0].output.status_code(),
@@ -1279,10 +1220,7 @@ TEST_F(ViewGatewayBatchTest, DiscardsPartialResultsFromAnAbandonedSnapshot)
 {
   commit_bytestring("old-value");
   framework_.advance_block();
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   auto warm = gateway.viewgateway_view(make_read_query())();
   // The cached first read succeeds on the old state; the uncached second
   // read sees its invalidation. Hold that state across the commit explicitly.
@@ -1301,10 +1239,7 @@ TEST_F(ViewGatewayBatchTest, DeadlineAndShutdownFailTheWholeGroup)
 {
   commit_bytestring("value");
   framework_.advance_block();
-  ViewGatewayRpc gateway(std::format("localhost:{}",
-                                     framework_.get_db_exec_port()),
-                         "localhost", framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway();
   EXPECT_EQ(pinned_attempt(gateway, batch(), false, true).outcome(),
             ViewGatewayBatchOutcome::ViewGatewayBatchDeadlineExceeded);
   gateway.shut_down();
@@ -1318,9 +1253,7 @@ TEST_F(ViewGatewayBatchTest, PublicBatchRestartsEveryCallAfterAbandonment)
   framework_.advance_block();
   RpcServer<ControlledViewDb> proxy(framework_.get_db_exec_port());
   proxy.start_server(0);
-  ViewGatewayRpc gateway(std::format("localhost:{}", proxy.port()), "localhost",
-                         framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway(View::Traces::kOmitted, proxy.port());
   x23::Defer cleanup([&] { gateway.shut_down(); });
   stop_refresh_worker(gateway);
   std::vector<std::size_t> calls;
@@ -1359,9 +1292,7 @@ TEST_F(ViewGatewayBatchTest, PublicBatchStopsAfterThreeAbandonedAttempts)
   framework_.advance_block();
   RpcServer<ControlledViewDb> proxy(framework_.get_db_exec_port());
   proxy.start_server(0);
-  ViewGatewayRpc gateway(std::format("localhost:{}", proxy.port()), "localhost",
-                         framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway(View::Traces::kOmitted, proxy.port());
   x23::Defer cleanup([&] { gateway.shut_down(); });
   stop_refresh_worker(gateway);
   std::vector<std::size_t> calls;
@@ -1396,9 +1327,7 @@ TEST_F(ViewGatewayBatchTest, PublicBatchStopsWhenBudgetExpiresAfterFirstCall)
   framework_.advance_block();
   RpcServer<ControlledViewDb> proxy(framework_.get_db_exec_port());
   proxy.start_server(0);
-  ViewGatewayRpc gateway(std::format("localhost:{}", proxy.port()), "localhost",
-                         framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway(View::Traces::kOmitted, proxy.port());
   x23::Defer cleanup([&] { gateway.shut_down(); });
   stop_refresh_worker(gateway);
   // Open the snapshot outside the budget, reading a key neither call reads so
@@ -1443,9 +1372,7 @@ TEST_F(ViewGatewayBatchTest, ReplacesAnOldSnapshotWithoutANewBlock)
   framework_.advance_block();
   RpcServer<ControlledViewDb> proxy(framework_.get_db_exec_port());
   proxy.start_server(0);
-  ViewGatewayRpc gateway(std::format("localhost:{}", proxy.port()), "localhost",
-                         framework_.get_event_exec_port(),
-                         View::Traces::kOmitted);
+  auto gateway = make_gateway(View::Traces::kOmitted, proxy.port());
   x23::Defer cleanup([&] { gateway.shut_down(); });
   stop_refresh_worker(gateway);
 
