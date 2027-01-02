@@ -98,7 +98,8 @@ TEST_F(AuthVerifyTest, SnapshotForksUseOnlyTheirOwnChanges)
   auto change = [&](const PublicKey &key, BlockHeight height) {
     AddressAuthData row{.required_weight = 1, .last_written_height = height};
     add_pk_to_auth_data(row, 0, key);
-    return KeyChange{account, x23::Ptr<AddressAuthData>(std::move(row))};
+    return KeyChange{.address = account,
+                     .auth_data = x23::Ptr<AddressAuthData>(std::move(row))};
   };
   auto signing = [&](const SecretKey &key) {
     SignedTransaction tx{};
