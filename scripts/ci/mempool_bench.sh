@@ -37,7 +37,7 @@ check_event_host() {
   # appear live while x23 dumps its threads, so check both logs too.
   "$CONTROL_CLI" hog9 "$CI_CONTROL_PORT" expect_running || return 1
   local logs
-  printf -v logs '%q %q' "${service_stderr[hog-event]}" "${service_stderr[hog-indexer]}"
+  printf -v logs '%q %q' "${service_stderr['hog-event']}" "${service_stderr['hog-indexer']}"
   ci_remote_run hog9 "ps -eo comm= | grep -Fx hog-event >/dev/null || exit 1
     grep -Eq '$EVENT_HOST_ERRORS' -- $logs; test \$? -eq 1"
 }
@@ -50,12 +50,12 @@ cleanup() {
   local exit_code=$1
 
   ci_enter_cleanup
-  if [[ -n ${service_stderr[hog-event]} ]]; then
+  if [[ -n ${service_stderr['hog-event']} ]]; then
     local paths service
     printf -v paths '%q %q' "$EVENT_WORK_DIR" "$INDEXER_DB_DIR"
     ci_remote_run hog9 "df -B1 -- $paths; du -s -B1 -- $paths"
-    if [[ -n ${service_stderr[hog-indexer]} ]]; then
-      ci_remote_run hog9 "grep -F 'applied committed block ' -- $(printf '%q' "${service_stderr[hog-indexer]}") | tail -n 1"
+    if [[ -n ${service_stderr['hog-indexer']} ]]; then
+      ci_remote_run hog9 "grep -F 'applied committed block ' -- $(printf '%q' "${service_stderr['hog-indexer']}") | tail -n 1"
     fi
     if [[ $exit_code -ne 0 ]]; then
       for service in hog-event hog-indexer; do
