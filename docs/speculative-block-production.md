@@ -167,6 +167,13 @@ selection or a sibling. An unavailable or truncated response leaves the
 transaction missing. Committing or dropping the parent frees its repairs.
 If the parent commits before retry, ordinary committed repair can run again.
 
+When a local proposal extends a peer block containing such a repair, the
+scheduler reserves the body hash even if it has no admitted signing yet.
+This reservation is invisible to transaction lookups. If the signing later
+passes committed admission, it becomes available for lookup but stays off
+the runqueue. Releasing the path requeues only admitted bodies. Committing
+the peer block clears the reservation and any cached signings.
+
 ### Cost
 
 For W pending account writes across K blocks and U distinct affected
