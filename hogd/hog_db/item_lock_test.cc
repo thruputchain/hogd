@@ -60,6 +60,15 @@ make_bytestring_change(std::vector<uint8_t> data)
 }
 
 ItemChange
+make_new_contract_change(size_t len)
+{
+  Contract contract(ContractType::kRv32);
+  contract.rv32_contract().data.resize_uninitialized(len);
+  std::ranges::fill(contract.rv32_contract().data, uint8_t{5});
+  return NewContractData(std::move(contract));
+}
+
+ItemChange
 make_rcq_insert_change(uint8_t value)
 {
   RetrocausalQueueDelta delta;
@@ -1389,6 +1398,31 @@ TEST(ItemLockTest, ExclusiveBytestringCommitCopiesTheBytesIntoTheArenaOnce)
       lock.try_atomic_change_lock(nullptr, &same, lock_ctx).has_value());
   EXPECT_FALSE(
       lock.try_atomic_change_lock(nullptr, &first, lock_ctx).has_value());
+}
+
+// The first commit publishes the contract's RAMDB items into the arena, once.
+TEST(ItemLockTest, NewContractCommitPublishesIntoTheArenaOnce)
+{
+  constexpr size_t kLen = 1000;
+  ValueArena arena;
+  auto change = make_new_contract_change(kLen);
+  auto key = make_contract_code_item_key(
+      sha256(change.get_inner<NewContractData>()->new_contract()));
+  LockContext lock_ctx(nullptr, 0, key, &kTestCostModel, nullptr);
+  LockContext ctx(nullptr, 0, key, &kTestCostModel, nullptr, &arena);
+  ItemLock lock(0);
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &change, lock_ctx).has_value());
+  ASSERT_TRUE(
+      lock.try_atomic_change_lock(nullptr, &change, lock_ctx).has_value());
+
+  auto *before = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+  ASSERT_TRUE(lock.commit_change(change, ctx).has_value());
+  auto *after = static_cast<std::byte *>(arena.alloc_bytes(1, 1));
+  // The items hold at least the contract's bytes.
+  EXPECT_GT(after - before, static_cast<std::ptrdiff_t>(kLen));
+  ASSERT_TRUE(lock.commit_change(change, ctx).has_value());
+  EXPECT_EQ(arena.alloc_bytes(1, 1), after + 1);
 }
 
 // Concurrent committers of the same bytestring: exactly one finalizes and

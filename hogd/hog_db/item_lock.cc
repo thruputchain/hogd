@@ -45,15 +45,14 @@ snapshot_cost_transform(int128_t local_cost, int128_t snapshot_cost,
 }
 
 // Lock contents that move what they own into the block's arena on the lock's
-// first commit (see BytestringLock::copy_for_publication() and publish()).
+// first commit (see BytestringLock::publish()).
 template<typename Contents>
 concept publishes_on_commit =
     requires(Contents &contents, const typename Contents::change_type &change,
-             const LockContext &ctx) {
-      contents.publish(Contents::copy_for_publication(change, ctx));
-    };
+             const LockContext &ctx) { contents.publish(change, ctx); };
 
 static_assert(publishes_on_commit<BytestringLock>);
+static_assert(publishes_on_commit<NewContractLock>);
 
 } // namespace
 
@@ -167,8 +166,7 @@ ItemLock::commit_change(ItemChange change, const LockContext &ctx)
                 auto const *inner =
                     change.get_inner<typename contents_t::change_type>();
                 CHECK_PTR(inner);
-                auto released = contents.publish(
-                    contents_t::copy_for_publication(*inner, ctx));
+                auto released = contents.publish(*inner, ctx);
                 auto before =
                     lock_state_.exchange(kFinalized, std::memory_order_acq_rel);
                 ul.unlock(); // released is freed after this
@@ -566,11 +564,7 @@ ItemLock::prepare_lock_contents(const ItemChange *after, const LockContext &ctx,
   }
 
   if (after->is_create_contract()) {
-    // Read the change in place: to_new_contract() would copy the whole
-    // contract into an optional before NewContractLock copies it again.
-    auto const *new_contract = after->get_inner<NewContractData>();
-    CHECK_PTR(new_contract);
-    lock_contents_.emplace<NewContractLock>(new_contract->new_contract());
+    lock_contents_.emplace<NewContractLock>();
     return;
   }
 
