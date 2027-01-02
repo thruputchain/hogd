@@ -63,6 +63,19 @@ struct RAMDB::Layer {
     uint32_t row; // One-based, zero means empty.
   };
   std::vector<Slot> slots;
+  std::vector<uint64_t> filter;
+
+  // Both Bloom bits share a word. A positive still requires a full key
+  // comparison, including for tombstones.
+  static uint64_t filter_bits(uint64_t hash)
+  {
+    return (uint64_t{1} << (hash >> 58)) | (uint64_t{1} << ((hash >> 52) & 63));
+  }
+
+  size_t filter_index(uint64_t hash) const
+  {
+    return hash & (filter.size() - 1);
+  }
 
   // Probe by the low bits of the hash. The high bits rule out most misses
   // without touching a row. Always check the entire key before accepting it.
@@ -90,11 +103,14 @@ RAMDB::index(std::shared_ptr<ChangeSet> changes)
                              [&](const auto &part) { count += part.size(); });
   CHECK_LE(count, std::numeric_limits<uint32_t>::max());
   layer->rows.reserve(count);
+  // At least eight bits per row, with a single word for an empty layer.
+  layer->filter.resize(std::bit_ceil((count + 7) / 8));
   // Leave at least a third of the table empty for short, terminating probes.
   layer->slots.resize(std::bit_ceil(count + (count / 2) + 1));
   changes->changes_.for_each(lock, [&](const auto &part) {
     for (const auto &row : part) {
       const auto hash = SipHash24::get_default()(row.key());
+      layer->filter[layer->filter_index(hash)] |= Layer::filter_bits(hash);
       auto &slot = layer->slots[layer->probe(hash, row.key())];
       CHECK_EQ(slot.row, 0U);
       layer->rows.push_back(row);
@@ -110,7 +126,10 @@ std::optional<RAMDB::LayerHit>
 RAMDB::lookup(std::span<const std::byte> key) const
 {
   const auto hash = SipHash24::get_default()(key);
+  const auto bits = Layer::filter_bits(hash);
   for (const auto &layer : layers_) {
+    if ((layer->filter[layer->filter_index(hash)] & bits) != bits)
+      continue;
     const auto index = layer->slots[layer->probe(hash, key)].row;
     if (index != 0)
       return LayerHit{.row = &layer->rows[index - 1], .owner = &layer};
