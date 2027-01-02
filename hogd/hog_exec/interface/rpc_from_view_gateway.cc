@@ -324,17 +324,8 @@ ViewGatewayRpc::current_view_pin()
     co_await g.reset_and_return(result_t{std::nullopt});
     panic("unreachable");
   }
-  // find(), not at(): at() throws out_of_range if the invariant above ever
-  // breaks, and an exception here would unwind through ~CoroGuard instead of
-  // reset_and_return -- the nested unlock/resume chain view_state_lock_ exists
-  // to avoid.  Same reasoning at every lookup under this lock.
   auto it = view_states_.find(current_view_block_id_);
-  if (it == view_states_.end()) [[unlikely]] {
-    warn("viewgateway: current view {} missing from view_states_",
-         current_view_block_id_);
-    co_await g.reset_and_return(result_t{std::nullopt});
-    panic("unreachable");
-  }
+  CHECK(it != view_states_.end());
   ViewState const &current_state = it->second.get();
   co_await g.reset_and_return(result_t{
       ViewPin{.block_id = current_state.block_id,
@@ -374,11 +365,7 @@ ViewGatewayRpc::probe_refresh_tip()
     panic("unreachable");
   }
   auto it = view_states_.find(block_id);
-  if (it == view_states_.end()) [[unlikely]] {
-    warn("viewgateway: view {} missing from view_states_", block_id);
-    co_await g.reset_and_return();
-    panic("unreachable");
-  }
+  CHECK(it != view_states_.end());
   ViewState const &current_state = it->second.get();
   if (expired || !tip_res.has_value() ||
       tip_res.value().value.proposal_header.block_height >
@@ -412,11 +399,9 @@ ViewGatewayRpc::get_current_view_state()
     if (res.has_value() &&
         res.value().viewing_block_id != current_view_block_id_) {
       BlockID old_block_id = current_view_block_id_;
-      // A missing entry means that state was already retired: nothing to shut
-      // down, and nothing for the gc below to collect.
       auto old_it = view_states_.find(old_block_id);
-      bool can_gc =
-          old_it != view_states_.end() && old_it->second.initiate_shutdown();
+      CHECK(old_it != view_states_.end());
+      bool can_gc = old_it->second.initiate_shutdown();
 
       auto &snapshot = res.value();
       view_states_.try_emplace(snapshot.viewing_block_id,
@@ -457,12 +442,7 @@ ViewGatewayRpc::get_current_view_state()
     current_view_block_id_ = snapshot.viewing_block_id;
   }
   auto cur_it = view_states_.find(current_view_block_id_);
-  if (cur_it == view_states_.end()) [[unlikely]] {
-    warn("viewgateway: current view {} missing from view_states_",
-         current_view_block_id_);
-    co_await g.reset_and_return(result_t{nullptr});
-    panic("unreachable");
-  }
+  CHECK(cur_it != view_states_.end());
   auto *state = &cur_it->second;
   if (!state->try_acquire_reference()) {
     co_await g.reset_and_return(result_t{nullptr});
@@ -481,10 +461,9 @@ ViewGatewayRpc::rotate_view_state(BlockID stale_block_id)
     co_await g.reset_and_return(true);
     panic("unreachable");
   }
-  if (auto stale_it = view_states_.find(stale_block_id);
-      stale_it != view_states_.end()) {
-    stale_it->second.initiate_shutdown();
-  }
+  auto stale_it = view_states_.find(stale_block_id);
+  CHECK(stale_it != view_states_.end());
+  stale_it->second.initiate_shutdown();
 
   auto res = co_await db_proxy_.open_viewing_snapshot();
   if (!res.has_value()) {
