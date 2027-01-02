@@ -56,10 +56,10 @@ public:
     // Create RPC client connected to the server
     client_ = make_srpc_multiclient<ExecutorSched1>(x23::HostPort{"localhost",
                                                                   server_port_},
-                                                    false);
+                                                    /*retry=*/false);
 
     db_client_ = make_srpc_multiclient<DbSched1>(
-        x23::HostPort{"localhost", db_wrapper_.coord_port()}, false);
+        x23::HostPort{"localhost", db_wrapper_.coord_port()}, /*retry=*/false);
 
     ConsensusValue genesis_value{};
     genesis_value.proposal_header.block_height = 0;

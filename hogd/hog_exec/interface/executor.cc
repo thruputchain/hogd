@@ -18,7 +18,7 @@ namespace {
 SchedExec1::client<x23::RefPtr<x23::SRpcStream<x23::RpcLogger>>>
 connect_to_coordinator(const sockaddr_storage &coordinator_sockaddr)
 {
-  return make_srpc_client<SchedExec1>(coordinator_sockaddr, true);
+  return make_srpc_client<SchedExec1>(coordinator_sockaddr, /*retry=*/true);
 }
 
 } // namespace

@@ -81,12 +81,13 @@ protected:
 
     client_ = make_srpc_multiclient<ExecutorSched1>(x23::HostPort{"localhost",
                                                                   server_port_},
-                                                    false);
+                                                    /*retry=*/false);
 
     db_client_ = make_srpc_multiclient<DbSched1>(
-        x23::HostPort{"localhost", db_wrapper_.coord_port()}, false);
+        x23::HostPort{"localhost", db_wrapper_.coord_port()}, /*retry=*/false);
     event_client_ = make_srpc_multiclient<EventSched1>(
-        x23::HostPort{"localhost", event_wrapper_.sched_port()}, false);
+        x23::HostPort{"localhost", event_wrapper_.sched_port()},
+        /*retry=*/false);
 
     ConsensusValue genesis_value{};
     genesis_value.proposal_header.block_height = 0;
@@ -799,7 +800,7 @@ TEST_F(RpcNegativeTest,
   });
 
   auto validate_client = make_srpc_multiclient<ExecutorSched1>(
-      x23::HostPort{"localhost", server_port_}, false);
+      x23::HostPort{"localhost", server_port_}, /*retry=*/false);
   std::promise<ExecValidateBatchResult> validate_promise;
   auto validate_future = validate_promise.get_future();
   std::thread validate_thread([&] {
@@ -864,7 +865,7 @@ TEST_F(RpcNegativeTest, TestFinishBlockDoesNotRecycleSnapshotCacheDuringPropose)
       .tx = make_stalled_syscall_misc_transaction(setup.contract_address)});
 
   auto propose_client = make_srpc_multiclient<ExecutorSched1>(
-      x23::HostPort{"localhost", server_port_}, false);
+      x23::HostPort{"localhost", server_port_}, /*retry=*/false);
   std::promise<ExecProposeBatchResult> propose_promise;
   auto propose_future = propose_promise.get_future();
   std::thread propose_thread([&] {
@@ -1035,7 +1036,7 @@ TEST_F(RpcNegativeTest, TestSameBlockIdLifecycleWhileClosing)
       .tx = make_stalled_syscall_misc_transaction(setup.contract_address)});
 
   auto propose_client = make_srpc_multiclient<ExecutorSched1>(
-      x23::HostPort{"localhost", server_port_}, false);
+      x23::HostPort{"localhost", server_port_}, /*retry=*/false);
   std::promise<ExecProposeBatchResult> propose_promise;
   auto propose_future = propose_promise.get_future();
   std::thread propose_thread([&] {
@@ -1112,7 +1113,7 @@ TEST(RpcGenesisTest, RejectsNonGenesisHeight)
 {
   HogdbWrapper db_wrapper;
   auto db_client = make_srpc_multiclient<DbSched1>(
-      x23::HostPort{"localhost", db_wrapper.coord_port()}, false);
+      x23::HostPort{"localhost", db_wrapper.coord_port()}, /*retry=*/false);
 
   ConsensusValue genesis_value{};
   genesis_value.proposal_header.block_height = -1;
@@ -1128,7 +1129,7 @@ TEST(RpcGenesisTest, RejectsMismatchedConfigHash)
 {
   HogdbWrapper db_wrapper;
   auto db_client = make_srpc_multiclient<DbSched1>(
-      x23::HostPort{"localhost", db_wrapper.coord_port()}, false);
+      x23::HostPort{"localhost", db_wrapper.coord_port()}, /*retry=*/false);
 
   GenesisConfiguration genesis_configuration{
       .network_config = stock_network_config(),
