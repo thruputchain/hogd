@@ -45,8 +45,8 @@ public:
   NativeTokenAgeResults
   dbsched_get_native_token_ages(const ContractAddressBatch &addresses);
 
-  DbSchedResult
-  dbsched_write_native_token_ages(const NativeTokenAgeBatch &ages);
+  x23::Async<DbSchedResult>
+  dbsched_write_native_token_ages(NativeTokenAgeBatch ages);
 
   DbAddressAuthDataBatchResult
   dbsched_get_address_auth_data(BlockID block_id,
