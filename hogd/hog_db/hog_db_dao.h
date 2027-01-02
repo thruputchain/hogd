@@ -324,8 +324,8 @@ public:
   // commit_and_snapshot persists all pending changes and starts a full
   // snapshot on ramdb's snapshot thread so disk cleanup can reclaim the WAL
   // the snapshot covers. Returns the commit lsn without awaiting the
-  // snapshot; if the snapshot fails, snapshot_recommended() stays true and
-  // a later commit retries.
+  // snapshot; if the snapshot fails, snapshot_recommended() turns true again
+  // after a backoff and a later commit retries.
   HogDbStatus<uint64_t> commit_and_snapshot()
   {
     if (sync_hook_) [[unlikely]] {
