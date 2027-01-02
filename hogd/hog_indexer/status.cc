@@ -21,8 +21,6 @@ IndexerErrorCategory::message(int code) const
     return "DB Already Exists";
   case kDBNotFound:
     return "DB Not Found";
-  case kUnsupportedCompressionAlgorithm:
-    return "Unsupported Compression Algorithm";
   case kQueryNotReady:
     return "Block query history is not ready";
   case kMigrationRequired:

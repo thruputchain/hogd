@@ -7,12 +7,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <rocksdb/compression_type.h>
 #include <set>
 #include <span>
-#include <stop_token>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "block_query_internal.hh"
@@ -44,18 +41,10 @@ class IndexDB {
 public:
   // Create a new database at the specified path
   // Creates the directory if it doesn't exist
-  // LZ4 is the suggested default compression, per the rocksdb documentation
-  static IndexerStatus<IndexDB>
-  make_new(const std::filesystem::path &path,
-           rocksdb::CompressionType compression_algorithm =
-               rocksdb::CompressionType::kLZ4Compression);
+  static IndexerStatus<IndexDB> make_new(const std::filesystem::path &path);
 
   // Open an existing database at the specified path
-  // LZ4 is the suggested default compression, per the rocksdb documentation
-  static IndexerStatus<IndexDB>
-  open(const std::filesystem::path &path,
-       rocksdb::CompressionType compression_algorithm =
-           rocksdb::CompressionType::kLZ4Compression);
+  static IndexerStatus<IndexDB> open(const std::filesystem::path &path);
 
   // Open the database at [path], creating one only where there is nothing
   // to open: no such path, or an empty directory. A directory that exists
@@ -63,9 +52,7 @@ public:
   // before the daemon runs -- and a directory with anything else in it is
   // [open]'s to refuse.
   static IndexerStatus<IndexDB>
-  open_or_make_new(const std::filesystem::path &path,
-                   rocksdb::CompressionType compression_algorithm =
-                       rocksdb::CompressionType::kLZ4Compression);
+  open_or_make_new(const std::filesystem::path &path);
 
   ~IndexDB();
 
@@ -80,9 +67,6 @@ public:
 
   // Check if database is open
   bool is_open() const { return db_ != nullptr; }
-
-  static bool
-  is_compression_supported(rocksdb::CompressionType compression_algorithm);
 
   // Consume a batch of events directly
   // Indexes the provided events for the given block_height.
@@ -110,11 +94,6 @@ public:
 
   // Look up the full record (height, body, events) for a transaction.
   IndexerStatus<TxRecord> get_tx_record(SHA256Hash const &tx_hash) const;
-
-  // Look up the block height and events for a specific transaction.
-  // Returns the block height and TxEventLog if found, or an error if not found.
-  IndexerStatus<std::pair<BlockHeight, TxEventLog>>
-  get_tx_events(SHA256Hash const &tx_hash) const;
 
   // Server-side cap on scanned event candidates per page, matching or not.
   static constexpr std::uint32_t kEventsMaxCandidates = 1000;
@@ -218,8 +197,6 @@ public:
   // Log RocksDB statistics (memory usage, database size, etc.)
   void log_stats() const;
 
-  void launch_stats_worker();
-
 private:
   friend class IndexDBTest;
 
@@ -228,8 +205,6 @@ private:
           rocksdb::ColumnFamilyHandle *contract_cf)
     : db_(db), tx_cf_handle_(tx_cf), contract_cf_handle_(contract_cf)
   {}
-
-  void stats_worker(std::stop_token &stoken) const;
 
   IndexerBlockApplyResult
   apply_validated_committed_block(const IndexerOutboxOrigin &origin,
@@ -258,7 +233,6 @@ private:
   std::unique_ptr<RocksDb, RocksDBDeleter> db_;
   rocksdb::ColumnFamilyHandle *tx_cf_handle_;
   rocksdb::ColumnFamilyHandle *contract_cf_handle_;
-  std::jthread stats_worker_thread_;
 
   // Sentinel for highest_indexed_block_: nothing indexed yet.
   static constexpr int64_t kNoBlocksIndexed = -1;

@@ -35,11 +35,7 @@
 #include <rocksdb/table.h>
 #include <rocksdb/write_batch.h>
 
-#include <chrono>
-#include <condition_variable>
 #include <mutex>
-#include <stop_token>
-#include <thread>
 
 #include "event.hh"
 #include "event_cursor_internal.hh"
@@ -70,10 +66,12 @@ namespace hogd {
 namespace {
 
 rocksdb::Options
-indexer_options(rocksdb::CompressionType compression_algorithm)
+indexer_options()
 {
   rocksdb::Options options;
-  options.compression = compression_algorithm;
+  // RocksDB's documentation suggests LZ4 as the default compression.
+  static_assert(ROCKSDB_WITH_LZ4);
+  options.compression = rocksdb::CompressionType::kLZ4Compression;
 
   // Duplicate transaction checks usually miss, so keep whole-key filters
   // at every level. Index and filter blocks stay resident with each open
@@ -153,12 +151,14 @@ make_tx_value(x23::Buf &value_out, BlockHeight block_height,
 
 // Helper function to create a tx_index SST file chunk
 IndexerStatus<bool>
-create_tx_index_sst_chunk(
-    RocksDb * /*db*/, rocksdb::ColumnFamilyHandle *tx_cf_handle,
-    BlockHeight block_height, std::span<const TxEventLog> events_chunk,
-    std::span<const ProposedTransaction> bodies_chunk,
-    const std::string &sst_path, const rocksdb::Options &sst_options,
-    const rocksdb::EnvOptions &env_options, size_t chunk_idx)
+create_tx_index_sst_chunk(rocksdb::ColumnFamilyHandle *tx_cf_handle,
+                          BlockHeight block_height,
+                          std::span<const TxEventLog> events_chunk,
+                          std::span<const ProposedTransaction> bodies_chunk,
+                          const std::string &sst_path,
+                          const rocksdb::Options &sst_options,
+                          const rocksdb::EnvOptions &env_options,
+                          size_t chunk_idx)
 {
   // Skip empty chunks - don't create SST file
   if (events_chunk.empty()) {
@@ -224,8 +224,8 @@ create_tx_index_sst_chunk(
 // Helper function to create a contract_index SST file chunk
 IndexerStatus<bool>
 create_contract_index_sst_chunk(
-    RocksDb * /*db*/, rocksdb::ColumnFamilyHandle *contract_cf_handle,
-    BlockHeight block_height, std::span<const TxEventLog> events_chunk,
+    rocksdb::ColumnFamilyHandle *contract_cf_handle, BlockHeight block_height,
+    std::span<const TxEventLog> events_chunk,
     std::span<const ProposedTransaction> bodies_chunk,
     const std::string &sst_path, const rocksdb::Options &sst_options,
     const rocksdb::EnvOptions &env_options, size_t chunk_idx)
@@ -470,8 +470,7 @@ RocksDBDeleter::operator()(RocksDb *db) const
 }
 
 IndexerStatus<IndexDB>
-IndexDB::open_or_make_new(const std::filesystem::path &path,
-                          rocksdb::CompressionType compression_algorithm)
+IndexDB::open_or_make_new(const std::filesystem::path &path)
 {
   // Only a path with nothing at it is created. Dispatching on whether the
   // path exists sent an existing but empty data directory down [open],
@@ -487,19 +486,14 @@ IndexDB::open_or_make_new(const std::filesystem::path &path,
   // gone still fails closed rather than having a fresh manifest written
   // over the top of its data.
   if (path_holds_nothing(path)) {
-    return make_new(path, compression_algorithm);
+    return make_new(path);
   }
-  return open(path, compression_algorithm);
+  return open(path);
 }
 
 IndexerStatus<IndexDB>
-IndexDB::make_new(const std::filesystem::path &path,
-                  rocksdb::CompressionType compression_algorithm)
+IndexDB::make_new(const std::filesystem::path &path)
 {
-  if (!is_compression_supported(compression_algorithm)) {
-    return IndexerError(IndexerErrorCode::kUnsupportedCompressionAlgorithm);
-  }
-
   // Check if database already exists by trying to list column families
   rocksdb::Options check_options;
   check_options.create_if_missing = false;
@@ -523,7 +517,7 @@ IndexDB::make_new(const std::filesystem::path &path,
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
-  auto options = indexer_options(compression_algorithm);
+  auto options = indexer_options();
   options.create_if_missing = true;
 
   std::unique_ptr<RocksDb> db_ptr;
@@ -568,14 +562,9 @@ IndexDB::make_new(const std::filesystem::path &path,
 }
 
 IndexerStatus<IndexDB>
-IndexDB::open(const std::filesystem::path &path,
-              rocksdb::CompressionType compression_algorithm)
+IndexDB::open(const std::filesystem::path &path)
 {
-  if (!is_compression_supported(compression_algorithm)) {
-    return IndexerError(IndexerErrorCode::kUnsupportedCompressionAlgorithm);
-  }
-
-  auto options = indexer_options(compression_algorithm);
+  auto options = indexer_options();
   options.create_if_missing = false; // Don't create if it doesn't exist
 
   // List existing column families
@@ -650,12 +639,6 @@ IndexDB::open(const std::filesystem::path &path,
 
 IndexDB::~IndexDB()
 {
-  // Stop stats worker thread
-  if (stats_worker_thread_.joinable()) {
-    stats_worker_thread_.request_stop();
-    stats_worker_thread_.join();
-  }
-
   if (db_ != nullptr) {
     // Destroy column family handles before deleting the database
     if (tx_cf_handle_ != nullptr) {
@@ -673,7 +656,6 @@ IndexDB::~IndexDB()
 IndexDB::IndexDB(IndexDB &&other) noexcept // NOLINT(bugprone-exception-escape)
   : db_(std::move(other.db_)), tx_cf_handle_(other.tx_cf_handle_),
     contract_cf_handle_(other.contract_cf_handle_),
-    stats_worker_thread_(std::move(other.stats_worker_thread_)),
     pending_heights_(std::move(other.pending_heights_)),
     durable_progress_(std::move(other.durable_progress_)),
     legacy_mode_(other.legacy_mode_),
@@ -694,12 +676,6 @@ IndexDB &
 IndexDB::operator=(IndexDB &&other) noexcept
 {
   if (this != &other) {
-    // Stop existing stats worker thread
-    if (stats_worker_thread_.joinable()) {
-      stats_worker_thread_.request_stop();
-      stats_worker_thread_.join();
-    }
-
     // Clean up existing handles
     if (db_ != nullptr) {
       if (tx_cf_handle_ != nullptr) {
@@ -713,7 +689,6 @@ IndexDB::operator=(IndexDB &&other) noexcept
     db_ = std::move(other.db_);
     tx_cf_handle_ = other.tx_cf_handle_;
     contract_cf_handle_ = other.contract_cf_handle_;
-    stats_worker_thread_ = std::move(other.stats_worker_thread_);
     pending_heights_ = std::move(other.pending_heights_);
     durable_progress_ = std::move(other.durable_progress_);
     legacy_mode_ = other.legacy_mode_;
@@ -737,37 +712,6 @@ IndexDB::get_build_config()
 {
   // Detailed build config logs are written to the LOG file in the db directory.
   return rocksdb::GetRocksBuildInfoAsString("", true);
-}
-
-bool
-IndexDB::is_compression_supported(
-    rocksdb::CompressionType compression_algorithm)
-{
-  // NOLINTBEGIN(bugprone-branch-clone)
-  switch (compression_algorithm) {
-  case rocksdb::CompressionType::kNoCompression:
-    return true;
-  case rocksdb::CompressionType::kSnappyCompression:
-    return ROCKSDB_WITH_SNAPPY;
-  case rocksdb::CompressionType::kZlibCompression:
-    return ROCKSDB_WITH_ZLIB;
-  case rocksdb::CompressionType::kBZip2Compression:
-    return ROCKSDB_WITH_BZ2;
-  case rocksdb::CompressionType::kLZ4Compression:
-    return ROCKSDB_WITH_LZ4;
-  case rocksdb::CompressionType::kLZ4HCCompression:
-    return ROCKSDB_WITH_LZ4;
-  case rocksdb::CompressionType::kXpressCompression:
-    warn("Not set up to check for Xpress compression support");
-    return false;
-  case rocksdb::CompressionType::kZSTD:
-    return ROCKSDB_WITH_ZSTD;
-  default:
-    warn("Unknown compression algorithm: {}",
-         static_cast<int>(compression_algorithm));
-    return false;
-  }
-  // NOLINTEND(bugprone-branch-clone)
 }
 
 IndexerStatus<void>
@@ -879,14 +823,11 @@ IndexDB::consume_events(BlockHeight block_height,
             : std::span<const ProposedTransaction>{};
     const std::string &chunk_sst_path = tx_sst_paths[i];
 
-    auto *db_ptr = db_.get();
-    CHECK_PTR(db_ptr);
-
-    jobs.submit([db = db_ptr, tx_cf = tx_cf_handle_, block_height, events_chunk,
+    jobs.submit([tx_cf = tx_cf_handle_, block_height, events_chunk,
                  bodies_chunk, &chunk_sst_path, &tx_sst_options, &env_options,
                  &tx_results, i] {
       tx_results[i] =
-          create_tx_index_sst_chunk(db, tx_cf, block_height, events_chunk,
+          create_tx_index_sst_chunk(tx_cf, block_height, events_chunk,
                                     bodies_chunk, chunk_sst_path,
                                     tx_sst_options, env_options, i);
     });
@@ -913,14 +854,11 @@ IndexDB::consume_events(BlockHeight block_height,
             : std::span<const ProposedTransaction>{};
     const std::string &chunk_sst_path = contract_sst_paths[i];
 
-    auto *db_ptr = db_.get();
-    CHECK_PTR(db_ptr);
-
-    jobs.submit([db = db_ptr, contract_cf = contract_cf_handle_, block_height,
-                 events_chunk, bodies_chunk, &chunk_sst_path,
-                 &contract_sst_options, &env_options, &contract_results, i] {
+    jobs.submit([contract_cf = contract_cf_handle_, block_height, events_chunk,
+                 bodies_chunk, &chunk_sst_path, &contract_sst_options,
+                 &env_options, &contract_results, i] {
       contract_results[i] =
-          create_contract_index_sst_chunk(db, contract_cf, block_height,
+          create_contract_index_sst_chunk(contract_cf, block_height,
                                           events_chunk, bodies_chunk,
                                           chunk_sst_path, contract_sst_options,
                                           env_options, i);
@@ -1531,31 +1469,6 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
 }
 
 void
-IndexDB::launch_stats_worker()
-{
-  if (!stats_worker_thread_.joinable()) {
-    stats_worker_thread_ =
-        std::jthread([this](std::stop_token stoken) { stats_worker(stoken); });
-  }
-}
-
-void
-IndexDB::stats_worker(std::stop_token &stoken) const
-{
-  std::mutex cv_mutex;
-  std::condition_variable_any cv;
-
-  while (!stoken.stop_requested()) {
-    std::unique_lock g(cv_mutex);
-    cv.wait_for(g, stoken, std::chrono::seconds(1), [] { return false; });
-
-    if (!stoken.stop_requested() && is_open()) {
-      log_stats();
-    }
-  }
-}
-
-void
 IndexDB::log_stats() const
 {
   if (!is_open()) {
@@ -1635,16 +1548,6 @@ IndexDB::get_tx_record(SHA256Hash const &tx_hash) const
     return IndexerError(IndexerErrorCode::kDBNotFound);
   }
   return std::move(*record);
-}
-
-IndexerStatus<std::pair<BlockHeight, TxEventLog>>
-IndexDB::get_tx_events(SHA256Hash const &tx_hash) const
-{
-  auto record = get_tx_record(tx_hash);
-  if (!record) {
-    return record.error();
-  }
-  return std::make_pair(record->height, std::move(record->events));
 }
 
 IndexerStatus<void>

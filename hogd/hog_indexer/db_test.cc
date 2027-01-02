@@ -270,33 +270,33 @@ TEST_F(IndexDBTest, ConsumeAndLookupTxEvents)
   ASSERT_TRUE(result.has_value());
 
   // Lookup first transaction
-  auto lookup1 = db->get_tx_events(tx_hash1);
+  auto lookup1 = db->get_tx_record(tx_hash1);
   ASSERT_TRUE(lookup1.has_value());
-  EXPECT_EQ(lookup1->first, block_height);
-  EXPECT_EQ(lookup1->second.tx_hash, tx_hash1);
-  EXPECT_EQ(lookup1->second.events.size(), 1);
-  EXPECT_EQ(lookup1->second.events[0].contract_address, contract_addr1);
+  EXPECT_EQ(lookup1->height, block_height);
+  EXPECT_EQ(lookup1->events.tx_hash, tx_hash1);
+  EXPECT_EQ(lookup1->events.events.size(), 1);
+  EXPECT_EQ(lookup1->events.events[0].contract_address, contract_addr1);
 
   // Lookup second transaction
-  auto lookup2 = db->get_tx_events(tx_hash2);
+  auto lookup2 = db->get_tx_record(tx_hash2);
   ASSERT_TRUE(lookup2.has_value());
-  EXPECT_EQ(lookup2->first, block_height);
-  EXPECT_EQ(lookup2->second.tx_hash, tx_hash2);
-  EXPECT_EQ(lookup2->second.events.size(), 1);
-  EXPECT_EQ(lookup2->second.events[0].contract_address, contract_addr2);
+  EXPECT_EQ(lookup2->height, block_height);
+  EXPECT_EQ(lookup2->events.tx_hash, tx_hash2);
+  EXPECT_EQ(lookup2->events.events.size(), 1);
+  EXPECT_EQ(lookup2->events.events[0].contract_address, contract_addr2);
 
   // Lookup non-existent transaction
   SHA256Hash tx_hash3;
   std::ranges::fill(tx_hash3, 0x03);
-  auto lookup3 = db->get_tx_events(tx_hash3);
+  auto lookup3 = db->get_tx_record(tx_hash3);
   EXPECT_FALSE(lookup3.has_value());
   EXPECT_EQ(lookup3.error(), IndexerErrorCode::kDBNotFound);
 
   // Test is_tx_included
-  auto included1 = db->get_tx_events(tx_hash1);
+  auto included1 = db->get_tx_record(tx_hash1);
   ASSERT_TRUE(included1.has_value());
 
-  auto included3 = db->get_tx_events(tx_hash3);
+  auto included3 = db->get_tx_record(tx_hash3);
   ASSERT_FALSE(included3.has_value());
   EXPECT_EQ(included3.error(), IndexerErrorCode::kDBNotFound);
 }
@@ -1002,8 +1002,8 @@ TEST_F(IndexDBTest, LegacyWatermarkWithoutDurableProgressReopensLegacyMode)
   auto db = IndexDB::open(tmp_dir_.directory());
   ASSERT_TRUE(db.has_value());
   EXPECT_EQ(*db->latest_block(), 101);
-  EXPECT_TRUE(db->get_tx_events(tx_low).has_value());
-  EXPECT_TRUE(db->get_tx_events(tx_high).has_value());
+  EXPECT_TRUE(db->get_tx_record(tx_low).has_value());
+  EXPECT_TRUE(db->get_tx_record(tx_high).has_value());
 
   SHA256Hash tx_next;
   std::ranges::fill(tx_next, 0x30);
@@ -1012,7 +1012,7 @@ TEST_F(IndexDBTest, LegacyWatermarkWithoutDurableProgressReopensLegacyMode)
   log_next.events.push_back(make_event(addr_low, 0, 0));
   ASSERT_TRUE(db->consume_events(102, std::vector{log_next}, {}));
   EXPECT_EQ(*db->latest_block(), 102);
-  EXPECT_TRUE(db->get_tx_events(tx_next).has_value());
+  EXPECT_TRUE(db->get_tx_record(tx_next).has_value());
 }
 
 // A truly fresh database has neither progress, identities, nor a legacy
@@ -1156,14 +1156,14 @@ TEST_F(IndexDBTest, DuplicateIngestIsSkippedEntirely)
   EXPECT_EQ(*db->latest_block(), 7);
   SHA256Hash tx2;
   std::ranges::fill(tx2, 0x02);
-  EXPECT_FALSE(db->get_tx_events(tx2).has_value());
+  EXPECT_FALSE(db->get_tx_record(tx2).has_value());
 
   // Below the base: also treated as already-seen.
   ASSERT_TRUE(db->consume_events(3, std::vector{log_with_tx(addr, 0x04)}, {}));
   EXPECT_EQ(*db->latest_block(), 7);
   SHA256Hash tx4;
   std::ranges::fill(tx4, 0x04);
-  EXPECT_FALSE(db->get_tx_events(tx4).has_value());
+  EXPECT_FALSE(db->get_tx_record(tx4).has_value());
 }
 
 TEST_F(IndexDBTest, GetEventsDoesNotServeAboveContiguousWatermark)

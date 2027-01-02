@@ -14,7 +14,6 @@ enum class IndexerErrorCode {
   kDBNotOpen,
   kDBAlreadyExists,
   kDBNotFound,
-  kUnsupportedCompressionAlgorithm,
   kQueryNotReady,
   kMigrationRequired,
   kInvalidCursor,
