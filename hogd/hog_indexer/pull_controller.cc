@@ -337,11 +337,11 @@ void
 IndexerPullController::mark_caught_up()
 {
   {
-    std::lock_guard lock(wait_mutex_);
+    std::unique_lock lock(wait_mutex_);
     caught_up_ = true;
     ever_caught_up_ = true;
     not_ready_detail_.clear();
-    publish_readiness_locked();
+    publish_readiness(lock);
   }
   wake_.notify_all();
 }
@@ -349,9 +349,9 @@ IndexerPullController::mark_caught_up()
 void
 IndexerPullController::mark_serving()
 {
-  std::lock_guard lock(wait_mutex_);
+  std::unique_lock lock(wait_mutex_);
   serving_ = true;
-  publish_readiness_locked();
+  publish_readiness(lock);
 }
 
 bool
@@ -364,24 +364,25 @@ IndexerPullController::caught_up_now()
 void
 IndexerPullController::mark_behind()
 {
-  std::lock_guard lock(wait_mutex_);
+  std::unique_lock lock(wait_mutex_);
   caught_up_ = false;
   not_ready_detail_.clear();
-  publish_readiness_locked();
+  publish_readiness(lock);
 }
 
 void
 IndexerPullController::mark_not_ready(std::string detail)
 {
   CHECK(!detail.empty());
-  std::lock_guard lock(wait_mutex_);
+  std::unique_lock lock(wait_mutex_);
   caught_up_ = false;
   not_ready_detail_ = std::move(detail);
-  publish_readiness_locked();
+  publish_readiness(lock);
 }
 
 void
-IndexerPullController::publish_readiness_locked()
+IndexerPullController::publish_readiness(
+    std::unique_lock<std::mutex> const & /*g*/)
 {
   const bool was_ready = ever_caught_up_ && serving_;
   if (!not_ready_detail_.empty()) {

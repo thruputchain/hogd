@@ -60,10 +60,10 @@ private:
   // The indexer cannot follow the event server; [detail] says why. The reason
   // stays until a pull succeeds again.
   void mark_not_ready(std::string detail);
-  // Publishes the readiness that the state below implies. Caller holds
+  // Publishes the readiness that the state below implies. [g] holds
   // wait_mutex_, so publications from the pull thread and mark_serving() are
   // in state order.
-  void publish_readiness_locked();
+  void publish_readiness(std::unique_lock<std::mutex> const &g);
   // True once this connection has been answered caught up and nothing has
   // since marked it behind or not ready. Such a pull sends its cursor in the
   // CaughtUp state so the server holds it until the next publication.
