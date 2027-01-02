@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <exception>
+#include <exception> // NOLINT(misc-include-cleaner)
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -16,9 +16,9 @@
 #include <iterator>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -60,8 +60,8 @@ open_indexer_outbox_store(std::string_view work_directory)
 {
   auto store = IndexerOutboxStore::open_or_create_in(work_directory);
   if (!store) {
-    throw std::runtime_error(
-        std::format("failed to open indexer outbox: {}", store.error()));
+    panic("failed to open indexer outbox under '{}': {}", work_directory,
+          store.error());
   }
   return std::move(*store);
 }
@@ -183,8 +183,10 @@ EventRPCContext::sync_committed_record(BlockHeight block_height)
     // The commit was already acknowledged, and after a failed fsync the
     // record's state on disk is unknown. There is nothing to return this to;
     // a restart reconciles against whatever reached the disk.
-    panic("failed to sync committed indexer outbox record at height {}: {}",
-          static_cast<std::int64_t>(block_height), synced.error());
+    panic("failed to sync committed indexer outbox record at height {} "
+          "under '{}': {}",
+          static_cast<std::int64_t>(block_height), work_directory_,
+          synced.error());
   }
   // Only now is the record pullable. commit_block() checked that it extends
   // the tail by exactly one; anything else (a retry of the tail itself, a
@@ -356,19 +358,21 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
   }
 
   EventBlockRoots roots;
-  try {
+#ifdef __cpp_exceptions
+  try
+#endif
+  {
     // Overlap the events-file drain with root-hash computation. Neither
     // depends on the other: await_all_executors_closed() has already returned
     // and add_event() refuses once the last executor handle is gone, so no
-    // further events can arrive and the trie and outbound tree are already
+    // further events can arrive and the events hash and outbound tree are
     // final. finish_file_write() is I/O bound (it flushes the residual
-    // per-thread buffers and fsyncs the events file) while the roots are
-    // CPU-bound parallel Merkle hashing.
+    // per-thread buffers and fsyncs the events file) while the hashes are CPU
+    // bound.
     //
     // The bg() hop is what makes the overlap real. x23::Async is eager, so
     // without it finish_file_write() would run inline on this thread through
-    // its fsync before get_root_hash() ever started -- which is what the
-    // straight-line version did.
+    // its fsync before get_events_hash() ever started.
     auto file_write = [](EventBlockContext &ctx) -> x23::Async<void> {
       auto *pool = x23::ThreadPool::get_thread_pool();
       if (pool == nullptr) {
@@ -381,17 +385,23 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
     // Always drain file_write before leaving this scope: an in-flight
     // x23::Async must not be destroyed un-awaited, and letting that assert
     // fire during unwinding would mask the real hashing failure.
+#ifdef __cpp_exceptions
     std::exception_ptr hash_ex;
     try {
-      roots.events_hash = context->get().get_root_hash();
+#endif
+      roots.events_hash = context->get().get_events_hash();
       roots.outbound_hash = context->get().get_outbound_hash();
+#ifdef __cpp_exceptions
     } catch (...) {
       hash_ex = std::current_exception();
     }
+#endif
     co_await file_write;
+#ifdef __cpp_exceptions
     if (hash_ex) {
       std::rethrow_exception(hash_ex);
     }
+#endif
 
     // add_event() streamed every event/body pair as it ingested them, so by now
     // the block's payload is already on disk. All that is left is to make it
@@ -413,12 +423,15 @@ EventRPCContext::close_block(BlockID block_id, BlockHeight block_height)
       retain_events_file(g, roots.events_hash);
     }
     co_await context->get().finish_file(roots.events_hash);
-  } catch (const std::exception &e) {
+  }
+#ifdef __cpp_exceptions
+  catch (const std::exception &e) {
     panic("failed to durably close event block {}: {}", block_id, e.what());
   } catch (...) {
     panic("failed to durably close event block {} with unknown exception",
           block_id);
   }
+#endif
   record_stage(stage_prepare_context_and_async);
   // Complete diagnostics before releasing the reservation/reference: commit
   // may start and destroy the context as soon as it is released.
@@ -530,16 +543,17 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
     if (auto published =
             co_await indexer_outbox_store_.publish_committed_reference(stored);
         !published) {
-      error("failed to publish committed indexer outbox record for block {}: "
-            "{}",
-            block_id, published.error());
+      error("failed to publish committed indexer outbox record for block {} "
+            "under '{}': {}",
+            block_id, work_directory_, published.error());
       // A failed publication may have linked the record; sync what it left.
       if (indexer_outbox_store_.has_committed(block_height).value_or(true)) {
         if (auto synced = indexer_outbox_store_.sync_committed(block_height);
             !synced) {
           panic("failed to sync committed indexer outbox record left at "
-                "height {} by a failed publication: {}",
-                static_cast<std::int64_t>(block_height), synced.error());
+                "height {} under '{}' by a failed publication: {}",
+                static_cast<std::int64_t>(block_height), work_directory_,
+                synced.error());
         }
       }
       finish_block_operation(block_id, context_ptr, false);
@@ -583,9 +597,9 @@ EventRPCContext::commit_block(BlockID block_id, ConsensusValue consensus_value)
     if (auto published =
             co_await indexer_outbox_store_.publish_committed(committed);
         !published) {
-      error("failed to publish committed indexer outbox record for block {}: "
-            "{}",
-            block_id, published.error());
+      error("failed to publish committed indexer outbox record for block {} "
+            "under '{}': {}",
+            block_id, work_directory_, published.error());
       finish_block_operation(block_id, context_ptr, false);
       co_return EventError{EventErrorCode::kInternal};
     }
@@ -739,7 +753,14 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
   if (!committed_under_any_protocol && tip_height >= 0) {
     const std::string events_file = EventBlockContext::final_events_filename(
         work_directory_, consensus_value.proposal_header.events_hash);
-    if (std::filesystem::exists(events_file)) {
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(events_file, ec);
+    if (ec) {
+      error("failed to inspect canonical events file {}: {}", events_file,
+            ec.message());
+      co_return EventError{EventErrorCode::kInternal};
+    }
+    if (exists) {
       if (auto pairs = read_final_events_file(
               work_directory_, consensus_value.proposal_header.events_hash);
           !pairs) {
@@ -902,8 +923,9 @@ EventRPCContext::reconcile_outbox_tip(BlockID block_id,
         co_await indexer_outbox_store_.initialize_current_epoch_origin(
             planned_origin->first, planned_origin->second);
     if (!initialized) {
-      error("failed to initialize current indexer outbox epoch origin: {}",
-            initialized.error());
+      error("failed to initialize current indexer outbox epoch origin "
+            "under '{}': {}",
+            work_directory_, initialized.error());
       co_return EventError{EventErrorCode::kInternal};
     }
     auto loaded_current_origin =

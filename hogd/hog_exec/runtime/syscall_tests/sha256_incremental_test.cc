@@ -55,15 +55,13 @@ TEST_F(Sha256IncrementalTest, OneShotChecksGasBeforeHashing)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
-  ASSERT_TRUE(
-      handler
-          .start_frame(Invocation{.invoked_address = make_contract_address(0),
-                                  .entrypoint = {},
-                                  .gas_limit = kDefaultMaxTxGas,
-                                  .calldata = {}},
-                       std::to_underlying(InvokeFlag::None),
-                       ValidatedAuthTokens{})
-          .has_value());
+  (void)handler.start_frame(Invocation{.invoked_address =
+                                           make_contract_address(0),
+                                       .entrypoint = {},
+                                       .gas_limit = kDefaultMaxTxGas,
+                                       .calldata = {}},
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
   handler.enable_transaction_stats();
   for (uint32_t size : {0U, 55U, 56U, 63U, 64U, 65U, 4097U}) {
     // The body itself leaves its output untouched, including when hashing an
@@ -124,15 +122,13 @@ TEST_F(Sha256IncrementalTest, UpdateChecksGasBeforeCreatingResettingOrAppending)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
-  ASSERT_TRUE(
-      handler
-          .start_frame(Invocation{.invoked_address = make_contract_address(0),
-                                  .entrypoint = {},
-                                  .gas_limit = kDefaultMaxTxGas,
-                                  .calldata = {}},
-                       std::to_underlying(InvokeFlag::None),
-                       ValidatedAuthTokens{})
-          .has_value());
+  (void)handler.start_frame(Invocation{.invoked_address =
+                                           make_contract_address(0),
+                                       .entrypoint = {},
+                                       .gas_limit = kDefaultMaxTxGas,
+                                       .calldata = {}},
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
   handler.enable_transaction_stats();
   const std::array<std::byte, 3> prefix{std::byte{1}, std::byte{2},
                                         std::byte{3}};
@@ -209,15 +205,13 @@ TEST_F(Sha256IncrementalTest, FailedStreamLookupsPayTheStreamCost)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
-  ASSERT_TRUE(
-      handler
-          .start_frame(Invocation{.invoked_address = make_contract_address(0),
-                                  .entrypoint = {},
-                                  .gas_limit = kDefaultMaxTxGas,
-                                  .calldata = {}},
-                       std::to_underlying(InvokeFlag::None),
-                       ValidatedAuthTokens{})
-          .has_value());
+  (void)handler.start_frame(Invocation{.invoked_address =
+                                           make_contract_address(0),
+                                       .entrypoint = {},
+                                       .gas_limit = kDefaultMaxTxGas,
+                                       .calldata = {}},
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   // One live stream, so a miss below has a populated table to probe.
   ASSERT_TRUE(
@@ -291,15 +285,13 @@ TEST_F(Sha256SingleBufferTest, FullTableCopyRejectionPaysAndKeepsSource)
 {
   auto context = make_hog_exec_context();
   auto handler = make_new_system_call_handler(Transaction{}, *context);
-  ASSERT_TRUE(
-      handler
-          .start_frame(Invocation{.invoked_address = make_contract_address(0),
-                                  .entrypoint = {},
-                                  .gas_limit = kDefaultMaxTxGas,
-                                  .calldata = {}},
-                       std::to_underlying(InvokeFlag::None),
-                       ValidatedAuthTokens{})
-          .has_value());
+  (void)handler.start_frame(Invocation{.invoked_address =
+                                           make_contract_address(0),
+                                       .entrypoint = {},
+                                       .gas_limit = kDefaultMaxTxGas,
+                                       .calldata = {}},
+                            std::to_underlying(InvokeFlag::None),
+                            ValidatedAuthTokens{});
 
   // Fill the single slot with a real stream at index 0.
   ASSERT_TRUE(

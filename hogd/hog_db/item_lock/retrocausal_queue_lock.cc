@@ -56,20 +56,15 @@ public:
   // a mutation has been published; the captures fit in std::function's
   // small-object buffer.
   ScopedUndo() { actions_.reserve(2); }
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   ~ScopedUndo() noexcept
   {
     if (!armed_) {
       return;
     }
-    // Run in reverse, mirroring stack-unwind semantics. The registered
-    // closures only touch atomic counters and do not throw; if one ever
-    // did, terminating here is preferable to leaving mutations uncommitted.
+    // Run in reverse, mirroring stack-unwind semantics.
     for (auto &action : std::ranges::reverse_view(actions_)) {
-      try {
-        action();
-      } catch (...) {
-        panic("ScopedUndo rollback action threw; cannot safely recover");
-      }
+      action();
     }
   }
 

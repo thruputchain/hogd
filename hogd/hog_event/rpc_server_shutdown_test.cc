@@ -2,7 +2,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <exception>
 #include <memory>
 #include <semaphore>
 #include <string>
@@ -82,11 +81,12 @@ TEST(RpcServerShutdown, SuspendedIndexerPullPinsServerDestruction)
   auto fd = cp.tcpconnect("127.0.0.1", std::to_string(port))();
   ASSERT_TRUE(fd.has_value());
   auto client_stream = x23::rpc_stream_logged(cp, *fd, -1);
-  auto client = client_stream->client<EventIndexer1>();
+  auto client = client_stream->try_client<EventIndexer1>();
+  ASSERT_TRUE(client.has_value());
 
   EventIndexerPullRequest request;
   request.protocol = protocol_from_text("test");
-  auto pending_call = client.event_indexer_pull_next(request);
+  auto pending_call = client->event_indexer_pull_next(request);
 
   ASSERT_TRUE(state->invoked.try_acquire_for(std::chrono::seconds(5)));
 
@@ -114,7 +114,7 @@ TEST(RpcServerShutdown, SuspendedIndexerPullPinsServerDestruction)
   // The server-side stream is gone, so fail the client explicitly to drain the
   // outstanding call before its coroutine frame is destroyed at test teardown.
   client_stream->fail();
-  EXPECT_THROW((void)pending_call(), std::exception);
+  EXPECT_FALSE(pending_call().has_value());
 }
 
 } // namespace

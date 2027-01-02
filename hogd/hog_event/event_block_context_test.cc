@@ -26,6 +26,8 @@
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/init.h"
+#include "hogd/xdr/encoded_tx_event_test_util.h"
+#include "hogd/xdr/indexer_payload_validation.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
@@ -89,7 +91,7 @@ void
 finish_file(EventBlockContext &context)
 {
   context.finish_file_write()();
-  context.finish_file(context.get_root_hash())();
+  context.finish_file(context.get_events_hash())();
 }
 
 TxEventLog
@@ -107,18 +109,19 @@ TEST_F(EventBlockContextTest, BasicTest)
                             EventBlockContext::create_events_file(temp_dir_,
                                                                   1));
   context.executor_open_block();
-  EXPECT_TRUE(
-      context.add_event(TxEventLog{.tx_hash =
-                                       sha256(std::as_bytes(std::span("test"))),
-                                   .events = {TxEmittedEvent{
-                                       .contract_address = {"test_address"},
-                                       .serialized_event = {1, 2, 3},
-                                   }}},
-                        ProposedTransaction{}, {})());
+  EXPECT_TRUE(context.add_event(
+      EventPairCodec::encode(
+          TxEventLog{.tx_hash = sha256(std::as_bytes(std::span("test"))),
+                     .events = {TxEmittedEvent{
+                         .contract_address = {"test_address"},
+                         .serialized_event = {1, 2, 3},
+                     }}},
+          ProposedTransaction{}),
+      {})());
   context.executor_close_block();
 
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
   EXPECT_TRUE(std::filesystem::exists(
       EventBlockContext::final_events_filename(temp_dir_, hash)));
 
@@ -140,7 +143,7 @@ TEST_F(EventBlockContextTest, TestEmptyBlockWithExecutor)
   context.executor_open_block();
   context.executor_close_block();
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
   EXPECT_TRUE(std::filesystem::exists(
       EventBlockContext::final_events_filename(temp_dir_, hash)));
   auto event_logs = parse_event_logs(
@@ -153,7 +156,7 @@ TEST_F(EventBlockContextTest, TestEmptyBlockNoExecutor)
                             EventBlockContext::create_events_file(temp_dir_,
                                                                   1));
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
   EXPECT_TRUE(std::filesystem::exists(
       EventBlockContext::final_events_filename(temp_dir_, hash)));
   auto event_logs = parse_event_logs(
@@ -175,12 +178,15 @@ TEST_F(EventBlockContextTest, OutboundHashHoldsEachMessageOfTheBlockOnce)
   const std::vector<OutboundMessage> third = {filled_message(0x03, 0xa0),
                                               filled_message(0x02, 0xa0),
                                               filled_message(0x01, 0xa3)};
-  EXPECT_TRUE(
-      context.add_event(event_log_for("a"), ProposedTransaction{}, first)());
-  EXPECT_TRUE(
-      context.add_event(event_log_for("b"), ProposedTransaction{}, second)());
-  EXPECT_TRUE(
-      context.add_event(event_log_for("c"), ProposedTransaction{}, third)());
+  EXPECT_TRUE(context.add_event(EventPairCodec::encode(event_log_for("a"),
+                                                       ProposedTransaction{}),
+                                first)());
+  EXPECT_TRUE(context.add_event(EventPairCodec::encode(event_log_for("b"),
+                                                       ProposedTransaction{}),
+                                second)());
+  EXPECT_TRUE(context.add_event(EventPairCodec::encode(event_log_for("c"),
+                                                       ProposedTransaction{}),
+                                third)());
   context.executor_close_block();
   finish_file(context);
 
@@ -193,12 +199,14 @@ TEST_F(EventBlockContextTest, OutboundHashHoldsEachMessageOfTheBlockOnce)
   EXPECT_EQ(context.get_outbound_hash(), expected.root_hash(1));
 }
 
-TEST_F(EventBlockContextTest, RecycledContextStartsWithNoOutboundMessages)
+TEST_F(EventBlockContextTest,
+       RecycledContextStartsWithNoEventsOrOutboundMessages)
 {
   EventBlockContext first(temp_dir_, 1,
                           EventBlockContext::create_events_file(temp_dir_, 1));
   first.executor_open_block();
-  EXPECT_TRUE(first.add_event(event_log_for("a"), ProposedTransaction{},
+  EXPECT_TRUE(first.add_event(EventPairCodec::encode(event_log_for("a"),
+                                                     ProposedTransaction{}),
                               std::vector{filled_message(0x01, 0xa0)})());
   first.executor_close_block();
   finish_file(first);
@@ -210,6 +218,8 @@ TEST_F(EventBlockContextTest, RecycledContextStartsWithNoOutboundMessages)
   finish_file(second);
 
   EXPECT_EQ(second.get_outbound_hash(), OutboundTree().root_hash(1));
+  EXPECT_EQ(second.get_events_hash(),
+            compute_indexer_outbox_event_root({}, {}));
 }
 
 // What happens if there's a conflict on a filename
@@ -219,17 +229,18 @@ TEST_F(EventBlockContextTest, TestDuplicateEventBlocks)
                             EventBlockContext::create_events_file(temp_dir_,
                                                                   1));
   context.executor_open_block();
-  EXPECT_TRUE(
-      context.add_event(TxEventLog{.tx_hash =
-                                       sha256(std::as_bytes(std::span("test"))),
-                                   .events = {TxEmittedEvent{
-                                       .contract_address = {"test_address"},
-                                       .serialized_event = {1, 2, 3},
-                                   }}},
-                        ProposedTransaction{}, {})());
+  EXPECT_TRUE(context.add_event(
+      EventPairCodec::encode(
+          TxEventLog{.tx_hash = sha256(std::as_bytes(std::span("test"))),
+                     .events = {TxEmittedEvent{
+                         .contract_address = {"test_address"},
+                         .serialized_event = {1, 2, 3},
+                     }}},
+          ProposedTransaction{}),
+      {})());
   context.executor_close_block();
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
   EXPECT_TRUE(std::filesystem::exists(
       EventBlockContext::final_events_filename(temp_dir_, hash)));
   auto event_logs = parse_event_logs(
@@ -243,15 +254,17 @@ TEST_F(EventBlockContextTest, TestDuplicateEventBlocks)
                                                                    2));
   context2.executor_open_block();
   EXPECT_TRUE(context2.add_event(
-      TxEventLog{.tx_hash = sha256(std::as_bytes(std::span("test"))),
-                 .events = {TxEmittedEvent{
-                     .contract_address = {"test_address"},
-                     .serialized_event = {1, 2, 3},
-                 }}},
-      ProposedTransaction{}, {})());
+      EventPairCodec::encode(
+          TxEventLog{.tx_hash = sha256(std::as_bytes(std::span("test"))),
+                     .events = {TxEmittedEvent{
+                         .contract_address = {"test_address"},
+                         .serialized_event = {1, 2, 3},
+                     }}},
+          ProposedTransaction{}),
+      {})());
   context2.executor_close_block();
   finish_file(context2);
-  auto hash2 = context2.get_root_hash();
+  auto hash2 = context2.get_events_hash();
   EXPECT_EQ(hash, hash2);
   auto event_logs2 = parse_event_logs(
       EventBlockContext::final_events_filename(temp_dir_, hash2));
@@ -272,17 +285,18 @@ TEST_F(EventBlockContextTest, DifferentBlocksHaveDifferentHashes)
                             EventBlockContext::create_events_file(temp_dir_,
                                                                   1));
   context.executor_open_block();
-  EXPECT_TRUE(
-      context.add_event(TxEventLog{.tx_hash =
-                                       sha256(std::as_bytes(std::span("test"))),
-                                   .events = {TxEmittedEvent{
-                                       .contract_address = {"test_address"},
-                                       .serialized_event = {1, 2, 3},
-                                   }}},
-                        ProposedTransaction{}, {})());
+  EXPECT_TRUE(context.add_event(
+      EventPairCodec::encode(
+          TxEventLog{.tx_hash = sha256(std::as_bytes(std::span("test"))),
+                     .events = {TxEmittedEvent{
+                         .contract_address = {"test_address"},
+                         .serialized_event = {1, 2, 3},
+                     }}},
+          ProposedTransaction{}),
+      {})());
   context.executor_close_block();
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
   EXPECT_TRUE(std::filesystem::exists(
       EventBlockContext::final_events_filename(temp_dir_, hash)));
   auto event_logs = parse_event_logs(
@@ -296,15 +310,17 @@ TEST_F(EventBlockContextTest, DifferentBlocksHaveDifferentHashes)
                                                                    2));
   context2.executor_open_block();
   EXPECT_TRUE(context2.add_event(
-      TxEventLog{.tx_hash = sha256(std::as_bytes(std::span("test"))),
-                 .events = {TxEmittedEvent{
-                     .contract_address = {"address_test"},
-                     .serialized_event = {1, 2, 3},
-                 }}},
-      ProposedTransaction{}, {})());
+      EventPairCodec::encode(
+          TxEventLog{.tx_hash = sha256(std::as_bytes(std::span("test"))),
+                     .events = {TxEmittedEvent{
+                         .contract_address = {"address_test"},
+                         .serialized_event = {1, 2, 3},
+                     }}},
+          ProposedTransaction{}),
+      {})());
   context2.executor_close_block();
   finish_file(context2);
-  auto hash2 = context2.get_root_hash();
+  auto hash2 = context2.get_events_hash();
   EXPECT_NE(hash, hash2);
   auto event_logs2 = parse_event_logs(
       EventBlockContext::final_events_filename(temp_dir_, hash2));
@@ -329,26 +345,30 @@ TEST_F(EventBlockContextTest, AbandonThenAddEvent)
 
   // Add an initial event to potentially trigger async buffer flushing
   EXPECT_TRUE(context.add_event(
-      TxEventLog{.tx_hash = sha256(std::as_bytes(std::span("event1"))),
-                 .events = {TxEmittedEvent{
-                     .contract_address = {"test_address"},
-                     .serialized_event = {1, 2, 3},
-                 }}},
-      ProposedTransaction{}, {})());
+      EventPairCodec::encode(
+          TxEventLog{.tx_hash = sha256(std::as_bytes(std::span("event1"))),
+                     .events = {TxEmittedEvent{
+                         .contract_address = {"test_address"},
+                         .serialized_event = {1, 2, 3},
+                     }}},
+          ProposedTransaction{}),
+      {})());
   // Abandon the block - this should wait for any pending writes to complete
   context.await_abandon()();
 
   // Try to add an event after abandoning - this shouldn't crash
   // The event won't be written to the file (since state is kAbandoned),
-  // but it should still update the trie and not panic.
+  // but it should still update the events hash and not panic.
   // open_executor_handles_ is still > 0 (abandon doesn't decrement it).
   EXPECT_TRUE(context.add_event(
-      TxEventLog{.tx_hash = sha256(std::as_bytes(std::span("event2"))),
-                 .events = {TxEmittedEvent{
-                     .contract_address = {"test_address2"},
-                     .serialized_event = {4, 5, 6},
-                 }}},
-      ProposedTransaction{}, {})());
+      EventPairCodec::encode(
+          TxEventLog{.tx_hash = sha256(std::as_bytes(std::span("event2"))),
+                     .events = {TxEmittedEvent{
+                         .contract_address = {"test_address2"},
+                         .serialized_event = {4, 5, 6},
+                     }}},
+          ProposedTransaction{}),
+      {})());
 
   // Verify the context can be destroyed without issues
   // (destructor asserts state is not kActive and pending_writes is 0)
@@ -367,25 +387,29 @@ TEST_F(EventBlockContextTest, MultipleExecutors)
   context.executor_open_block();
 
   // Add some events
-  EXPECT_TRUE(context.add_event(TxEventLog{.tx_hash = sha256(std::as_bytes(
-                                               std::span("test1"))),
-                                           .events = {TxEmittedEvent{
-                                               .contract_address = {"address1"},
-                                               .serialized_event = {1, 2, 3},
-                                           }}},
-                                ProposedTransaction{}, {})());
+  EXPECT_TRUE(context.add_event(
+      EventPairCodec::encode(TxEventLog{.tx_hash = sha256(
+                                            std::as_bytes(std::span("test1"))),
+                                        .events = {TxEmittedEvent{
+                                            .contract_address = {"address1"},
+                                            .serialized_event = {1, 2, 3},
+                                        }}},
+                             ProposedTransaction{}),
+      {})());
 
   // First executor closes
   context.executor_close_block();
 
   // Add more events (2 executors still open)
-  EXPECT_TRUE(context.add_event(TxEventLog{.tx_hash = sha256(std::as_bytes(
-                                               std::span("test2"))),
-                                           .events = {TxEmittedEvent{
-                                               .contract_address = {"address2"},
-                                               .serialized_event = {4, 5, 6},
-                                           }}},
-                                ProposedTransaction{}, {})());
+  EXPECT_TRUE(context.add_event(
+      EventPairCodec::encode(TxEventLog{.tx_hash = sha256(
+                                            std::as_bytes(std::span("test2"))),
+                                        .events = {TxEmittedEvent{
+                                            .contract_address = {"address2"},
+                                            .serialized_event = {4, 5, 6},
+                                        }}},
+                             ProposedTransaction{}),
+      {})());
 
   // Second executor closes
   context.executor_close_block();
@@ -397,7 +421,7 @@ TEST_F(EventBlockContextTest, MultipleExecutors)
   context.await_all_executors_closed()();
 
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
   auto event_logs = parse_event_logs(
       EventBlockContext::final_events_filename(temp_dir_, hash));
   EXPECT_EQ(event_logs.size(), 2);
@@ -574,8 +598,9 @@ TEST_F(EventBlockContextTest, StressWriteEventDuringFinish)
                 .serialized_event = payload,
             }},
         };
-        if (co_await context.add_event(std::move(event), ProposedTransaction{},
-                                       {})) {
+        if (co_await context.add_event(
+                EventPairCodec::encode(std::move(event), ProposedTransaction{}),
+                {})) {
           events_accepted.fetch_add(1, std::memory_order_relaxed);
           any_event_accepted.store(true, std::memory_order_release);
         }
@@ -604,7 +629,13 @@ TEST_F(EventBlockContextTest, StressWriteEventDuringFinish)
   }
 
   finish_file(context);
-  auto hash = context.get_root_hash();
+  auto hash = context.get_events_hash();
+
+  // The hash sums what each thread added.
+  auto pairs = read_final_events_file(temp_dir_, hash);
+  ASSERT_TRUE(pairs.has_value()) << pairs.error();
+  EXPECT_EQ(hash, compute_indexer_outbox_event_root(pairs->event_logs,
+                                                    pairs->tx_bodies));
 
   // Parse the output and verify that every accepted event is present.
   auto event_logs = parse_event_logs(
@@ -636,16 +667,18 @@ TEST_F(EventBlockContextTest, TwoFlushEpochsDoNotDeadlock)
       x23::Vec<uint8_t, kMaxEventLength> payload;
       payload.resize(1024);
       std::memcpy(payload.data(), &i, sizeof(i));
-      co_await context.add_event(
-          TxEventLog{
-              .tx_hash = hash,
-              .events = {TxEmittedEvent{
-                  .contract_address = {},
-                  .num_topics = 0,
-                  .serialized_event = std::move(payload),
-              }},
-          },
-          ProposedTransaction{}, {});
+      co_await context.add_event(EventPairCodec::encode(
+                                     TxEventLog{
+                                         .tx_hash = hash,
+                                         .events = {TxEmittedEvent{
+                                             .contract_address = {},
+                                             .num_topics = 0,
+                                             .serialized_event =
+                                                 std::move(payload),
+                                         }},
+                                     },
+                                     ProposedTransaction{}),
+                                 {});
     }
 
     // Yield so the first flush epoch completes on the single worker.
@@ -657,21 +690,23 @@ TEST_F(EventBlockContextTest, TwoFlushEpochsDoNotDeadlock)
       x23::Vec<uint8_t, kMaxEventLength> payload;
       payload.resize(1024);
       std::memcpy(payload.data(), &i, sizeof(i));
-      co_await context.add_event(
-          TxEventLog{
-              .tx_hash = hash,
-              .events = {TxEmittedEvent{
-                  .contract_address = {},
-                  .num_topics = 0,
-                  .serialized_event = std::move(payload),
-              }},
-          },
-          ProposedTransaction{}, {});
+      co_await context.add_event(EventPairCodec::encode(
+                                     TxEventLog{
+                                         .tx_hash = hash,
+                                         .events = {TxEmittedEvent{
+                                             .contract_address = {},
+                                             .num_topics = 0,
+                                             .serialized_event =
+                                                 std::move(payload),
+                                         }},
+                                     },
+                                     ProposedTransaction{}),
+                                 {});
     }
 
     context.executor_close_block();
     co_await context.finish_file_write();
-    co_await context.finish_file(context.get_root_hash());
+    co_await context.finish_file(context.get_events_hash());
   }(pool, context)();
 }
 
@@ -688,7 +723,6 @@ main(int argc, char *argv[])
 }
 
 // Test the stream-writeback path with an actual payload above the threshold.
-// Large transaction bodies keep the event-trie memory small even in Debug.
 #ifdef __linux__
 namespace hogd {
 namespace {
@@ -701,7 +735,9 @@ add_writeback_test_payload(EventBlockContext &context)
     body.signed_tx.tx.uniquifier.nonce = i;
     TxEventLog event{};
     event.tx_hash = sha256(body.signed_tx.tx);
-    EXPECT_TRUE(context.add_event(std::move(event), std::move(body), {})());
+    EXPECT_TRUE(context.add_event(EventPairCodec::encode(std::move(event),
+                                                         std::move(body)),
+                                  {})());
   }
 }
 } // namespace
@@ -720,7 +756,7 @@ TEST_F(EventBlockContextTest, StreamWritebackUnsupportedStillDurablyCloses)
   add_writeback_test_payload(context);
   context.executor_close_block();
   finish_file(context);
-  const auto hash = context.get_root_hash();
+  const auto hash = context.get_events_hash();
   EXPECT_EQ(context.log_stats.writeback_count, 1);
   EXPECT_TRUE(context.log_stats.writeback_unsupported);
   EXPECT_EQ(context.log_stats.writeback_bytes, 0);
@@ -760,7 +796,7 @@ TEST_F(EventBlockContextTest, StreamWritebackRetriesInterruptedHint)
   EXPECT_FALSE(context.log_stats.writeback_unsupported);
   EXPECT_GT(context.log_stats.writeback_bytes, 0U);
   EXPECT_TRUE(
-      read_final_events_file(temp_dir_, context.get_root_hash()).has_value());
+      read_final_events_file(temp_dir_, context.get_events_hash()).has_value());
 }
 
 TEST_F(EventBlockContextTest, OptionalStreamWritebackErrorsFallBack)
@@ -788,7 +824,7 @@ TEST_F(EventBlockContextTest, OptionalStreamWritebackErrorsFallBack)
     EXPECT_TRUE(context.log_stats.writeback_unsupported);
     EXPECT_EQ(context.log_stats.writeback_count, 1U);
     EXPECT_EQ(context.log_stats.writeback_bytes, 0U);
-    auto root = context.get_root_hash();
+    auto root = context.get_events_hash();
     auto file = EventBlockContext::final_events_filename(temp_dir_, root);
     EXPECT_TRUE(read_final_events_file(temp_dir_, root).has_value());
     EXPECT_EQ(std::filesystem::file_size(file),

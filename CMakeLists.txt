@@ -234,6 +234,11 @@ check_ipo_supported()
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 option(INSTALL_GTEST "" OFF)
 add_subdirectory(external/googletest)
+# Otherwise gtest could catch an exception that had already passed through hogd
+# code without running its destructors.
+foreach(target gtest gtest_main gmock gmock_main)
+  target_compile_options(${target} PRIVATE -fno-exceptions)
+endforeach()
 set(GOOGLETEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/external/googletest"
   CACHE PATH "Path to googletest" FORCE)
 enable_testing()
@@ -439,6 +444,8 @@ configure_file(
   ${HOGD_BUILT_HEADERS_DIR}/build_config.h
   @ONLY
 )
+
+add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
 
 add_subdirectory(built_contracts)
 

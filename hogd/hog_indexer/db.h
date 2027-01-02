@@ -26,16 +26,17 @@
 
 // Forward declare RocksDB types to avoid including headers here
 namespace rocksdb {
-class DB;
 class ColumnFamilyHandle;
 class WriteBatch;
 } // namespace rocksdb
 
 namespace hogd {
 
-// Custom deleter for RocksDB (defined in .cc file)
+class RocksDb;
+
+// Custom deleter for RocksDb (defined in .cc file)
 struct RocksDBDeleter {
-  void operator()(rocksdb::DB *db) const;
+  void operator()(RocksDb *db) const;
 };
 
 // RAII wrapper around RocksDB instance for indexer storage
@@ -223,7 +224,7 @@ private:
   friend class IndexDBTest;
 
   IndexDB() = default;
-  IndexDB(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *tx_cf,
+  IndexDB(RocksDb *db, rocksdb::ColumnFamilyHandle *tx_cf,
           rocksdb::ColumnFamilyHandle *contract_cf)
     : db_(db), tx_cf_handle_(tx_cf), contract_cf_handle_(contract_cf)
   {}
@@ -254,7 +255,7 @@ private:
   // ingest_mutex_ is held.
   void record_height(int64_t h, std::unique_lock<std::mutex> const &g);
 
-  std::unique_ptr<rocksdb::DB, RocksDBDeleter> db_;
+  std::unique_ptr<RocksDb, RocksDBDeleter> db_;
   rocksdb::ColumnFamilyHandle *tx_cf_handle_;
   rocksdb::ColumnFamilyHandle *contract_cf_handle_;
   std::jthread stats_worker_thread_;

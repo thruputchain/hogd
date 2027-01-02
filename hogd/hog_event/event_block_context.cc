@@ -27,14 +27,14 @@
 #include <version>
 
 #include "event.hh"
+#include "event_rpc.hh"
 #include "hogd/base/coropoll.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/os.h"
 #include "hogd/base/perthread.h"
 #include "hogd/base/types.h"
-#include "hogd/container/merkle/merkle_trie.h"
-#include "indexer_payload_validation.h"
+#include "hogd/xdr/events_hasher.h"
 #include "outbound_queue.hh"
 #include "rpc_types.hh"
 #include "transaction.hh"
@@ -81,7 +81,8 @@ EventBlockContext::create_events_file(std::string_view work_directory,
 {
   auto dir = Directory::open(work_directory);
   if (!dir) {
-    panic("failed to open work directory: {}", dir.error());
+    panic("failed to open events directory '{}': {}", work_directory,
+          dir.error());
   }
   auto filename = temp_events_filename(work_directory, block_id);
   // See the declaration for why a stale name is unlinked rather than opened
@@ -97,7 +98,7 @@ EventBlockContext::create_events_file(std::string_view work_directory,
     fd = open(filename.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0666);
   }
   if (fd == -1) {
-    panic("failed to open events file: {}", strerror(errno));
+    panic("failed to open events file '{}': {}", filename, strerror(errno));
   }
   return x23::UniqueFd(fd);
 }
@@ -106,13 +107,17 @@ EventBlockContext::EventBlockContext(std::string_view work_directory,
                                      BlockID block_id,
                                      ReusableEventBlockContextData data,
                                      x23::UniqueFd events_file)
-  : trie_(std::move(data.trie)), outbound_tree_(std::move(data.outbound_tree)),
+  : events_hasher_(std::move(data.events_hasher)),
+    outbound_tree_(std::move(data.outbound_tree)),
     work_directory_(work_directory), block_id_(block_id),
     buffers_(std::move(data.buffers)), events_file_(std::move(events_file))
 {
   CHECK(static_cast<bool>(events_file_));
-  trie_->clear();
   outbound_tree_->clear();
+  {
+    auto ul = events_hasher_.lock_threads();
+    events_hasher_.for_each(ul, [](EventsHasher &hasher) { hasher.reset(); });
+  }
   {
     auto ul = buffers_.lock_threads();
     buffers_.for_each(ul, [](detail::EventContext &ctx) {
@@ -125,44 +130,17 @@ EventBlockContext::EventBlockContext(std::string_view work_directory,
 ReusableEventBlockContextData
 EventBlockContext::extract_data()
 {
-  return ReusableEventBlockContextData(std::move(trie_),
+  return ReusableEventBlockContextData(std::move(events_hasher_),
                                        std::move(outbound_tree_),
                                        std::move(buffers_));
 }
 
 x23::MaybeAsync<bool>
-EventBlockContext::add_event(const TxEventLog &event,
-                             const ProposedTransaction &body,
+EventBlockContext::add_event(const EncodedTxEvent &event,
                              std::span<const OutboundMessage> outbound)
 {
   if (open_executor_handles_.load(std::memory_order_acquire) == 0) {
     return false;
-  }
-
-  static PerThread<x23::Buf> serialize_buf;
-  const size_t event_xdr_size =
-      serialize_event_commitment_leaf(*serialize_buf, event,
-                                      body.nondeterministic_proposal_data);
-
-  auto data = std::as_bytes(std::span(*serialize_buf));
-  // The commitment leaf is key || value.
-  assert(data.size() >= 32);
-
-  auto key = data.subspan(0, 32);
-  auto value = data.subspan(32);
-
-  // WARNING: insert must happen BEFORE write_event.  write_event may hand off
-  // to a coroutine that waits, which can resume on a different thread. key and
-  // value are spans into the static PerThread serialize_buf for this thread --
-  // if we waited first, another coroutine on the original thread could
-  // overwrite serialize_buf, leaving key/value pointing at stale or freed
-  // memory.
-  CHECK(trie_->insert(key, value));
-
-  // Also before write_event: the caller's messages may not outlive this call's
-  // return. A message the block already has adds nothing to the tree.
-  for (const OutboundMessage &message : outbound) {
-    outbound_tree_->insert(message);
   }
 
   // Stream the event log and its body to the events file as one pair. The pair
@@ -171,20 +149,21 @@ EventBlockContext::add_event(const TxEventLog &event,
   //
   // Both halves go out in a single write_event() call. The staging buffer is
   // only ever flushed between calls, so a flushed chunk always holds whole
-  // pairs -- which is what keeps each body associated with its event even
-  // though chunks from different threads interleave in the file (#2826).
-  //
-  // The event half costs nothing to produce: serialize_buf already holds its
-  // canonical encoding. The body is encoded once, here, rather than again when
-  // the block closes.
-  static PerThread<x23::Buf> pair_buf;
-  pair_buf->resize_uninitialized(0);
-  pair_buf->append_range(std::span(*serialize_buf).first(event_xdr_size));
-  x23::serialize_to(&*pair_buf, body);
+  // pairs, which is what keeps each body associated with its event even though
+  // chunks from different threads interleave in the file (#2826).
+  const std::span<const uint8_t> pair(event.pair);
+  events_hasher_->add(pair.first(event.event_log_length),
+                      pair.last(event.nondeterministic_data_length));
 
-  // write_event() copies pair_buf into this thread's staging buffer before it
-  // returns, so pair_buf is free for reuse whichever arm comes back.
-  auto written = write_event(std::span(*pair_buf));
+  // Before write_event: the caller's messages may not outlive this call's
+  // return. A message the block already has adds nothing to the tree.
+  for (const OutboundMessage &message : outbound) {
+    outbound_tree_->insert(message);
+  }
+
+  // write_event() copies the pair into this thread's staging buffer before it
+  // returns, so the caller may free it whichever arm comes back.
+  auto written = write_event(pair);
   if (written.has_value()) {
     return true;
   }
@@ -195,11 +174,15 @@ EventBlockContext::add_event(const TxEventLog &event,
   }(std::move(written));
 }
 
-SHA256Hash
-EventBlockContext::get_root_hash()
+EventsHash
+EventBlockContext::get_events_hash()
 {
-  trie_->generate_all_hashes(available_parallelism());
-  return trie_->get_root_hash();
+  EventsHasher total;
+  auto ul = events_hasher_.lock_threads();
+  events_hasher_.for_each(ul, [&total](const EventsHasher &partial) {
+    total += partial;
+  });
+  return total.digest();
 }
 
 OutboundHash
@@ -213,7 +196,9 @@ EventBlockContext::sync_file(x23::CoroGuard const & /*unused*/)
 {
   assert(events_file_);
   if (fsync(events_file_.get()) != 0) {
-    panic("failed to fsync events file: {}", strerror(errno));
+    const int err = errno;
+    panic("failed to fsync events file '{}': {}",
+          temp_events_filename(work_directory_, block_id_), strerror(err));
   }
 }
 
@@ -254,7 +239,9 @@ EventBlockContext::publish_outbound_file(x23::CoroGuard const & /*unused*/,
   if (!file) {
     panic("failed to open outbound file '{}': {}", temp_name, strerror(errno));
   }
-  const x23::Buf bytes = x23::serialize(outbound_tree_->leaves());
+  x23::Buf bytes;
+  auto status = x23::try_serialize_to(&bytes, outbound_tree_->leaves());
+  CHECK(status.has_value());
   if (auto written = x23::fullwrite(file, x23::BufView(bytes)); !written) {
     panic("failed to write outbound file '{}': {}", temp_name, written.error());
   }
@@ -299,7 +286,8 @@ EventBlockContext::flush_buffer_async(std::vector<uint8_t> buf)
 
     auto r = x23::fullwrite(events_file_, x23::BufView(buf));
     if (!r) [[unlikely]] {
-      panic("failed to write events to file: {}", r.error());
+      panic("failed to write events file '{}': {}",
+            temp_events_filename(work_directory_, block_id_), r.error());
     }
     streamed_bytes_ += buf.size();
 #ifdef __linux__
@@ -352,7 +340,8 @@ EventBlockContext::flush_buffer_async(std::vector<uint8_t> buf)
         log_stats.writeback_unsupported = true;
       }
       else {
-        panic("failed to initiate event file writeback: {}", strerror(err));
+        panic("failed to initiate event file writeback for '{}': {}",
+              temp_events_filename(work_directory_, block_id_), strerror(err));
       }
     }
 #endif
@@ -471,7 +460,8 @@ EventBlockContext::finish_file_write()
     }
     auto r = x23::fullwritev(events_file_, iov);
     if (!r) [[unlikely]] {
-      panic("failed to write events to file: {}", r.error());
+      panic("failed to flush events file '{}': {}",
+            temp_events_filename(work_directory_, block_id_), r.error());
     }
   }
 
@@ -513,11 +503,12 @@ EventBlockContext::finish_file(SHA256Hash const &hash)
   debug("time to publish file: {} ns", (ts5 - ts4).count());
   auto directory = Directory::open(work_directory_, /*create=*/false);
   if (!directory) {
-    panic("failed to open events directory after rename: {}",
-          directory.error());
+    panic("failed to open events directory '{}' after rename: {}",
+          work_directory_, directory.error());
   }
   if (auto synced = directory->sync(); !synced) {
-    panic("failed to fsync events directory after rename: {}", synced.error());
+    panic("failed to fsync events directory '{}' after rename: {}",
+          work_directory_, synced.error());
   }
   file_done_.store(true);
   auto *pool = x23::ThreadPool::get_thread_pool();
@@ -572,8 +563,6 @@ EventBlockContext::~EventBlockContext()
 {
   assert(state_ != BlockState::kActive);
   assert(pending_write_count_ == 0);
-
-  trie_.reset();
 }
 
 void
@@ -621,34 +610,36 @@ EventBlockContext::await_all_executors_closed()
 std::expected<EventBlockPairs, std::string>
 parse_events_file_pairs(std::span<const uint8_t> bytes, std::string_view name)
 {
-  // The file is a flat run of [TxEventLog][ProposedTransaction] pairs with no
-  // count: deserialize_from() reports how much each value consumed, so the run
-  // is walked to the end. It is bounds-checked, so a truncated or corrupt file
-  // throws rather than over-reading.
+  // The file is a flat run of [TxEventLog][ProposedTransaction] pairs.
+  // Each decoder reports how many bytes it consumed.
   EventBlockPairs pairs;
   size_t offset = 0;
   while (offset < bytes.size()) {
     TxEventLog event;
     ProposedTransaction body;
-    try {
-      offset += x23::deserialize_from(&event,
-                                      x23::BufViewEnd(
-                                          x23::BufView(bytes.data() + offset,
-                                                       bytes.size() - offset)));
-      if (offset >= bytes.size()) {
-        return std::unexpected(
-            std::format("events file {} ends with an event log that has no "
-                        "transaction body",
-                        name));
-      }
-      offset += x23::deserialize_from(&body,
-                                      x23::BufViewEnd(
-                                          x23::BufView(bytes.data() + offset,
-                                                       bytes.size() - offset)));
-    } catch (const x23::XdrException &e) {
+    auto used = x23::try_deserialize_from(
+        &event, x23::BufViewEnd(x23::BufView(bytes.data() + offset,
+                                             bytes.size() - offset)));
+    if (!used) [[unlikely]] {
       return std::unexpected(
-          std::format("malformed events file {}: {}", name, e.what()));
+          std::format("malformed events file {}: {}", name, used.error()));
     }
+    offset += *used;
+    if (offset >= bytes.size()) {
+      return std::unexpected(
+          std::format("events file {} ends with an event log that has no "
+                      "transaction body",
+                      name));
+    }
+    used = x23::try_deserialize_from(&body,
+                                     x23::BufViewEnd(
+                                         x23::BufView(bytes.data() + offset,
+                                                      bytes.size() - offset)));
+    if (!used) [[unlikely]] {
+      return std::unexpected(
+          std::format("malformed events file {}: {}", name, used.error()));
+    }
+    offset += *used;
     pairs.event_logs.push_back(std::move(event));
     pairs.tx_bodies.push_back(std::move(body));
   }

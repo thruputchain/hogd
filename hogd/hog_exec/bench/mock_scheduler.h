@@ -126,14 +126,8 @@ public:
 
   ControlClientWrapper ci_client;
 
-  ~ControlServerHandle()
-  {
-    try {
-      ci_client.stop_server();
-    } catch (...) {
-      panic("Failed to stop control server");
-    }
-  }
+  // NOLINTNEXTLINE(bugprone-exception-escape)
+  ~ControlServerHandle() { ci_client.stop_server(); }
 };
 
 } // namespace hogd

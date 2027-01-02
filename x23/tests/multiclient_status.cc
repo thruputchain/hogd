@@ -333,7 +333,6 @@ TYPED_TEST(MulticlientStatus, SerializesCustomArgumentViews)
   }();
   ASSERT_TRUE(reply);
   EXPECT_EQ(*reply, payload);
-#ifdef __cpp_exceptions
   auto throwing_client = (*result)->client(blank_rpc_v1{});
   auto value = [&] {
     if constexpr (TypeParam::kSync)
@@ -342,7 +341,10 @@ TYPED_TEST(MulticlientStatus, SerializesCustomArgumentViews)
       return throwing_client.echo(view)();
   }();
   EXPECT_EQ(value, payload);
-#endif
+  if constexpr (TypeParam::kSync)
+    throwing_client.null();
+  else
+    throwing_client.null()();
 }
 
 TYPED_TEST(MulticlientStatus, InvalidMessageLimitFailsBeforeConnecting)
@@ -423,7 +425,7 @@ TYPED_TEST(MulticlientStatus, MessageLimitIsAppliedToCalls)
       return client.echo(payload)();
   }();
   ASSERT_FALSE(reply);
-  EXPECT_EQ(reply.error(), XdrErrorCode::kMessageTooLarge);
+  EXPECT_EQ(reply.error(), XdrErrorCode::kMalformed);
   this->roundtrip(client);
 }
 

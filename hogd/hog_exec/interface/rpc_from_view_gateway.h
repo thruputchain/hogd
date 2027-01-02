@@ -62,7 +62,7 @@ public:
   // Signal that the current ViewState should be replaced with a fresh
   // snapshot before the next view attempt.  This is a no-op if there is
   // no current ViewState.  Thread-safe; used by tests and by the background
-  // refresh worker when it observes a newer committed tip.
+  // refresh worker when it observes a newer committed tip or an old snapshot.
   void request_refresh()
   {
     refresh_flag_.store(true, std::memory_order_release);
@@ -72,6 +72,9 @@ private:
   friend class ViewGatewayBatchTest;
   using ViewDeadline = std::chrono::steady_clock::time_point;
   static constexpr std::uint32_t kMaxViewAttempts = 3;
+  // A snapshot's cache keeps everything views read, so the first view after
+  // this age opens a new snapshot even if no block commits.
+  static constexpr auto kMaxSnapshotAge = std::chrono::seconds(5);
 
   // The context the shared snapshot cache is opened with. No view reads its
   // timepoint -- each runs at its query's -- so it is simply the tip's.
@@ -86,6 +89,8 @@ private:
   struct ViewState {
     BlockID block_id;
     DbTip tip;
+    std::chrono::steady_clock::time_point opened =
+        std::chrono::steady_clock::now();
     StorageSnapshotCache snapshot_cache;
 
     // tip is declared first, so read it rather than the moved-from t.
@@ -97,6 +102,13 @@ private:
       // seed it rather than paying load_db_tip()'s second fetch.
       snapshot_cache.set_db_tip(tip);
     }
+  };
+
+  // What the refresh worker reads of the current ViewState.
+  struct ViewPin {
+    BlockID block_id;
+    BlockHeight height;
+    std::chrono::steady_clock::time_point opened;
   };
 
   x23::Async<ViewGatewayResult>
@@ -112,10 +124,10 @@ private:
   run_batch_attempt(ViewGatewayBatchQuery const &query, ViewState &state,
                     ViewDeadline deadline);
 
-  // Returns a pointer to the current view state with a reference acquired,
-  // or nullptr if shutdown is in progress. Lazy-initializes the first
-  // viewing block tx. Caller must eventually call release_reference().
-  x23::Async<PerThreadARC<ViewState> *> get_current_view_state();
+  // Returns a reference to the current view state, or null if shutdown is in
+  // progress. Lazy-initializes the first viewing block tx. Caller must
+  // eventually call release_reference().
+  x23::Async<PerThreadARCRef<ViewState>> get_current_view_state();
 
   // Rotates the current view state after an Abandon. Initiates shutdown on
   // the old state and opens a new viewing block tx. Returns false if the
@@ -127,7 +139,7 @@ private:
   void refresh_worker(std::stop_token const &stoken);
   x23::Async<void> probe_refresh_tip();
   x23::Async<void> close_all_view_states();
-  x23::Async<std::optional<std::pair<BlockID, BlockHeight>>> current_view_pin();
+  x23::Async<std::optional<ViewPin>> current_view_pin();
 
   const View::Traces view_traces_;
   std::atomic<bool> shutdown_flag_ = false;

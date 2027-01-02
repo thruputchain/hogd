@@ -17,6 +17,7 @@
 #include "x23/cpumap.h"
 #include "x23/format.h"
 #include "x23/rpc.h"
+#include "x23/serialize.h"
 #include "x23/sockio.h"
 #include "x23/srpc.h"
 
@@ -59,12 +60,13 @@ public:
                                   TxFailureDiagnostic diag);
 
 private:
-  // Maps an event server RPC reply: a bad block id abandons, anything else
-  // that isn't kRPCNone is unrecoverable. Logs failures under [method].
-  static SystemStatus<void> rpc_status(char const *method, RPCError r);
+  // Maps an event server RPC reply: a bad block id abandons, any other failure
+  // is unrecoverable. Logs failures under [method].
+  static SystemStatus<void> rpc_status(char const *method,
+                                       x23::XdrStatus<RPCError> reply);
 
-  using client_t =
-      EventExecutor1::client<x23::RpcMulticlient<x23::RpcLogger>::ClientRef>;
+  using client_t = EventExecutor1::try_client<
+      x23::RpcMulticlient<x23::RpcLogger>::ClientRef>;
   client_t client_;
 };
 

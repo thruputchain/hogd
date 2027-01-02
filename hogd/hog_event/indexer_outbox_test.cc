@@ -31,9 +31,11 @@
 #include "hogd/container/merkle/outbound_tree.h"
 #include "hogd/container/merkle/outbound_tree_test_util.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/crypto/lthash16.h"
 #include "hogd/hog_event/event_block_context.h"
 #include "hogd/hog_event/indexer_outbox.h"
 #include "hogd/version.h"
+#include "hogd/xdr/encoded_tx_event_test_util.h"
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
 #include "indexer_payload_validation.h"
@@ -1216,13 +1218,14 @@ TEST_F(IndexerOutboxTest, CommittedPayloadXdrMatchesCrossLanguageGolden)
   ASSERT_TRUE(validate_indexer_committed_payload(payload).has_value());
   const x23::Buf encoded = x23::serialize(payload);
   // Shared with thruput-protocol-go's payload golden. It covers the payload's
-  // XDR and the fixture's proposal_txs_hash, so it moves when either does.
+  // XDR and the fixture's events_hash and proposal_txs_hash, so it moves when
+  // any of them does.
   constexpr size_t kExpectedByteLength = 624;
-  const SHA256Hash kExpectedDigest{0xde, 0x9c, 0x9d, 0x6f, 0x71, 0x32, 0xc8,
-                                   0xde, 0x37, 0x80, 0x8f, 0x5b, 0xc5, 0x8b,
-                                   0xff, 0x22, 0x05, 0x97, 0x53, 0x95, 0x66,
-                                   0x94, 0x5f, 0xcb, 0x03, 0xcc, 0x0a, 0x59,
-                                   0xdd, 0x90, 0x31, 0xc0};
+  const SHA256Hash kExpectedDigest{0x77, 0x18, 0x1c, 0x88, 0xb4, 0x96, 0xc3,
+                                   0x14, 0x12, 0xf5, 0xbb, 0x26, 0xda, 0x5a,
+                                   0xaa, 0x96, 0xa8, 0xb9, 0x35, 0xa7, 0xbc,
+                                   0x66, 0x25, 0xcc, 0xc7, 0xdc, 0x51, 0x9b,
+                                   0x9f, 0x15, 0x8a, 0xfb};
 
   EXPECT_EQ(encoded.size(), kExpectedByteLength);
   EXPECT_EQ(sha256(encoded), kExpectedDigest);
@@ -1853,11 +1856,11 @@ TEST_F(IndexerOutboxTest, EventRootMatchesEventBlockContext)
       dir_.directory(), 100,
       EventBlockContext::create_events_file(dir_.directory(), 100));
   context.executor_open_block();
-  ASSERT_TRUE(context.add_event(event_a, body_a, {})());
-  ASSERT_TRUE(context.add_event(event_b, body_b, {})());
+  ASSERT_TRUE(context.add_event(EventPairCodec::encode(event_a, body_a), {})());
+  ASSERT_TRUE(context.add_event(EventPairCodec::encode(event_b, body_b), {})());
   context.executor_close_block();
   context.finish_file_write()();
-  const SHA256Hash production_root = context.get_root_hash();
+  const SHA256Hash production_root = context.get_events_hash();
   context.finish_file(production_root)();
   EXPECT_EQ(compute_indexer_outbox_event_root(events, bodies), production_root);
 
@@ -1865,7 +1868,7 @@ TEST_F(IndexerOutboxTest, EventRootMatchesEventBlockContext)
       dir_.directory(), 101,
       EventBlockContext::create_events_file(dir_.directory(), 101));
   empty_context.finish_file_write()();
-  const SHA256Hash empty_production_root = empty_context.get_root_hash();
+  const SHA256Hash empty_production_root = empty_context.get_events_hash();
   empty_context.finish_file(empty_production_root)();
   EXPECT_EQ(compute_indexer_outbox_event_root({}, {}), empty_production_root);
 }
@@ -1893,7 +1896,7 @@ TEST_F(IndexerOutboxTest,
 
 TEST_F(IndexerOutboxTest, EventRootBindsGasConsumed)
 {
-  // gas_consumed is inside the trie leaf: a block whose executor reports a
+  // gas_consumed is inside the event log: a block whose executor reports a
   // different figure for the same transaction closes to a different root.
   ProposedTransaction body = make_body(12);
   TxEventLog event = make_event(body, 0xbb);
@@ -1906,19 +1909,24 @@ TEST_F(IndexerOutboxTest, EventRootBindsGasConsumed)
   EXPECT_NE(compute_indexer_outbox_event_root({changed_gas}, {body}), baseline);
 }
 
-TEST_F(IndexerOutboxTest, EventLeafSerializesEventBeforeNondeterministicData)
+// The definition of EventsHash, spelled out.
+TEST_F(IndexerOutboxTest, EventsHashIsTheDigestOfTheSummedElements)
 {
-  ProposedTransaction body = make_body(11);
-  TxEventLog event = make_event(body, 0xaa);
-  x23::Buf actual;
-  const size_t event_xdr_size =
-      serialize_event_commitment_leaf(actual, event,
-                                      body.nondeterministic_proposal_data);
+  const ProposedTransaction body_a = make_body(11);
+  const ProposedTransaction body_b = make_body(12);
+  const TxEventLog event_a = make_event(body_a, 0xaa);
+  const TxEventLog event_b = make_event(body_b, 0xbb);
+  LtHash16 sum;
+  sum.add(x23::serialize(event_a, body_a.nondeterministic_proposal_data));
+  sum.add(x23::serialize(event_b, body_b.nondeterministic_proposal_data));
+  const EventsHash expected = sha256(std::as_bytes(std::span(sum.state())));
 
-  x23::Buf expected = x23::serialize(event);
-  ASSERT_EQ(event_xdr_size, expected.size());
-  x23::serialize_to(&expected, body.nondeterministic_proposal_data);
-  EXPECT_EQ(actual, expected);
+  EXPECT_EQ(compute_indexer_outbox_event_root({event_a, event_b},
+                                              {body_a, body_b}),
+            expected);
+  EXPECT_EQ(compute_indexer_outbox_event_root({event_b, event_a},
+                                              {body_b, body_a}),
+            expected);
 }
 
 TEST_F(IndexerOutboxTest, CommittedValidationRejectsDuplicateTransactionHash)

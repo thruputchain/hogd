@@ -200,7 +200,9 @@ RpcStreamImpl::reader(SLOC_ARG0)
         if (awaiter.await_ready())
           cp_->dwrite(fd_, awaiter.await_resume());
         else
-          [](RefPtr<RpcStreamImpl> self, auto awaitable) -> Detached {
+          // serve() has started the handler, so a failed frame
+          // allocation must terminate rather than destroy it.
+          [](RefPtr<RpcStreamImpl> self, auto awaitable) noexcept -> Detached {
             self->cp_->dwrite(self->fd_, co_await awaitable);
           }(*this, std::move(awaitable));
       }

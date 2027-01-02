@@ -40,16 +40,13 @@ struct XdrBadInput : XdrException {
 };
 
 enum class XdrErrorCode {
-  kTruncated = 1,
-  kNonCanonical,
-  kBadDiscriminant,
-  kLengthExceeded,
-  kRecursionLimit,
-  kTrailingData,
-  kRecordTooLarge,
-  kMessageTooLarge,
+  // The input is not a valid encoding, or the value is too big to encode or
+  // send.
+  kMalformed = 1,
+  // The server rejected the call.
   kRpcFailed,
   kConnectionClosed,
+  // Handling the reply threw.
   kSystemError,
 };
 
@@ -690,7 +687,7 @@ struct SerializationSizer {
         bytes += (n + 7UZ) & ~3UZ;
       }
       if (lengths > kMaxXdrSize || bytes > limit - size) [[unlikely]]
-        return XdrError{XdrErrorCode::kLengthExceeded};
+        return XdrError{XdrErrorCode::kMalformed};
       size += bytes;
       rest = rest.subspan(batch.size());
     }
@@ -773,7 +770,7 @@ struct SerializationSizer {
   [[nodiscard]] XdrStatus<size_t> result() const
   {
     if (!valid_) [[unlikely]]
-      return XdrError{XdrErrorCode::kLengthExceeded};
+      return XdrError{XdrErrorCode::kMalformed};
     return size_;
   }
 };
@@ -813,7 +810,7 @@ inline void
 serialize_to(Buf *bufp, const is_xdr_serializable auto &x)
 {
   if (auto status = try_serialize_to(bufp, x); !status) [[unlikely]]
-    throw XdrLengthError("{}", status.error());
+    X23_THROW_OR_ABORT(XdrLengthError("{}", status.error()));
 }
 
 [[gnu::always_inline]] inline Buf
@@ -821,7 +818,7 @@ serialize(const is_xdr_serializable auto &...x)
 {
   Buf ret;
   if (auto status = try_serialize_to(&ret, x...); !status) [[unlikely]]
-    throw XdrLengthError("{}", status.error());
+    X23_THROW_OR_ABORT(XdrLengthError("{}", status.error()));
   return ret;
 }
 
@@ -948,7 +945,7 @@ struct DeserializationRecursionChecker {
   XdrStatus<void> recurse(this auto &&self)
   {
     if (!self.recursion_limit_) [[unlikely]]
-      return self.fail(XdrErrorCode::kRecursionLimit);
+      return self.fail();
     --self.recursion_limit_;
     return {};
   }
@@ -984,7 +981,7 @@ struct Deserializer
         assert(r == sizeof(msg) - 1);
         std::terminate();
       }
-      return XdrError{XdrErrorCode::kTruncated};
+      return XdrError{XdrErrorCode::kMalformed};
     }
     return {};
   }
@@ -993,10 +990,10 @@ struct Deserializer
   {
     if constexpr (sizeof(size_t) == 4) {
       if (n > PTRDIFF_MAX)
-        return XdrError{XdrErrorCode::kLengthExceeded};
+        return XdrError{XdrErrorCode::kMalformed};
     }
     if (e - p < std::ptrdiff_t(n)) [[unlikely]]
-      return XdrError{XdrErrorCode::kTruncated};
+      return XdrError{XdrErrorCode::kMalformed};
     return {};
   }
 
@@ -1025,7 +1022,7 @@ struct Deserializer
     if (!val) [[unlikely]]
       return val.error();
     if (*val > 1) [[unlikely]]
-      return fail(XdrErrorCode::kNonCanonical);
+      return fail();
     b = *val;
     return {};
   }
@@ -1061,7 +1058,7 @@ struct Deserializer
     uint32_t w;
     std::memcpy(&w, p - 4, 4);
     if (w & masks[rem]) [[unlikely]]
-      return fail(XdrErrorCode::kNonCanonical);
+      return fail();
     return {};
   }
   template<bool Safe, is_xdr_cat<XdrCategory::kOpaqueArray> X>
@@ -1144,10 +1141,10 @@ struct Deserializer
   XdrStatus<void> check_length(const X &x, size_t size) const
   {
     if (size > x.max_size()) [[unlikely]]
-      return fail(XdrErrorCode::kLengthExceeded);
+      return fail();
     if constexpr (requires { decode_limits<X>::max_len(); })
       if (size > decode_limits<X>::max_len()) [[unlikely]]
-        return fail(XdrErrorCode::kLengthExceeded);
+        return fail();
     return {};
   }
 
@@ -1247,7 +1244,7 @@ struct Deserializer
       // case of a structure that starts with a bunch of integers and
       // ends with a vector, like call_body.
       else if (ee - p < ptrdiff_t(kSB.min_))
-        return XdrError{XdrErrorCode::kTruncated};
+        return XdrError{XdrErrorCode::kMalformed};
       else {
         constexpr auto kUF = first_unsafe_field<X>(kSB.min_);
         [this, &x, &status]<size_t... I>(std::index_sequence<I...>) {
@@ -1280,7 +1277,7 @@ struct Deserializer
     }
     union_set_discriminant(x, d);
     if (ops::index(x) == -1) [[unlikely]]
-      return fail(XdrErrorCode::kBadDiscriminant);
+      return fail();
     auto status =
         union_visit_arm([this](auto &arm) { return this->go<Safe>(arm); }, x,
                         XdrStatus<void>{});
@@ -1289,12 +1286,11 @@ struct Deserializer
     return status;
   }
 
-  XdrError fail(XdrErrorCode code) const
+  XdrError fail() const
   {
-    // Errors in speculative tail bytes must be reported as truncation.
-    if (auto status = check(); !status)
-      return status.error();
-    return XdrError{code};
+    // Terminates if speculative reads left the buffer.
+    static_cast<void>(check());
+    return XdrError{XdrErrorCode::kMalformed};
   }
 };
 
@@ -1321,12 +1317,12 @@ try_deserialize(Xout *out, BufViewEnd buf,
                 size_t recursion_limit = deserialization_recursion_limit)
 {
   if (buf.size() % 4)
-    return XdrError{XdrErrorCode::kNonCanonical};
+    return XdrError{XdrErrorCode::kMalformed};
   auto used = try_deserialize_from(out, buf, recursion_limit);
   if (!used) [[unlikely]]
     return used.error();
   if (*used != buf.size())
-    return XdrError{XdrErrorCode::kTrailingData};
+    return XdrError{XdrErrorCode::kMalformed};
   return {};
 }
 
@@ -1336,12 +1332,8 @@ deserialize_from(Xout *out, BufViewEnd buf,
                  size_t recursion_limit = deserialization_recursion_limit)
 {
   auto result = try_deserialize_from(out, buf, recursion_limit);
-  if (!result) {
-    if (result.error() == XdrErrorCode::kRecursionLimit)
-      throw XdrBadInput("x23::Deserializer: exceeded recursion limit of {}",
-                        recursion_limit);
-    throw XdrBadInput("x23::Deserializer: {}", result.error());
-  }
+  if (!result)
+    X23_THROW_OR_ABORT(XdrBadInput("x23::Deserializer: {}", result.error()));
   return *result;
 }
 
@@ -1350,12 +1342,8 @@ inline void
 deserialize(Xout *out, BufViewEnd buf,
             size_t recursion_limit = deserialization_recursion_limit)
 {
-  if (auto result = try_deserialize(out, buf, recursion_limit); !result) {
-    if (result.error() == XdrErrorCode::kRecursionLimit)
-      throw XdrBadInput("x23::Deserializer: exceeded recursion limit of {}",
-                        recursion_limit);
-    throw XdrBadInput("x23::Deserializer: {}", result.error());
-  }
+  if (auto result = try_deserialize(out, buf, recursion_limit); !result)
+    X23_THROW_OR_ABORT(XdrBadInput("x23::Deserializer: {}", result.error()));
 }
 
 } // namespace x23

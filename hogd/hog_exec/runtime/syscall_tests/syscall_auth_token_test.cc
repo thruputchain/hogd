@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <format>
 #include <memory>
 #include <optional>
 #include <span>
@@ -668,11 +667,8 @@ TEST_F(SyscallAuthTokenExpiryTest, MintAuthTokenExpiryBoundary)
   ASSERT_TRUE(res.is_root_success());
   ASSERT_EQ(handler.try_commit_transaction()(), ExecResult::ExecResultOK);
 }
-// MintAuthToken bytes that fail x23 deserialization (not a serialized
-// AuthTokenNode) are rejected as kInvalidSyscallInput -- the XdrException
-// catch arm. Every other mint in the suite serializes a valid node, so this
-// is the only pin on the malformed-bytes arm. A valid mint afterwards
-// proves the handler survives the rejected call.
+// Malformed token bytes are invalid input. A valid mint afterwards proves
+// the handler survives the rejected call.
 TEST_F(SyscallAuthTokenExpiryTest, MintAuthTokenRejectsUndeserializableBytes)
 {
   constexpr ContractAddress kAddr = make_contract_address(0);
@@ -1610,14 +1606,10 @@ std::optional<AuthTokenNode>
 decode_under_token_depth_bound(std::span<const uint8_t> bytes)
 {
   AuthTokenNode out;
-  try {
-    x23::deserialize(&out, x23::BufView{bytes}, size_t{kAuthTokenMaxDepth});
-  } catch (x23::XdrBadInput const &e) {
-    EXPECT_STREQ(
-        e.what(),
-        std::format("x23::Deserializer: exceeded recursion limit of {}",
-                    kAuthTokenMaxDepth)
-            .c_str());
+  if (auto status = x23::try_deserialize(&out, x23::BufView{bytes},
+                                         size_t{kAuthTokenMaxDepth});
+      !status) {
+    EXPECT_EQ(status.error(), x23::XdrErrorCode::kMalformed);
     return std::nullopt;
   }
   return out;

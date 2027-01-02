@@ -65,8 +65,6 @@ InvocationFrame::commit_successful_child_frame(InvocationFrame &&frame)
 {
   child_return_output_ = std::move(frame.to_return_output_);
 
-  new_contract_deployments_.reserve(new_contract_deployments_.size() +
-                                    frame.new_contract_deployments_.size());
   for (auto const &[addr, hash] : frame.new_contract_deployments_) {
     [[maybe_unused]] auto [_, inserted_new] =
         new_contract_deployments_.emplace(addr, hash);
@@ -74,8 +72,6 @@ InvocationFrame::commit_successful_child_frame(InvocationFrame &&frame)
   }
 
   // transfer modified items from child frame to current frame
-  modified_items_.reserve(modified_items_.size() +
-                          frame.modified_items_.size());
   for (auto &[key, item] : frame.modified_items_) {
     modified_items_.insert_or_assign(key, std::move(item));
   }
@@ -259,7 +255,7 @@ InvocationFrame::collect_storage_deltas(
     if (delta) {
       out.push_back(FlaggedStorageDelta{
           .addrkey = key.to_address_and_key(),
-          .delta = *delta,
+          .delta = std::move(*delta),
           .flags = flags,
       });
     }
@@ -268,16 +264,15 @@ InvocationFrame::collect_storage_deltas(
   for (auto const &[addr, deployment] : new_contract_deployments_) {
     AddressAndKey addrkey = {.address = addr,
                              .key = StorageKey(StorageKeyType::Metadata)};
-    StorageDelta delta = make_deployed_contract_delta(deployment);
     out.push_back(FlaggedStorageDelta{
         .addrkey = addrkey,
-        .delta = delta,
+        .delta = make_deployed_contract_delta(deployment),
         .flags = std::to_underlying(StorageDeltaFlags::None),
     });
   }
 }
 
-SystemStatus<void>
+void
 InvocationFrameStack::start_frame(ContractAddress const &address,
                                   Calldata &&calldata, InvokeFlagSet flags,
                                   ValidatedAuthTokens &&owned_auth_tokens)
@@ -289,24 +284,18 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
   // A root frame has no parent to forward it tokens.
   assert(!frame_stack_.empty() || forwarded_ids.empty());
 
-  // The only allocations; emplace_back is strongly exception-safe (noexcept
-  // move ctor), so a throw leaves the stack unchanged (#3058).
-  try {
-    // The child shares the parent's forwarded tokens, which it numbers 0..N-1
-    // in the order the parent listed them.
-    std::vector<RegisteredAuthToken> forwarded_tokens;
-    forwarded_tokens.reserve(forwarded_ids.size());
-    for (auto token_id : forwarded_ids) {
-      auto const *token = frame_stack_.back().lookup_auth_token(token_id);
-      CHECK_PTR(token);
-      forwarded_tokens.push_back(*token);
-    }
-    frame_stack_.emplace_back(address, std::forward<Calldata>(calldata), flags,
-                              emissions_.mark(), std::move(forwarded_tokens),
-                              config_params_);
-  } catch (...) {
-    return SystemError{SystemErrorCode::Unrecoverable};
+  // The child shares the parent's forwarded tokens, which it numbers 0..N-1
+  // in the order the parent listed them.
+  std::vector<RegisteredAuthToken> forwarded_tokens;
+  forwarded_tokens.reserve(forwarded_ids.size());
+  for (auto token_id : forwarded_ids) {
+    auto const *token = frame_stack_.back().lookup_auth_token(token_id);
+    CHECK_PTR(token);
+    forwarded_tokens.push_back(*token);
   }
+  frame_stack_.emplace_back(address, std::forward<Calldata>(calldata), flags,
+                            emissions_.mark(), std::move(forwarded_tokens),
+                            config_params_);
 
   if (frame_stack_.size() >= 2) {
     // Non-allocating, so it cannot throw: once here the frame is admitted. The
@@ -314,7 +303,6 @@ InvocationFrameStack::start_frame(ContractAddress const &address,
     frame_stack_[frame_stack_.size() - 2].set_child_forwarded_auth_tokens(
         std::move(forwarded_ids));
   }
-  return {};
 }
 
 x23::Async<SystemStatus<std::pair<InvokeResult, bool>>>
@@ -424,13 +412,7 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
     pop_failed_frame();
 
     if (!frame_stack_.empty()) {
-      // Contain the auth-token restore allocation at the noexcept
-      // finish_frame() boundary; the child is already popped (#3378).
-      try {
-        frame_stack_.back().commit_failed_child_frame();
-      } catch (...) {
-        co_return SystemError{SystemErrorCode::Unrecoverable};
-      }
+      frame_stack_.back().commit_failed_child_frame();
     }
 
     co_return SystemStatus<std::pair<InvokeResult, bool>>{
@@ -444,21 +426,14 @@ InvocationFrameStack::finish_frame(InvokeStatus<void> result,
   if (stack_size >= 2) {
     // Commit the frame to it's parent
     // Accounts for whether or not the frame is set to manually revert.
-    // Contain the commit's allocation at the noexcept finish_frame() boundary,
-    // popping the child so the stack stays coherent (#3378).
-    try {
-      if (frame_stack_.back().should_revert()) {
-        drop_active_frame_emissions();
-        frame_stack_[stack_size - 2].commit_manually_reverted_frame(
-            std::move(frame_stack_.back()));
-      }
-      else {
-        frame_stack_[stack_size - 2].commit_successful_child_frame(
-            std::move(frame_stack_.back()));
-      }
-    } catch (...) {
-      pop_failed_frame();
-      co_return SystemError{SystemErrorCode::Unrecoverable};
+    if (frame_stack_.back().should_revert()) {
+      drop_active_frame_emissions();
+      frame_stack_[stack_size - 2].commit_manually_reverted_frame(
+          std::move(frame_stack_.back()));
+    }
+    else {
+      frame_stack_[stack_size - 2].commit_successful_child_frame(
+          std::move(frame_stack_.back()));
     }
   }
   else {

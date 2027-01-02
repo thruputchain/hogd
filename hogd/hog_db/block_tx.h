@@ -71,7 +71,8 @@ public:
 
   // commit applies the staged ChangeSet to the database.
   // Requires close() to have been called first.
-  HogDbStatus<void> commit(WorkerPool &pool = WorkerPool::get_default_pool());
+  HogDbStatus<void>
+  commit(WorkerPool &pool = WorkerPool::get_default_pool()) noexcept;
 
   // lock reserves the right to apply change to an item.
   // Lock returns the amount of storage tokens at least as large as what will
@@ -102,9 +103,9 @@ public:
   commit_change(ItemLock &lock, const ItemKey &key, ItemChange change,
                 std::vector<const SHA256Hash *> *refcount_bumps);
 
-  // Adds one to the block's refcount for code [hash]. It runs after the
-  // transaction's other keys commit, so it fails with kInternal, never throws.
-  HogDbStatus<void> bump_contract_refcount(const SHA256Hash &hash) noexcept;
+  // Adds one to the block's refcount for code [hash]. noexcept because it runs
+  // after the transaction's other keys commit.
+  void bump_contract_refcount(const SHA256Hash &hash) noexcept;
 
   // Returns kStaleBlock if the credit cannot be admitted because a sibling
   // invalidated this block and published to the live balance.
@@ -169,11 +170,11 @@ private:
                 ValueDisposal::kSkipDestructors>
       addr_balance_locks_;
   ConcurrentMap<ItemKey, ItemLock, SipHash24Hasher> item_locks_;
-  // The refcounts that bump_contract_refcount moves, by code hash. Deploys are
-  // rare, so a small table.
+  // The refcounts that bump_contract_refcount moves, by code hash. Commit
+  // scans every head, so smaller than item_locks_ but sized for many deploys.
   ConcurrentMap<SHA256Hash, ContractRefcount, SipHash24Hasher,
                 ValueDisposal::kSkipDestructors>
-      contract_refcounts_{1024};
+      contract_refcounts_{65'536};
   BackgroundCommitWorker &background_commit_worker_;
   BlockHeight block_height_;
   std::optional<ChangeSet> changeset_;

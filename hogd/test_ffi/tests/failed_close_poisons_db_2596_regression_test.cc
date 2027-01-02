@@ -53,7 +53,7 @@ TEST(TestBindingsTest, FailedCloseAfterBlockAdvancePoisonsDb)
 
   // Advance the underlying block out from under the open handler, committing
   // the handler's transaction's block so the close-time abort below fails.
-  typed_db->advance_new_block();
+  ASSERT_EQ(typed_db->advance_new_block(), kTestFFIErrorCodeNone);
 
   // The implicit abort now fails; close returns unrecoverable and drops the
   // guard, but the fix poisons the DB lifecycle (issue #2596).

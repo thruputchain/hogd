@@ -59,29 +59,10 @@ Balance::narrow(const Balance &other)
   return true;
 }
 
-AuthDataItem
-AuthDataItem::for_missing_row()
-{
-  AuthDataItem item(AddressAuthData{
-      .required_weight = Weight{kDefaultNewAddressRequiredWeight}});
-  item.row_exists_ = false;
-  return item;
-}
-
-HogDbStatus<bool>
-AuthDataItem::narrow(const AuthDataItem &auth_data_item) const
-{
-  if (row_exists() != auth_data_item.row_exists() ||
-      base_auth_data() != auth_data_item.base_auth_data()) {
-    return HogDbError(HogDbCode::kStaleBlock);
-  }
-  return true;
-}
-
 bool
-AuthDataItem::writes_row() const
+AuthDataItem::writes_row(AddressAuthData const *committed_row) const
 {
-  if (row_exists() || required_weight_change_.has_value()) {
+  if (committed_row != nullptr || required_weight_change_.has_value()) {
     return true;
   }
   return std::ranges::any_of(pk_changes_, [](auto const &change) {
@@ -90,11 +71,14 @@ AuthDataItem::writes_row() const
 }
 
 size_t
-AuthDataItem::count_active_keys() const
+AuthDataItem::count_active_keys(AddressAuthData const *committed_row) const
 {
   size_t active_keys = 0;
   for (size_t i = 0; i < kMaxSigners; ++i) {
-    int base = (base_auth_data().public_keys[i] != nullptr) ? 1 : 0;
+    int base =
+        (committed_row != nullptr && committed_row->public_keys[i] != nullptr)
+            ? 1
+            : 0;
     if (pk_changes_[i].has_value()) {
       // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
       base = ((*pk_changes_[i]) != nullptr) ? 1 : 0;
@@ -105,7 +89,8 @@ AuthDataItem::count_active_keys() const
 }
 
 bool
-AuthDataItem::introduces_duplicate_signer() const
+AuthDataItem::introduces_duplicate_signer(
+    AddressAuthData const *committed_row) const
 {
   // The key a slot holds once this change is applied: its change where it
   // has one, the committed key otherwise. Null for an empty slot.
@@ -114,7 +99,8 @@ AuthDataItem::introduces_duplicate_signer() const
       // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
       return pk_changes_[slot].value().get();
     }
-    return base_auth_data_.public_keys[slot].get();
+    return committed_row != nullptr ? committed_row->public_keys[slot].get()
+                                    : nullptr;
   };
 
   for (size_t slot = 0; slot < kMaxSigners; ++slot) {

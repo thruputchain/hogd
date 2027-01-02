@@ -42,6 +42,7 @@
 #include "hogd/hog_indexer/recent_tx_failure_cache.h"
 #include "hogd/metrics/health.h"
 #include "hogd/version.h"
+#include "hogd/xdr/encoded_tx_event_test_util.h"
 #include "hogd/xdr/indexer_payload_validation.h"
 #include "hogd/xdr/protocol_token.h"
 #include "indexer.hh"
@@ -144,9 +145,9 @@ commit_block(EventRPCContext &ctx, BlockID block_id, BlockHeight height,
   ProposedTransactionBatch bodies;
   if (body) {
     CHECK_EQ(exec_rpc.eventexecutor_open_block(block_id), RPCError::kRPCNone);
-    CHECK_EQ(exec_rpc.eventexecutor_emit_event(block_id, 1,
-                                               make_event(*body, 0xA1), *body,
-                                               {})(),
+    CHECK_EQ(exec_rpc.eventexecutor_emit_event(
+                 block_id, 1,
+                 EventPairCodec::encode(make_event(*body, 0xA1), *body), {})(),
              RPCError::kRPCNone);
     CHECK_EQ(exec_rpc.eventexecutor_close_block(block_id), RPCError::kRPCNone);
     bodies.push_back(*body);

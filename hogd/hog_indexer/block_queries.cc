@@ -5,7 +5,6 @@
 #include <cstring>
 #include <memory>
 #include <optional>
-#include <rocksdb/db.h> // NOLINT(misc-header-include-cycle)
 #include <rocksdb/iterator.h>
 #include <span>
 #include <string>
@@ -17,6 +16,7 @@
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_indexer/key_format.h"
+#include "hogd/hog_indexer/rocks_db.h"
 #include "hogd/hog_indexer/status.h"
 #include "indexer.hh"
 #include "pagination.hh"
@@ -70,7 +70,7 @@ IndexDB::block_query_tip() const
   }
   if (!block_queries_ready_.load(std::memory_order_acquire)) {
     // Existing indexes without a complete projection remain unavailable.
-    return IndexerError(IndexerErrorCode::kQueryNotReady);
+    return IndexerError(IndexerErrorCode::kQueryNotSupported);
   }
   return tip;
 }
@@ -208,8 +208,8 @@ IndexDB::get_transactions_by_block(const BlockTransactionQuery &query) const
   options.iterate_upper_bound = &upper;
   // Indexed blocks are immutable and never pruned today. The acquired tip
   // precedes this iterator and only exposes completed atomic batches.
-  std::unique_ptr<rocksdb::Iterator> iter(
-      db_->NewIterator(options, db_->DefaultColumnFamily()));
+  std::unique_ptr<rocksdb::Iterator> iter =
+      db_->NewIterator(options, db_->DefaultColumnFamily());
   const auto transaction_count = record->record.transaction_count;
   uint64_t remaining = transaction_count;
   if (cursor) {
@@ -277,7 +277,9 @@ IndexDB::get_transactions_by_block(const BlockTransactionQuery &query) const
                           .block_hash = block_hash,
                           .order = order,
                           .last_hash = page.refs.back().tx_hash};
-    const auto encoded = x23::serialize(next);
+    x23::Buf encoded;
+    const auto encoded_status = x23::try_serialize_to(&encoded, next);
+    CHECK(encoded_status.has_value());
     page.cursor.append_range(
         std::span<const uint8_t>(encoded.data(), encoded.size()));
   }
