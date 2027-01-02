@@ -145,12 +145,12 @@ contract-wallet addresses.
 
 ## Pipelined block production
 
-After height one, start from the committed tip or a locally validated
-child of the tip. Pass each proposed block's ID to the next
-`schedulercoord_propose_block` call. A coordinator can finish blocks N
-through N+K before sending the first commit. Commit in order or call
-`schedulercoord_discard_block` on the first unwanted proposal to release
-its suffix. The public tip tracks committed blocks.
+After height one, use the local ID returned by either proposal or peer
+validation as the parent of the next call. A coordinator can mix both
+operations through N+K before sending the first commit. Validation can
+follow multiple branches. Local production reserves transactions on one
+path. Commit in order or call `schedulercoord_discard_block` on the root
+of an unwanted subtree. The public tip tracks committed blocks.
 
 The load-generator coordinator accepts an optional lookahead, for example
 `coordinator MEMPOOL_ADDRESS LOADGEN_ADDRESS 2`. The default of zero keeps

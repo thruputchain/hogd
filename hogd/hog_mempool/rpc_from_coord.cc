@@ -788,6 +788,7 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
   auto commit_guard = std::make_shared<InstrumentedCoroGuard>(
       MempoolMetrics::instance().ingestion_commit_lock_wait_seconds,
       MempoolMetrics::instance().ingestion_commit_lock_hold_seconds);
+  std::vector<Repair> rejected;
   x23::Dag submit_dag("schedulercoord_submit_vetted", default_threadpool());
 
   auto decode_node =
@@ -825,6 +826,10 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
         x23::Vec<size_t> to_remove_indices;
         for (size_t i = 0; i < auth_ret.size(); i++) {
           const AuthErrorCode &code = auth_ret[i];
+          if (code == AuthErrorCode::kAuthFailed) {
+            rejected.push_back({(*signed_tx_hashes)[i], (*tx_hashes)[i],
+                                std::move((*txs)[i])});
+          }
           if (code != AuthErrorCode::kAuthSuccess) {
             to_remove_indices.push_back(i);
           }
@@ -863,6 +868,10 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
   if (!submit_dag.ok() && submit_dag.failure().exception) {
     std::rethrow_exception(submit_dag.failure().exception);
   }
+  if (!rejected.empty()) {
+    // Admission has released commit_lock_ before we enter the validation gate.
+    co_await repair_snapshot_transactions(rejected);
+  }
   if (const char *dot_dir = std::getenv("MEMPOOL_DAG_DOT_DIR");
       dot_dir != nullptr && *dot_dir != '\0') {
     static std::atomic<size_t> dot_counter{0};
@@ -874,6 +883,67 @@ MempoolCoordinatorRpc::schedulercoord_submit_vetted(
     graph_dot << submit_dag.dot();
   }
   co_return;
+}
+
+x23::Async<void>
+MempoolCoordinatorRpc::repair_snapshot_transactions(
+    const std::vector<Repair> &rejected)
+{
+  co_await enter_validation_gate();
+  x23::Defer release([this] { decrement_num_validations_in_progress(); });
+
+  // Vetted submission carries no parent ID. Match only signed hashes that
+  // validation explicitly requested on a still-live parent.
+  std::vector<PendingBlock *> parents;
+  {
+    x23::CoroGuard guard;
+    co_await guard(pending_blocks_lock_);
+    for (auto &[_, block] : pending_blocks_) {
+      if (!block.repairs.empty())
+        parents.push_back(&block);
+    }
+  }
+
+  for (auto *block : parents) {
+    std::vector<const Repair *> requested;
+    {
+      x23::CoroGuard guard;
+      co_await guard(pending_blocks_lock_);
+      for (const auto &tx : rejected) {
+        auto it = block->repairs.find(tx.signed_hash);
+        if (it != block->repairs.end() && !it->second)
+          requested.push_back(&tx);
+      }
+    }
+    if (requested.empty())
+      continue;
+
+    const auto path =
+        co_await pending_path(block->block_id, last_committed_block_.id);
+    Scheduler::AuthChecks checks;
+    for (const auto *ancestor : path)
+      checks.include(ancestor->auth_writes);
+    std::erase_if(requested, [&](const Repair *repair) {
+      return !checks.changed_accounts.contains(
+          repair->tx.tx.invocation.invoked_address);
+    });
+    if (requested.empty())
+      continue;
+    SignedTransactionBatch txs;
+    for (auto *repair : requested)
+      txs.push_back(repair->tx);
+    const SnapshotAuthParent parent{.tip = last_committed_block_.id,
+                                    .parent = block->block_id,
+                                    .tip_height = scheduler_->current_block()};
+    auto codes = co_await verify_in_auth_rpcs(parent, txs);
+    x23::CoroGuard guard;
+    co_await guard(pending_blocks_lock_);
+    for (size_t i = 0; i < codes.size(); ++i) {
+      if (codes[i] == AuthErrorCode::kAuthSuccess)
+        block->repairs.at(requested[i]->signed_hash) =
+            std::make_shared<Repair>(*requested[i]);
+    }
+  }
 }
 
 // x23's send_call serializes its arguments before it first suspends, so a
@@ -2123,7 +2193,7 @@ MempoolCoordinatorRpc::prepare_validation_chunk(
   CHECK_EQ(tx_hashes.size(), signed_tx_hashes.size());
   PreparedValidationChunk prepared;
   prepared.proposed_txs.resize(signed_tx_hashes.size());
-  enum class Lookup { Missing, Verified, Recheck };
+  enum class Lookup { Missing, Verified, Recheck, Repaired };
   x23::Vec<Lookup> tx_found(signed_tx_hashes.size(), Lookup::Missing);
 
   const std::vector<ChunkRange> lookup_chunks =
@@ -2166,10 +2236,38 @@ MempoolCoordinatorRpc::prepare_validation_chunk(
   }
   co_await AsyncJoin::all(lookup_handles);
 
+  if (auth.parent.parent != auth.parent.tip &&
+      std::ranges::contains(tx_found, Lookup::Missing)) {
+    x23::CoroGuard guard;
+    co_await guard(pending_blocks_lock_);
+    auto &repairs = pending_blocks_.at(auth.parent.parent).repairs;
+    for (size_t i = 0; i < tx_found.size(); ++i) {
+      if (tx_found[i] != Lookup::Missing)
+        continue;
+      const auto &hash = signed_tx_hashes[i];
+      auto it = repairs.find(hash);
+      if (it == repairs.end()) {
+        if (!auth.checks.changed_accounts.empty() &&
+            repairs.size() < kMaxBlockSize)
+          repairs.try_emplace(hash);
+        continue;
+      }
+      if (const auto &repair = it->second) {
+        tx_hashes[i] = repair->hash;
+        prepared.proposed_txs[i] = {.signed_tx = repair->tx,
+                                    .nondeterministic_proposal_data =
+                                        tx_nominations[i]};
+        tx_found[i] = Lookup::Repaired;
+      }
+    }
+  }
+
   SignedTransactionBatch recheck;
   SignedTransactionBatch speculative;
   std::vector<size_t> positions;
   for (size_t i = 0; i < tx_found.size(); i++) {
+    if (tx_found[i] == Lookup::Repaired)
+      continue;
     if (tx_found[i] == Lookup::Missing)
       prepared.missing_signed_tx_hashes.push_back(signed_tx_hashes[i]);
     else if (auth.checks.changed_accounts.contains(
@@ -2752,7 +2850,9 @@ MempoolCoordinatorRpc::schedulercoord_validate_block(
         {
           x23::CoroGuard cache_cg;
           co_await cache_cg(pending_blocks_lock_);
-          CHECK(pending_blocks_.emplace(block_id, std::move(cache)).second);
+          const auto [_, inserted] =
+              pending_blocks_.emplace(block_id, std::move(cache));
+          CHECK(inserted);
           validation_block_transferred.store(true, std::memory_order_release);
         }
         snapshot_cleanup.disarm();
