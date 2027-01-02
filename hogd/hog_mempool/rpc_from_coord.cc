@@ -930,7 +930,7 @@ MempoolCoordinatorRpc::repair_snapshot_transactions(
     if (requested.empty())
       continue;
     SignedTransactionBatch txs;
-    for (auto *repair : requested)
+    for (const auto *repair : requested)
       txs.push_back(repair->tx);
     const SnapshotAuthParent parent{.tip = last_committed_block_.id,
                                     .parent = block->block_id,
