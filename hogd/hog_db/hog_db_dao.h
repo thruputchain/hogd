@@ -50,6 +50,7 @@
 #include "hogd/hog_db/status.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/ramdb/db_status.h"
+#include "hogd/ramdb/scalable_map.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "x23/serialize.h"
 #include "x23/vec.h"
@@ -276,7 +277,7 @@ public:
   HogDbStatus<DBItem> get(std::span<const std::byte> key)
   {
     return read<DBItem>(
-        key, [&](auto &db) { return db.get(key); },
+        key, [](auto &db, const auto &query) { return db.get(query); },
         [](const LayerHit &hit) {
           return DBItem{.type = hit.row->type, .value = hit.pin()};
         });
@@ -286,7 +287,10 @@ public:
                                 std::span<std::byte> val_out)
   {
     return read<void>(
-        key, [&](auto &db) { return db.get_if_type(key, type, val_out); },
+        key,
+        [&](auto &db, const auto &query) {
+          return db.get_if_type(query, type, val_out);
+        },
         [&](const LayerHit &hit) -> HogDbStatus<void> {
           const auto value = hit.row->value();
           if (hit.row->type != type || value.size() != val_out.size())
@@ -300,7 +304,10 @@ public:
   get_if_type(std::span<const std::byte> key, uint8_t type)
   {
     return read<OwningSpan<const std::byte>>(
-        key, [&](auto &db) { return db.get_if_type(key, type); },
+        key,
+        [&](auto &db, const auto &query) {
+          return db.get_if_type(query, type);
+        },
         [&](const LayerHit &hit) -> HogDbStatus<OwningSpan<const std::byte>> {
           if (hit.row->type != type)
             return HogDbError(HogDbCode::kTypeMismatch);
@@ -311,14 +318,14 @@ public:
   HogDbStatus<size_t> get_size(std::span<const std::byte> key)
   {
     return read<size_t>(
-        key, [&](auto &db) { return db.get_size(key); },
+        key, [](auto &db, const auto &query) { return db.get_size(query); },
         [](const LayerHit &hit) { return hit.row->value().size(); });
   }
 
   HogDbStatus<uint8_t> get_type(std::span<const std::byte> key)
   {
     return read<uint8_t>(
-        key, [&](auto &db) { return db.get_type(key); },
+        key, [](auto &db, const auto &query) { return db.get_type(query); },
         [](const LayerHit &hit) { return hit.row->type; });
   }
 
@@ -469,7 +476,7 @@ private:
       return OwningSpan<const std::byte>(row->value(), [keep = *owner] {});
     }
   };
-  std::optional<LayerHit> lookup(std::span<const std::byte> key) const;
+  std::optional<LayerHit> lookup(ScalableMap::HashedKey query) const;
 
   // Preserve each backend's typed, size-only and fixed-buffer fast paths.
   // A tombstone shadows the backend even for metadata reads.
@@ -478,10 +485,14 @@ private:
                       Overlay overlay)
   {
     if (!base_)
-      return dispatch_status(backend);
-    const auto hit = lookup(key);
-    if (!hit)
-      return base_->dispatch_status(backend);
+      return dispatch_status([&](auto &db) { return backend(db, key); });
+    const ScalableMap::HashedKey query(key);
+    const auto hit = lookup(query);
+    if (!hit) {
+      if (auto *rust = base_->rust_db())
+        return backend(*rust, key);
+      return backend(base_->cpp_db(), query).transform_error(to_hog_db_error);
+    }
     if (hit->row->op == MaterializedChange::Op::kRemove)
       return HogDbError(HogDbCode::kNotFound);
     return overlay(*hit);

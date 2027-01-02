@@ -23,7 +23,6 @@
 #include "hogd/base/span.h"
 #include "hogd/base/time.h"
 #include "hogd/base/types.h"
-#include "hogd/crypto/crypto.h"
 #include "hogd/ramdb/db_status.h"
 #include "hogd/ramdb/disk_writer.h"
 #include "hogd/ramdb/item_allocator.h"
@@ -53,12 +52,6 @@ inline void
 counter_dec(std::atomic<uint16_t> &cnt)
 {
   cnt.store(cnt.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
-}
-
-inline size_t
-calculate_hash(std::span<const std::byte> key)
-{
-  return SipHash24::get_default()(key);
 }
 
 } // namespace
@@ -98,9 +91,10 @@ ScalableMap::unlink(ItemHeader **item_ptr)
 }
 
 DBStatus<DBItem>
-ScalableMap::get(std::span<const std::byte> key)
+ScalableMap::get(HashedKey read)
 {
-  auto [ul, bu, ignore] = acquire_bucket(calculate_hash(key));
+  const auto &[key, hash] = read;
+  auto [ul, bu, ignore] = acquire_bucket(hash);
   for (; *bu != nullptr; bu = &(*bu)->next) {
     if ((*bu)->get_key() == key) {
       return DBItem{.type = (*bu)->type,
@@ -111,9 +105,10 @@ ScalableMap::get(std::span<const std::byte> key)
 }
 
 DBStatus<OwningSpan<const std::byte>>
-ScalableMap::get_if_type(std::span<const std::byte> key, uint8_t type)
+ScalableMap::get_if_type(HashedKey read, uint8_t type)
 {
-  auto [ul, bu, ignore] = acquire_bucket(calculate_hash(key));
+  const auto &[key, hash] = read;
+  auto [ul, bu, ignore] = acquire_bucket(hash);
   for (; *bu != nullptr; bu = &(*bu)->next) {
     if ((*bu)->get_key() == key) {
       if ((*bu)->type != type)
@@ -125,10 +120,11 @@ ScalableMap::get_if_type(std::span<const std::byte> key, uint8_t type)
 }
 
 DBStatus<void>
-ScalableMap::get_if_type(std::span<const std::byte> key, uint8_t type,
+ScalableMap::get_if_type(HashedKey read, uint8_t type,
                          std::span<std::byte> val_out)
 {
-  auto [ul, bu, ignore] = acquire_bucket(calculate_hash(key));
+  const auto &[key, hash] = read;
+  auto [ul, bu, ignore] = acquire_bucket(hash);
   for (; *bu != nullptr; bu = &(*bu)->next) {
     if ((*bu)->get_key() == key) {
       if ((*bu)->type != type || (*bu)->get_value().size() != val_out.size())
@@ -143,9 +139,10 @@ ScalableMap::get_if_type(std::span<const std::byte> key, uint8_t type,
 }
 
 DBStatus<size_t>
-ScalableMap::get_size(std::span<const std::byte> key)
+ScalableMap::get_size(HashedKey read)
 {
-  auto [ul, bu, ignore] = acquire_bucket(calculate_hash(key));
+  const auto &[key, hash] = read;
+  auto [ul, bu, ignore] = acquire_bucket(hash);
   for (; *bu != nullptr; bu = &(*bu)->next) {
     if ((*bu)->get_key() != key)
       continue;
@@ -156,9 +153,10 @@ ScalableMap::get_size(std::span<const std::byte> key)
 }
 
 DBStatus<uint8_t>
-ScalableMap::get_type(std::span<const std::byte> key)
+ScalableMap::get_type(HashedKey read)
 {
-  auto [ul, bu, ignore] = acquire_bucket(calculate_hash(key));
+  const auto &[key, hash] = read;
+  auto [ul, bu, ignore] = acquire_bucket(hash);
   for (; *bu != nullptr; bu = &(*bu)->next) {
     if ((*bu)->get_key() != key)
       continue;
@@ -187,7 +185,7 @@ ScalableMap::put(std::span<const std::byte> key, uint8_t type,
   std::ranges::copy(val, item->get_value().begin());
 
   // Write to on-disk log first.
-  size_t hash = calculate_hash(key);
+  size_t hash = HashedKey(key).hash;
   ScopedDiskWrite record = disk_writer_.write_record(hash);
   DBStatus<uint64_t> ret = record.modify(item);
   if (!ret) [[unlikely]]
@@ -240,7 +238,7 @@ ScalableMap::remove(std::span<const std::byte> key)
 {
   CHECK(!key.empty());
   // Write to the on-disk log first.
-  size_t hash = calculate_hash(key);
+  size_t hash = HashedKey(key).hash;
   ScopedDiskWrite record = disk_writer_.write_record(hash);
   DBStatus<void> ret = record.remove(key);
   if (!ret) [[unlikely]]
@@ -273,7 +271,7 @@ ScalableMap::apply_change(ItemHeader *hdr)
   // The compactor runs concurrently during recovery and relocates items via
   // modify_locked() under the per-bucket mutex, so go through acquire_bucket()
   // (like put/remove) rather than touching buckets_ directly.
-  const size_t hash = calculate_hash(hdr->get_key());
+  const size_t hash = HashedKey(hdr->get_key()).hash;
 
   switch (hdr->storage) {
 
@@ -391,7 +389,7 @@ ScalableMap::do_expand()
     std::mutex &mu = mutexes_[idx & (mutexes_.size() - 1)];
     std::lock_guard guard(mu);
     for (ItemHeader **bu = &buckets_[idx]; *bu != nullptr;) {
-      size_t new_idx = calculate_hash((*bu)->get_key()) & (buckets_.size() - 1);
+      size_t new_idx = HashedKey((*bu)->get_key()).hash & (buckets_.size() - 1);
       ItemHeader **new_bu = &buckets_[new_idx];
 
       // continue if the item's bucket didn't change.
@@ -422,7 +420,7 @@ ScalableMap::modify_locked(
     std::span<const std::byte> key,
     const std::function<void(ItemHeader **h, size_t hash)> &fn)
 {
-  size_t hash = calculate_hash(key);
+  size_t hash = HashedKey(key).hash;
   auto [ul, bu, ignore] = acquire_bucket(hash);
   for (; *bu != nullptr; bu = &(*bu)->next) {
     if ((*bu)->get_key() == key) {
