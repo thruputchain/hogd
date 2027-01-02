@@ -142,8 +142,8 @@ public:
 
   // Paginated account transaction history: refs to transactions whose ROOT
   // invocation targets `query.address`, in block order.  Reads refs directly
-  // off the address index (kind = ROOT_TX), validating each projection against
-  // its stored transaction. Clients fetch full bodies via get_transaction_info.
+  // off the address index (kind = ROOT_TX), without checking them against
+  // tx_index. Clients fetch full bodies via get_transaction_info.
   IndexerStatus<TransactionRefPage>
   get_transactions_by_address(AddressTransactionQuery const &query) const;
 
