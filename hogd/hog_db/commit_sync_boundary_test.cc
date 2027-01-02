@@ -269,10 +269,10 @@ TEST_P(CommitSyncBoundaryTest, ClosedLayersShadowOlderWritesAndPinStorage)
   const auto key = make_address_key(addr, Prefix::kAddressAuthData);
   AddressAuthData row{};
   row.last_written_height = 1;
-  auto changes = std::make_shared<ChangeSet>(base.create_changeset(false));
+  auto changes = std::make_shared<ChangeSet>(base, /*compute_hash=*/false);
   changes->put(key, 0, x23::serialize(row));
   auto layer = RAMDB::index(changes);
-  auto deleted = std::make_shared<ChangeSet>(base.create_changeset(false));
+  auto deleted = std::make_shared<ChangeSet>(base, /*compute_hash=*/false);
   deleted->remove(key);
 
   HogDbDAO first(RAMDB(base.get_ramdb(), {layer}));
