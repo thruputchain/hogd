@@ -88,7 +88,9 @@ TEST(ViewGatewayRpc, MapsRawOkOutputs)
        {InvocationFrameStatusCode::Return, InvocationFrameStatusCode::Abort,
         InvocationFrameStatusCode::Fault}) {
     ViewGatewayResult result =
-        view_gateway_result_from_raw_view_result(7, make_raw_ok(status));
+        ViewGatewayRpc::view_gateway_result_from_raw_view_result(7,
+                                                                 make_raw_ok(
+                                                                     status));
 
     ASSERT_EQ(result.outcome(), ViewGatewayOutcome::ViewGatewayOk);
     EXPECT_EQ(result.payload().height, 7);
@@ -103,7 +105,8 @@ TEST(ViewGatewayRpc, MapsInvalidInputToInvalidInput)
   raw.error_code() = SyscallErrorCode::kSyscallErrorCodeReentrance;
 
   ViewGatewayResult result =
-      view_gateway_result_from_raw_view_result(9, std::move(raw));
+      ViewGatewayRpc::view_gateway_result_from_raw_view_result(9,
+                                                               std::move(raw));
 
   ASSERT_EQ(result.outcome(), ViewGatewayOutcome::ViewGatewayInvalidInput);
   EXPECT_EQ(result.error_code(), SyscallErrorCode::kSyscallErrorCodeReentrance);
@@ -111,16 +114,16 @@ TEST(ViewGatewayRpc, MapsInvalidInputToInvalidInput)
 
 TEST(ViewGatewayRpc, MapsBackendFailures)
 {
-  EXPECT_EQ(view_gateway_result_from_raw_view_result(
+  EXPECT_EQ(ViewGatewayRpc::view_gateway_result_from_raw_view_result(
                 1, ExpectedViewResult(TransactionViewStatus::Abandoned))
                 .outcome(),
             ViewGatewayOutcome::ViewGatewayAbandoned);
-  EXPECT_EQ(view_gateway_result_from_raw_view_result(
+  EXPECT_EQ(ViewGatewayRpc::view_gateway_result_from_raw_view_result(
                 1, ExpectedViewResult(TransactionViewStatus::InternalError))
                 .outcome(),
             ViewGatewayOutcome::ViewGatewayInternalError);
   EXPECT_EQ(
-      view_gateway_result_from_raw_view_result(
+      ViewGatewayRpc::view_gateway_result_from_raw_view_result(
           1, ExpectedViewResult(
                  TransactionViewStatus::NondeterministicDataValidationFailure))
           .outcome(),
@@ -138,7 +141,7 @@ TEST(ViewGatewayRpc, NormalizesPublicViewSubset)
                        std::to_underlying(InvokeFlag::DelegateCall);
 
   TransactionViewQuery normalized =
-      normalize_public_view_query(std::move(query));
+      ViewGatewayRpc::normalize_public_view_query(std::move(query));
 
   ASSERT_TRUE(normalized.parent_address);
   EXPECT_EQ(*normalized.parent_address, caller);
@@ -151,10 +154,12 @@ TEST(ViewGatewayRpc, PreservesSourceAddressClaimAndDefault)
 {
   auto query = make_query();
   query.auth_claim = AuthClaim(AuthClaimType::kSourceAddressAuthData);
-  EXPECT_EQ(normalize_public_view_query(query).auth_claim, query.auth_claim);
+  EXPECT_EQ(ViewGatewayRpc::normalize_public_view_query(query).auth_claim,
+            query.auth_claim);
   query.auth_claim.source_address_claim() = {.allowed_keys = 5,
                                              .required_weight = 3};
-  EXPECT_EQ(normalize_public_view_query(query).auth_claim, query.auth_claim);
+  EXPECT_EQ(ViewGatewayRpc::normalize_public_view_query(query).auth_claim,
+            query.auth_claim);
 }
 
 // View queries are read-only simulations.  Public callers are intentionally
@@ -170,7 +175,7 @@ TEST(ViewGatewayRpc, NormalizationIntentionallyPreservesParentAddress)
   query.parent_address = arbitrary_parent;
 
   TransactionViewQuery normalized =
-      normalize_public_view_query(std::move(query));
+      ViewGatewayRpc::normalize_public_view_query(std::move(query));
 
   ASSERT_TRUE(normalized.parent_address)
       << "parent_address must survive normalization (WAI: read-only simulation "
@@ -186,7 +191,7 @@ TEST(ViewGatewayRpc, NormalizationIntentionallyPreservesForwardedTokens)
   query.forwarded_tokens.emplace_back(x23::serialize(AuthToken{}));
 
   TransactionViewQuery normalized =
-      normalize_public_view_query(std::move(query));
+      ViewGatewayRpc::normalize_public_view_query(std::move(query));
 
   EXPECT_EQ(normalized.forwarded_tokens.size(), 2U)
       << "forwarded_tokens must survive normalization (WAI: read-only "
@@ -851,7 +856,7 @@ public:
 
   static ViewGatewayBatchQuery batch()
   {
-    auto first = normalize_public_view_query(make_read_query());
+    auto first = ViewGatewayRpc::normalize_public_view_query(make_read_query());
     first.invocation.gas_limit = 10'000'000;
     auto second = first;
     ContractTraitClient<view_gateway_test::ViewGatewayTest> client(kAddr);
@@ -906,9 +911,9 @@ public:
 
 TEST(ViewGatewayRpc, ViewTimepointNeverPrecedesTheTip)
 {
-  EXPECT_FALSE(view_block_timepoint_admissible(20, 19));
-  EXPECT_TRUE(view_block_timepoint_admissible(20, 20));
-  EXPECT_TRUE(view_block_timepoint_admissible(20, 21));
+  EXPECT_FALSE(ViewGatewayRpc::view_block_timepoint_admissible(20, 19));
+  EXPECT_TRUE(ViewGatewayRpc::view_block_timepoint_admissible(20, 20));
+  EXPECT_TRUE(ViewGatewayRpc::view_block_timepoint_admissible(20, 21));
 }
 
 // The cache's context is the tip's own timepoint: the gateway reads no clock.

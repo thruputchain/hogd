@@ -586,8 +586,8 @@ ViewGatewayRpc::run_view_attempt(TransactionViewQuery const &query,
 }
 
 ViewGatewayResult
-view_gateway_result_from_raw_view_result(BlockHeight height,
-                                         ExpectedViewResult raw)
+ViewGatewayRpc::view_gateway_result_from_raw_view_result(BlockHeight height,
+                                                         ExpectedViewResult raw)
 {
   switch (raw.status()) {
   case TransactionViewStatus::Ok:
@@ -622,7 +622,7 @@ view_gateway_result_from_raw_view_result(BlockHeight height,
 // Views assume auth without signature checks and never commit writes.
 // Preserve caller context and forwarded tokens, but clear invoke flags.
 TransactionViewQuery
-normalize_public_view_query(TransactionViewQuery query)
+ViewGatewayRpc::normalize_public_view_query(TransactionViewQuery query)
 {
   query.invoke_flags = std::to_underlying(InvokeFlag::None);
   return query;
