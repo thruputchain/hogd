@@ -3,7 +3,9 @@
 #include <atomic>
 #include <cassert>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <tuple>
 #include <unordered_map>
@@ -16,6 +18,7 @@
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/block_tx.h"
+#include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/status.h"
 #include "rpc_types.hh"
@@ -246,8 +249,9 @@ RPCContext::closed_view_locked(const std::scoped_lock<std::mutex> &guard,
   }
   if (layers.empty())
     return {};
-  return ClosedView{height, std::make_shared<HogDbDAO>(
-                                RAMDB(db_.get_ramdb(), std::move(layers)))};
+  return ClosedView{.height = height,
+                    .db = std::make_shared<HogDbDAO>(
+                        RAMDB(db_.get_ramdb(), std::move(layers)))};
 }
 
 std::optional<DbTip>
