@@ -56,15 +56,15 @@ public:
 
     // Create executor RPC client connected to the server
     client_ = make_srpc_multiclient<ExecutorSched1>(
-        x23::HostPort{"localhost", executor_port_}, false);
+        x23::HostPort{"localhost", executor_port_}, /*retry=*/false);
 
     db_client_ = make_srpc_multiclient<DbSched1>(
-        x23::HostPort{"localhost", db_wrapper_.coord_port()}, false);
+        x23::HostPort{"localhost", db_wrapper_.coord_port()}, /*retry=*/false);
 
     // Create loadgen client
     x23::HostPort loadgen_host_port{"localhost", loadgen_port_};
     loadgen_client_ = std::make_unique<loadgen_client_t>(
-        create_client<LoadgenInterfaceV1>(loadgen_host_port, false,
+        create_client<LoadgenInterfaceV1>(loadgen_host_port, /*retry=*/false,
                                           LoadgenRpc::kRpcMaxMessageSize)()
             .value());
   }
