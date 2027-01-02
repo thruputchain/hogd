@@ -882,7 +882,7 @@ Scheduler::is_pending(const SignedTransaction & /*tx*/,
                       const TransactionHash &tx_hash)
 {
   const auto [tx_value_ptr, lock] = txs_by_body_.find(tx_hash);
-  return tx_value_ptr && *tx_value_ptr;
+  return tx_value_ptr != nullptr && *tx_value_ptr != nullptr;
 }
 
 x23::Async<SchedGatewaySubmitOutcomeBatch>
