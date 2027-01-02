@@ -101,17 +101,27 @@ RAMDB::index(std::shared_ptr<ChangeSet> changes)
   // Leave at least a third of the table empty for short, terminating probes.
   layer->slots.resize(std::bit_ceil(count + (count / 2) + 1));
   changes->changes_.for_each(lock, [&](const auto &part) {
-    for (const auto &row : part) {
-      const auto hash = ScalableMap::HashedKey(row.key()).hash;
-      layer->filter[layer->filter_index(hash)] |= Layer::filter_bits(hash);
-      auto &slot = layer->slots[layer->probe(hash, row.key())];
-      CHECK(slot.bytes == nullptr);
-      CHECK_LE(row.key_len, std::numeric_limits<uint16_t>::max());
-      CHECK_LE(row.item.size(), std::numeric_limits<uint32_t>::max());
-      slot = {.bytes = row.item.data(),
-              .item_len = static_cast<uint32_t>(row.item.size()),
-              .key_len = static_cast<uint16_t>(row.key_len),
-              .tag = static_cast<uint16_t>(hash >> 48)};
+    constexpr size_t kBatch = 16;
+    std::array<uint64_t, kBatch> hashes{};
+    for (size_t begin = 0; begin < part.size(); begin += kBatch) {
+      const size_t n = std::min(kBatch, part.size() - begin);
+      for (size_t i = 0; i < n; ++i) {
+        hashes[i] = ScalableMap::HashedKey(part[begin + i].key()).hash;
+        prefetch(&layer->slots[hashes[i] & (layer->slots.size() - 1)]);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        const auto &row = part[begin + i];
+        const auto hash = hashes[i];
+        layer->filter[layer->filter_index(hash)] |= Layer::filter_bits(hash);
+        auto &slot = layer->slots[layer->probe(hash, row.key())];
+        CHECK(slot.bytes == nullptr);
+        CHECK_LE(row.key_len, std::numeric_limits<uint16_t>::max());
+        CHECK_LE(row.item.size(), std::numeric_limits<uint32_t>::max());
+        slot = {.bytes = row.item.data(),
+                .item_len = static_cast<uint32_t>(row.item.size()),
+                .key_len = static_cast<uint16_t>(row.key_len),
+                .tag = static_cast<uint16_t>(hash >> 48)};
+      }
     }
   });
   layer->owner = std::move(changes);
