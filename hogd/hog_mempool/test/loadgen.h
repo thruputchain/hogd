@@ -2,10 +2,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <deque>
 #include <format>
 #include <memory>
+#include <numeric>
 #include <optional>
+#include <print>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -56,12 +59,13 @@ public:
   template<typename SchedCoordClient>
   DbTip init_experiment(SchedCoordClient &sched_coord_client,
                         CoordinatorSchedRpc & /*coord_sched_rpc*/,
-                        uint32_t num_accounts)
+                        uint32_t num_accounts, const NetworkHash &network_hash)
   {
     // Initialize the experiment.
     ExperimentConfig config(
         ExperimentType::kExperimentTypeERC20BasicAuthPayments);
     config.erc20_payments().num_addresses = num_accounts;
+    config.erc20_payments().network_hash = network_hash;
 
     LoadgenResult result = client_->generate_experiment(config)();
     CHECK_EQ(result.error(), LoadgenRPCError::kLoadgenRPCErrorOK);
@@ -149,18 +153,19 @@ public:
   LoadgenClientManager(const std::string &loadgen_address,
                        sched_coord_client_t &sched_coord_client,
                        CoordinatorSchedRpc &coord_sched_rpc,
-                       size_t num_accounts)
+                       uint32_t num_accounts, const NetworkHash &network_hash)
     : loadgen_client_(loadgen_address), sched_coord_client_(sched_coord_client),
       coord_sched_rpc_(coord_sched_rpc)
   {
     info("Initializing loadgen experiment...");
     init_block_db_tip_ =
         loadgen_client_.init_experiment(sched_coord_client_, coord_sched_rpc_,
-                                        num_accounts);
+                                        num_accounts, network_hash);
     info("Done initializing experiment. Now running.");
   }
 
-  x23::Detached run(bool print_stats, size_t lookahead = 0)
+  x23::Detached run(bool print_stats, size_t lookahead,
+                    std::chrono::steady_clock::time_point deadline)
   {
     DbTip db_tip = init_block_db_tip_;
 
@@ -168,7 +173,7 @@ public:
     // needs time to warm up.
     constexpr size_t kIgnoreFirstNBlocks = 20;
     std::chrono::steady_clock::time_point start;
-    size_t total_transactions_nominated = 0;
+    size_t total_transactions_committed = 0;
 
     ParallelSignedTransactionBatch txs =
         co_await loadgen_client_.get_transactions(kLoadgenTxBatchSize);
@@ -206,18 +211,22 @@ public:
       value.proposal_header = proposed.proposal.header;
       value.proposal_txs_hash =
           proposal_txs_compatibility_hash(proposed.proposal.transactions);
-      {
-        SignedTransactionBatch proposed_txs;
-        CHECK(co_await parallel_batch_to_t(proposed.txs, proposed_txs,
-                                           kNoBatchSizeLimit));
-        pending.push_back({proposed.block_id, value, proposed_txs.size()});
-      }
+      // Count the transactions in the signed proposal without decoding a
+      // second copy of every transaction on the coordinator.
+      const auto &counts =
+          proposed.proposal.transactions.signed_hash.segment_tokens;
+      pending.push_back(
+          {.id = proposed.block_id,
+           .value = value,
+           .transactions =
+               std::accumulate(counts.begin(), counts.end(), size_t{0})});
       db_tip = {.id = proposed.block_id, .value = std::move(value)};
       co_await submit_vetted_handle;
 
       // Fill through N+K before asking to commit N. Once full, overlap
       // refilling the tail with the single outstanding commit.
-      const bool more = !shutdown_flag_.load(std::memory_order_acquire);
+      const bool more = !shutdown_flag_.load(std::memory_order_acquire) &&
+                        std::chrono::steady_clock::now() < deadline;
       if (more && pending.size() <= lookahead) {
         propose_handle.emplace(sched_coord_client_.schedulercoord_propose_block(
             db_tip.id, ProposalContext{}));
@@ -244,7 +253,7 @@ public:
       if (print_stats && block_iteration_count > kIgnoreFirstNBlocks) {
         // Compute and print the throughputs.
 
-        total_transactions_nominated += num_txs;
+        total_transactions_committed += num_txs;
         const std::chrono::steady_clock::time_point now =
             std::chrono::steady_clock::now();
         int64_t block_duration_us =
@@ -265,18 +274,21 @@ public:
 
         double block_throughput_sec = num_txs / block_duration_sec;
         double overall_throughput_sec =
-            total_transactions_nominated / overall_duration_sec;
-        info("Block duration (s), {:.2f}, Num txs in block, {}, Overall "
-             "duration (s), {:.2f}, Overall number of txs, {}",
-             block_duration_sec, num_txs, overall_duration_sec,
-             total_transactions_nominated);
-        info("Block throughput (tx/s), {:.2f}, Overall throughput (tx/s), "
-             "{:.2f}",
-             block_throughput_sec, overall_throughput_sec);
+            total_transactions_committed / overall_duration_sec;
+        std::println(
+            "Block duration (s), {:.2f}, Num txs in block, {}, Overall "
+            "duration (s), {:.2f}, Overall number of txs, {}",
+            block_duration_sec, num_txs, overall_duration_sec,
+            total_transactions_committed);
+        std::println(
+            "Block throughput (tx/s), {:.2f}, Overall throughput (tx/s), "
+            "{:.2f}",
+            block_throughput_sec, overall_throughput_sec);
+        std::fflush(stdout);
       }
       else {
         start = std::chrono::steady_clock::now();
-        total_transactions_nominated = 0;
+        total_transactions_committed = 0;
       }
     }
     for (const auto &block : pending) {
@@ -286,6 +298,7 @@ public:
       CHECK(result.has_value());
       CHECK_EQ(*result, SchedulerCommitOutcome::SchedulerCommitOK);
     }
+    info("drained {} pending blocks after measurement", pending.size());
   }
 
   ~LoadgenClientManager()

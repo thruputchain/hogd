@@ -25,6 +25,22 @@ The default 0 retains the previous overlap with commit I/O. The scheduler
 itself imposes no fixed depth limit. Keep K small on a trusted coordinator.
 Each extra height pins transaction bodies, event data and DB writes.
 
+### Measure commit lag
+
+The single-node E2E Payment schedule in `thruputchain/benchmarks` runs
+`scripts/ci/mempool_bench.sh` from the selected hogd commit. Leave
+`HOGD_BENCH_COMMIT_LAG` unset to use its normal chuckd / SCP coordinator.
+Set it to 0 or 3 for a matched pair using the direct C++ scheduler coordinator.
+Both use the cluster's ERC20 basic-auth workload, 10,000 accounts and batches
+of up to one million transactions. This comparison excludes consensus.
+
+The direct driver starts commit N after closing N+K. It can start N+K+1
+while N syncs. It skips 20 successful commits, counts only transactions in
+committed blocks and drains the tail outside the measurement. Compare the
+final `committed_tps` lines, using the same build and hardware for each arm.
+A run with no nonempty measured blocks fails. The direct runs use separate
+`integration_mempool_commit_lag_K` metric names.
+
 ## Coordinator contract
 
 The following is the call order after genesis and height one. Each proposal
