@@ -151,21 +151,35 @@ ThreadPool::go(std::vector<Job> &&jobs)
   });
 
   uint64_t now = fastclock::get_ns();
-  QPtr lq;
-  std::condition_variable *nonempty = nullptr;
-  for (auto &j : jobs) {
-    int affinity_queue = llc_map->bucket(j.cpuhint);
-    if (nonempty && qno(lq) != affinity_queue) {
-      lq.reset();
-      nonempty->notify_all();
-      nonempty = nullptr;
-    }
-    if (enqueue_selected(lq, j, now))
-      nonempty = &lq->nonempty;
+  for (auto it = jobs.begin(); it != jobs.end();) {
+    QPtr lq;
+    qselect(&lq, it->cpuhint);
+    auto first = it;
+    Defer notify{[&] { unlock_and_wake(lq, it - first); }};
+    do {
+      enqueue(lq, *it, now);
+      ++it;
+    } while (it != jobs.end() && llc_map->bucket(it->cpuhint) == qno(lq));
   }
+}
+
+void
+ThreadPool::enqueue(QPtr &lq, const Job &job, uint64_t now)
+{
+  lq->q.emplace_back(job, now);
+  if (lq->q.size() == 1)
+    RunQueue::set_qtime(lq, now);
+}
+
+void
+ThreadPool::unlock_and_wake(QPtr &lq, size_t added)
+{
+  // Signal once per job, not only when the queue becomes nonempty: otherwise
+  // a second job could wait behind a busy worker while another one sleeps.
+  auto &nonempty = lq->nonempty;
   lq.reset();
-  if (nonempty)
-    nonempty->notify_all();
+  for (size_t i = 0, n = std::min(added, nthreads_); i < n; ++i)
+    nonempty.notify_one();
 }
 
 void
@@ -178,11 +192,9 @@ ThreadPool::go(Job job)
 
   uint64_t now = fastclock::get_ns();
   QPtr lq;
-  bool wasempty = enqueue_selected(lq, job, now);
-  auto *nonempty = &lq->nonempty;
-  lq.reset();
-  if (wasempty)
-    nonempty->notify_all();
+  qselect(&lq, job.cpuhint);
+  enqueue(lq, job, now);
+  unlock_and_wake(lq, 1);
 }
 
 void
@@ -346,16 +358,22 @@ ThreadPool::Worker::getq() noexcept
       return ptr;
     if (pool_->ss_.stop_requested())
       return {};
-    if (count >= kTimeouts.size() || nqueues == 1) {
+    bool timed_out = false;
+    if (count >= kTimeouts.size() || nqueues == 1)
       ptr.wait(ptr->nonempty);
-      continue;
+    else {
+      auto delay = kTimeouts[count++];
+      timed_out = ptr.with_lock([&](auto &ul) {
+        return ptr->nonempty.wait_for(ul, delay);
+      }) == std::cv_status::timeout;
     }
-
-    // Wait a little bit, and if we timeout try work stealing
-    auto delay = kTimeouts[count++];
-    if (delay.count() != 0 && ptr.with_lock([&ptr, delay](auto &ul) {
-          return ptr->nonempty.wait_for(ul, delay);
-        }) == std::cv_status::no_timeout)
+    // Even a wait that timed out may have used up a job's only signal, so
+    // check this queue before migrating or stealing, or the job is stranded.
+    if (!ptr->q.empty()) {
+      cpu_ = cpuid();
+      return ptr;
+    }
+    if (!timed_out)
       continue;
 
     // Pick two random other runqueues

@@ -81,7 +81,8 @@ EventBlockContext::create_events_file(std::string_view work_directory,
 {
   auto dir = Directory::open(work_directory);
   if (!dir) {
-    panic("failed to open work directory: {}", dir.error());
+    panic("failed to open events directory '{}': {}", work_directory,
+          dir.error());
   }
   auto filename = temp_events_filename(work_directory, block_id);
   // See the declaration for why a stale name is unlinked rather than opened
@@ -97,7 +98,7 @@ EventBlockContext::create_events_file(std::string_view work_directory,
     fd = open(filename.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0666);
   }
   if (fd == -1) {
-    panic("failed to open events file: {}", strerror(errno));
+    panic("failed to open events file '{}': {}", filename, strerror(errno));
   }
   return x23::UniqueFd(fd);
 }
@@ -195,7 +196,9 @@ EventBlockContext::sync_file(x23::CoroGuard const & /*unused*/)
 {
   assert(events_file_);
   if (fsync(events_file_.get()) != 0) {
-    panic("failed to fsync events file: {}", strerror(errno));
+    const int err = errno;
+    panic("failed to fsync events file '{}': {}",
+          temp_events_filename(work_directory_, block_id_), strerror(err));
   }
 }
 
@@ -283,7 +286,8 @@ EventBlockContext::flush_buffer_async(std::vector<uint8_t> buf)
 
     auto r = x23::fullwrite(events_file_, x23::BufView(buf));
     if (!r) [[unlikely]] {
-      panic("failed to write events to file: {}", r.error());
+      panic("failed to write events file '{}': {}",
+            temp_events_filename(work_directory_, block_id_), r.error());
     }
     streamed_bytes_ += buf.size();
 #ifdef __linux__
@@ -336,7 +340,8 @@ EventBlockContext::flush_buffer_async(std::vector<uint8_t> buf)
         log_stats.writeback_unsupported = true;
       }
       else {
-        panic("failed to initiate event file writeback: {}", strerror(err));
+        panic("failed to initiate event file writeback for '{}': {}",
+              temp_events_filename(work_directory_, block_id_), strerror(err));
       }
     }
 #endif
@@ -455,7 +460,8 @@ EventBlockContext::finish_file_write()
     }
     auto r = x23::fullwritev(events_file_, iov);
     if (!r) [[unlikely]] {
-      panic("failed to write events to file: {}", r.error());
+      panic("failed to flush events file '{}': {}",
+            temp_events_filename(work_directory_, block_id_), r.error());
     }
   }
 
@@ -497,11 +503,12 @@ EventBlockContext::finish_file(SHA256Hash const &hash)
   debug("time to publish file: {} ns", (ts5 - ts4).count());
   auto directory = Directory::open(work_directory_, /*create=*/false);
   if (!directory) {
-    panic("failed to open events directory after rename: {}",
-          directory.error());
+    panic("failed to open events directory '{}' after rename: {}",
+          work_directory_, directory.error());
   }
   if (auto synced = directory->sync(); !synced) {
-    panic("failed to fsync events directory after rename: {}", synced.error());
+    panic("failed to fsync events directory '{}' after rename: {}",
+          work_directory_, synced.error());
   }
   file_done_.store(true);
   auto *pool = x23::ThreadPool::get_thread_pool();

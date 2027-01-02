@@ -443,16 +443,8 @@ private:
     }
   }
 
-  // Returns true if the queue was previously empty
-  bool enqueue_selected(QPtr &lq, const Job &job, uint64_t now)
-  {
-    qselect(&lq, job.cpuhint);
-    bool wasempty = lq->q.empty();
-    lq->q.emplace_back(job, now);
-    if (wasempty)
-      RunQueue::set_qtime(lq, now);
-    return wasempty;
-  }
+  static void enqueue(QPtr &lq, const Job &job, uint64_t now);
+  void unlock_and_wake(QPtr &lq, size_t added);
 
   class Worker {
   public:
