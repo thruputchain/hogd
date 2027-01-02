@@ -318,8 +318,11 @@ TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
   EXPECT_EQ(parent.db_tip().value.proposal_header.block_height, 1);
   EXPECT_EQ(parent.db_tip().value.proposal_header.network_hash,
             h.ctx->get_tip().value.proposal_header.network_hash);
-  ASSERT_TRUE(h.ctx->closed_db_hash(first));
-  EXPECT_EQ(parent.db_tip().storage_long_hash, *h.ctx->closed_db_hash(first));
+  const auto parent_hash = h.ctx->closed_db_hash(first);
+  if (!parent_hash) {
+    FAIL() << "missing closed parent hash";
+  }
+  EXPECT_EQ(parent.db_tip().storage_long_hash, *parent_hash);
 
   // Two branches at the same height see different balances and auth rows.
   auto balance = [&](BlockID id) {
@@ -335,8 +338,9 @@ TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
   const ContractAddressBatch accounts{addr, make_addr(22)};
   auto left = h.ctx->closed_view(first);
   auto right = h.ctx->closed_view(110);
-  ASSERT_TRUE(left);
-  ASSERT_TRUE(right);
+  if (!left || !right) {
+    FAIL() << "missing closed sibling view";
+  }
   auto row = left->db->read_address_auth_data(addr);
   auto sibling_row = right->db->read_address_auth_data(addr);
   ASSERT_TRUE(row);
