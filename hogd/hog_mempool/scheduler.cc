@@ -310,59 +310,34 @@ Scheduler::apply_committed_block_native_token_ages(
       MempoolMetrics::instance().scheduler_global_lock_hold_seconds);
   co_await cg(global_lock_);
 
-  std::unordered_map<ContractAddress, NativeTokenAge, SipHash24Hasher>
-      native_token_ages_by_account;
-  std::unordered_map<ContractAddress, uint128_t, SipHash24Hasher>
-      native_tokens_spent_by_account;
-  auto &eligible_accounts = read_result.found;
-  std::unordered_set<ContractAddress, SipHash24Hasher> touched_accounts;
-  native_token_ages_by_account.reserve(txs.size());
-  native_tokens_spent_by_account.reserve(txs.size());
-  touched_accounts.reserve(txs.size());
+  // Each account has its own running total. A failed transaction drops the
+  // entire update for that account, including any earlier successful debits.
+  struct Update {
+    NativeTokenAge age;
+    uint128_t spent = 0;
+  };
+  std::unordered_map<ContractAddress, Update, SipHash24Hasher> updates;
+  updates.reserve(read_result.found.size());
+  for (const auto &account : read_result.found) {
+    const auto [state, lock] = get_account_state(account);
+    updates.emplace(account, Update{.age = state->native_token_age});
+  }
 
-  for (const SignedTransaction &tx : txs) {
-    const ContractAddress &account = tx.tx.invocation.invoked_address;
-    if (!eligible_accounts.contains(account)) {
+  for (const auto &tx : txs) {
+    auto it = updates.find(tx.tx.invocation.invoked_address);
+    if (it == updates.end())
       continue;
-    }
-
-    // We cache the [NativeTokenAge] struct rather than retrieve it each time
-    // with [get_account_state()] so that (1) we can avoid the locking overhead
-    // for accounts that submitted multiple txs in the block and (2) we can
-    // discard [NativeTokenAge] changes when the updates fail (e.g., due to
-    // integer overflow, etc.) by dropping the entry in
-    // [native_token_ages_by_account] rather than by having to roll back changes
-    // to [accounts_].
-    auto [native_token_age_it, inserted] =
-        native_token_ages_by_account.try_emplace(account);
-    if (inserted) {
-      auto [account_state, lock] = get_account_state(account);
-      native_token_age_it->second = account_state->native_token_age;
-    }
-
-    // Recall that even if the [kNativeTokenAgeGroupToSchedule] group does not
-    // have enough native tokens to schedule [tx], the overall account could
-    // have enough, so in that case we need to cycle the native tokens between
-    // the groups to get enough native tokens into the
-    // [kNativeTokenAgeGroupToSchedule] group.
-    //
-    // This method cycles the native tokens as needed and then fills in
-    // [native_tokens_spent_by_account].
-    uint128_t &native_tokens_spent_by_this_account =
-        native_tokens_spent_by_account[account];
-    if (!apply_committed_tx_native_token_age(
-            tx, native_token_age_it->second,
-            native_tokens_spent_by_this_account, block_height)) {
-      eligible_accounts.erase(account);
-      native_token_ages_by_account.erase(account);
-      native_tokens_spent_by_account.erase(account);
+    auto &update = it->second;
+    if (!apply_committed_tx_native_token_age(tx, update.age, update.spent,
+                                             block_height)) {
+      updates.erase(it);
     }
   }
-  // Now we move the native tokens to the [kNativeTokenAgeGroupAlreadyScheduled]
-  // group to account for the cost of executing the txs.
-  for (auto &[account, native_token_age] : native_token_ages_by_account) {
-    const uint128_t num_native_tokens =
-        native_tokens_spent_by_account.at(account);
+
+  std::unordered_set<ContractAddress, SipHash24Hasher> touched_accounts;
+  touched_accounts.reserve(updates.size());
+  for (auto &[account, update] : updates) {
+    auto &[native_token_age, num_native_tokens] = update;
     if (num_native_tokens != 0UL &&
         !try_move_native_tokens_to_already_scheduled_group(native_token_age,
                                                            num_native_tokens,
