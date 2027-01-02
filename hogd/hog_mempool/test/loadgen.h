@@ -198,10 +198,13 @@ public:
           std::chrono::steady_clock::now();
 
       txs = co_await loadgen_client_.get_transactions(kLoadgenTxBatchSize);
+      const auto fetched = std::chrono::steady_clock::now();
       x23::Async<void> submit_vetted_handle =
           sched_coord_client_.schedulercoord_submit_vetted(kValidatorId, txs);
 
+      const auto sent = std::chrono::steady_clock::now();
       SchedulerProposalResult res_propose = co_await *propose_handle;
+      const auto received = std::chrono::steady_clock::now();
       propose_handle.reset();
       CHECK_EQ(res_propose.outcome(),
                SchedulerProposalOutcome::SchedulerProposalOK);
@@ -221,7 +224,9 @@ public:
            .transactions =
                std::accumulate(counts.begin(), counts.end(), size_t{0})});
       db_tip = {.id = proposed.block_id, .value = std::move(value)};
+      const auto prepared = std::chrono::steady_clock::now();
       co_await submit_vetted_handle;
+      const auto submitted = std::chrono::steady_clock::now();
 
       // Fill through N+K before asking to commit N. Once full, overlap
       // refilling the tail with the single outstanding commit.
@@ -239,6 +244,7 @@ public:
         propose_handle.emplace(sched_coord_client_.schedulercoord_propose_block(
             db_tip.id, ProposalContext{}));
       }
+      const auto issued = std::chrono::steady_clock::now();
       ElapsedTimer timer;
       auto committed = co_await commit_handle;
       CHECK(committed.has_value());
@@ -284,6 +290,17 @@ public:
             "Block throughput (tx/s), {:.2f}, Overall throughput (tx/s), "
             "{:.2f}",
             block_throughput_sec, overall_throughput_sec);
+        auto ms = [](auto elapsed) {
+          return std::chrono::duration<double>(elapsed).count() * 1000.0;
+        };
+        std::println(
+            "Payment phases height={} pending={} fetch_ms={:.3f} "
+            "send_ms={:.3f} proposal_wait_ms={:.3f} prepare_ms={:.3f} "
+            "submit_wait_ms={:.3f} issue_ms={:.3f} commit_wait_ms={:.3f}",
+            proposed.proposal.header.block_height, pending.size(),
+            ms(fetched - block_start), ms(sent - fetched), ms(received - sent),
+            ms(prepared - received), ms(submitted - prepared),
+            ms(issued - submitted), ms(now - issued));
         std::fflush(stdout);
       }
       else {
