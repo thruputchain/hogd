@@ -119,7 +119,7 @@ HogDbSchedRpc::dbsched_get_address_auth_data(
     BlockID block_id, const ContractAddressBatch &accounts)
 {
   const auto tip = ctx_.get_tip();
-  if (tip.id != block_id || !ctx_.has_committed_tip(tip))
+  if (tip.id != block_id || !RPCContext::has_committed_tip(tip))
     return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
 
   DbAddressAuthDataBatchResult ret(DbSchedResult::DbSchedResultOK);
