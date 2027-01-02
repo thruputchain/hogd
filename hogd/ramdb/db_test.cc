@@ -8,13 +8,16 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <future>
 #include <latch>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1985,6 +1988,51 @@ TEST(ScalableMapRecoveryConcurrency, PrepareExpandWaitsForBucketHolders)
 
   holder.join();
   resizer.join();
+}
+
+// The log already holds a put or remove when the mutation callback runs, so a
+// throw there must stop the process before a later sync() commits the change.
+TEST(ScalableMapDeathTest, ThrowAfterLogAppendIsNotCommitted)
+{
+  const std::string key = "key";
+  const std::string old_value = "old";
+  const std::string new_value = "new";
+  auto bytes = [](const std::string &s) { return std::as_bytes(std::span(s)); };
+  auto check = [&](const std::function<DBStatus<void>(ScalableMap &)> &change) {
+    constexpr size_t kHeap = 16 * kLogletRegionSize;
+    ErrnoStatus<Directory> dir = Directory::open_temporary();
+    ASSERT_TRUE(static_cast<bool>(dir));
+    X23_EXPECT_DEATH(
+        {
+          MapStack s(*dir, kHeap, /*mutex_order=*/0,
+                     /*bucket_order=*/0);
+          s.dw.init(0, "{}.log", std::numeric_limits<size_t>::max());
+          if (!s.map.put(bytes(key), 0, bytes(old_value)) || !s.dw.sync())
+            std::_Exit(0);
+          s.map.register_mutation_cb(
+              [](ItemHeader *) { throw std::bad_alloc(); });
+          try {
+            if (!change(s.map))
+              std::_Exit(0);
+          } catch (const std::bad_alloc &) {
+          }
+          s.map.register_mutation_cb(nullptr);
+          DBStatus<uint64_t> committed = s.dw.sync();
+          std::_Exit(committed ? 0 : 1);
+        },
+        "mutation callback threw after the log append");
+
+    MapStack s(*dir, kHeap, /*mutex_order=*/0,
+               /*bucket_order=*/0);
+    DiskReader reader(*s.la, s.map);
+    ASSERT_TRUE(static_cast<bool>(reader.load(*dir)));
+    DBStatus<OwningSpan<const std::byte>> got =
+        s.map.get_if_type(bytes(key), 0);
+    ASSERT_TRUE(got);
+    EXPECT_EQ(to_string(*got), old_value);
+  };
+  check([&](ScalableMap &m) { return m.put(bytes(key), 0, bytes(new_value)); });
+  check([&](ScalableMap &m) { return m.remove(bytes(key)); });
 }
 
 // A pass must fit in the reserved loglets when nothing else is free, whatever
