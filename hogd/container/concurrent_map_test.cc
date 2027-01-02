@@ -777,6 +777,29 @@ TEST(ConcurrentMap, WorkerDroppingSkipDestructorsMapZeroesInBackground)
   EXPECT_EQ(skipped_destroy_count.load(std::memory_order_relaxed), 0);
 }
 
+TEST(ConcurrentMap, DisposeInBackgroundRecyclesAnEmptyBucketArray)
+{
+  using map_t = skip_map_t<5>;
+  constexpr size_t kBuckets = 16;
+  constexpr int kNumEntries = 50;
+
+  {
+    map_t map(kBuckets);
+    for (int i = 0; i < kNumEntries; i++) {
+      ASSERT_NE(map.insert_or_get(i, i), nullptr);
+    }
+    map.dispose_in_background();
+  }
+  map_t::wait_for_background_recycling();
+
+  BucketArrayCounts before_map;
+  map_t map(kBuckets);
+  EXPECT_EQ(before_map.allocs_since(), 0U); // reused
+  for (int i = 0; i < kNumEntries; i++) {
+    EXPECT_EQ(map.get(i), nullptr);
+  }
+}
+
 // Values are constructed over memory that held the previous map's values,
 // across more than one 64MB allocator region, with no destructor in between.
 TEST(ConcurrentMap, SkipDestructorsReusesMultipleAllocatorRegions)

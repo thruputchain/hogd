@@ -222,6 +222,9 @@ public:
 
   ~ConcurrentMap()
   {
+    if (value_allocator_ == nullptr) {
+      return; // dispose_in_background() took the storage
+    }
     Storage storage{std::move(buckets_), std::move(value_allocator_),
                     std::move(value_arena_)};
     if (cleared_) {
@@ -236,10 +239,7 @@ public:
       recycle(std::move(storage));
       return;
     }
-    default_threadpool().spawn([storage = std::move(storage)]() mutable {
-      dispose_heads(storage.buckets);
-      recycle(std::move(storage));
-    });
+    spawn_dispose(std::move(storage));
   }
 
   // Blocks until storage handed to the pool by earlier destructors has been
@@ -379,6 +379,16 @@ public:
   // storage is recycled, after every value is destroyed or abandoned.
   ValueArena &value_arena() { return *value_arena_; }
 
+  // Like clear(), but a background worker walks the heads and recycles the
+  // storage. The map must not be used again.
+  void dispose_in_background()
+  {
+    assert(!cleared_);
+    spawn_dispose(Storage{std::move(buckets_), std::move(value_allocator_),
+                          std::move(value_arena_)});
+    cleared_ = true;
+  }
+
   // With kSkipDestructors this only zeroes the heads, on the calling thread.
   void clear(WorkerPool &pool = WorkerPool::get_default_pool(),
              size_t width = 1024)
@@ -487,6 +497,14 @@ private:
     storage.value_allocator->reset_all_regions();
     storage.value_arena->reset_all_regions();
     release_storage(std::move(storage));
+  }
+
+  static void spawn_dispose(Storage storage)
+  {
+    default_threadpool().spawn([storage = std::move(storage)]() mutable {
+      dispose_heads(storage.buckets);
+      recycle(std::move(storage));
+    });
   }
 
   // Leaves every head nullptr, destroying values unless kSkipDestructors.
