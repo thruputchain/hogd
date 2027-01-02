@@ -1828,19 +1828,19 @@ MempoolCoordinatorRpc::pending_path(BlockID id, BlockID ancestor)
   co_return path;
 }
 
-std::vector<BlockID>
-MempoolCoordinatorRpc::pending_subtree(BlockID root) const
+void
+MempoolCoordinatorRpc::append_descendants(std::vector<BlockID> &blocks) const
 {
+  if (blocks.empty())
+    return;
   std::unordered_multimap<BlockID, BlockID> children;
   for (const auto &[id, block] : pending_blocks_)
     children.emplace(block.parent_id, id);
-  std::vector<BlockID> subtree{root};
-  for (size_t i = 0; i < subtree.size(); ++i) {
-    auto [it, end] = children.equal_range(subtree[i]);
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    auto [it, end] = children.equal_range(blocks[i]);
     for (; it != end; ++it)
-      subtree.push_back(it->second);
+      blocks.push_back(it->second);
   }
-  return subtree;
 }
 
 x23::Async<SchedulerProposalResult>
@@ -2918,7 +2918,8 @@ MempoolCoordinatorRpc::schedulercoord_discard_block(BlockID block_id)
   if (!pending_blocks_.contains(block_id))
     co_return;
 
-  const auto subtree = pending_subtree(block_id);
+  std::vector<BlockID> subtree{block_id};
+  append_descendants(subtree);
   for (const auto id : std::views::reverse(subtree)) {
     auto &block = pending_blocks_.at(id);
     co_await abandon_block(block);
@@ -2998,16 +2999,6 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
     co_return SchedulerCommitOutcome::SchedulerCommitOK;
   }
 
-  struct CommitPlan {
-    const PendingBlock *committed_cache{nullptr};
-    bool committed_head{false};
-    x23::Vec<BlockID> abandon_block_ids;
-  };
-
-  CommitPlan commit_plan;
-  SchedulerCommitOutcome commit_outcome =
-      SchedulerCommitOutcome::SchedulerCommitBlockNotFound;
-  bool invalid_consensus_value = false;
   size_t reenqueue_size = 0;
   size_t remove_from_scheduler_size = 0;
 
@@ -3019,6 +3010,22 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
     emit_commit_stats(CommitMetricsOutcome::kBlockNotFound,
                       /*reenqueue_size=*/0, /*remove_from_scheduler_size=*/0);
     co_return SchedulerCommitOutcome::SchedulerCommitBlockNotFound;
+  }
+
+  const auto &block = winner->second;
+  if (block.db_tip.value != expected_value)
+    co_return SchedulerCommitOutcome::SchedulerCommitInvalidConsensusValue;
+  const bool committed_head = head == &block;
+
+  // Only siblings of the winner and their descendants lose. Forks above
+  // the winner remain candidates for the next decision.
+  std::vector<BlockID> abandon_block_ids;
+  if (reserved_chain_.size() != pending_blocks_.size()) {
+    for (const auto &[id, candidate] : pending_blocks_) {
+      if (candidate.parent_id == last_committed_block_.id && id != block_id)
+        abandon_block_ids.push_back(id);
+    }
+    append_descendants(abandon_block_ids);
   }
 
   // A promoted proposal did not wait for its parent's committed callbacks
@@ -3064,64 +3071,30 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         co_return;
       });
 
-  auto prepare_node = commit_dag.async<void>(
-      "prepare commit plan", commit_dag.after(lock_commit_node),
-      [&]() -> x23::Async<void> {
-        commit_plan.committed_cache = &winner->second;
-        commit_plan.committed_head = head == commit_plan.committed_cache;
-        if (commit_plan.committed_cache->db_tip.value != expected_value) {
-          debug("schedulercoord_commit_block ret");
-          invalid_consensus_value = true;
-          commit_outcome =
-              SchedulerCommitOutcome::SchedulerCommitInvalidConsensusValue;
-          co_return;
-        }
-        const auto subtree = pending_subtree(block_id);
-        std::unordered_set<BlockID> keep(subtree.begin(), subtree.end());
-        for (const auto &[id, _] : pending_blocks_) {
-          if (!keep.contains(id))
-            commit_plan.abandon_block_ids.push_back(id);
-        }
-        co_return;
-      });
-
   auto commit_block_node = commit_dag.async<JointCommitResult>(
       "commit block",
-      commit_dag.after(prepare_node, lock_native_token_age_node),
-      [&]() -> x23::Async<JointCommitResult> {
-        if (invalid_consensus_value) {
-          co_return JointCommitResult{};
-        }
-        // Only the checked value and id outlive the nomination cache.
-        co_return co_await commit_block(block_id, expected_value);
-      });
+      commit_dag.after(lock_commit_node, lock_native_token_age_node),
+      [&] { return commit_block(block_id, expected_value); });
 
   // The cache's compacted txs exclude failed nominations. Measure them
   // before handing the cache to the next producer.
   auto measure_block_node =
       commit_dag.cpu<size_t>("measure committed block",
-                             commit_dag.after(prepare_node), [&]() -> size_t {
-                               if (invalid_consensus_value) {
-                                 return 0;
-                               }
-                               CHECK_PTR(commit_plan.committed_cache);
+                             commit_dag.after(lock_commit_node),
+                             [&]() -> size_t {
                                size_t tx_bytes = 0;
-                               for (const SignedTransaction &tx :
-                                    commit_plan.committed_cache->txs) {
+                               for (const SignedTransaction &tx : block.txs) {
                                  tx_bytes += x23::xdr_size(tx);
                                }
                                return tx_bytes;
                              });
 
   auto abandon_snapshots_node = commit_dag.async<void>(
-      "abandon snapshots", commit_dag.after(prepare_node),
+      "abandon snapshots", commit_dag.after(lock_commit_node),
       [&]() -> x23::Async<void> {
-        if (invalid_consensus_value) {
-          co_return;
-        }
         x23::Vec<x23::Async<DbSchedResult>> snapshot_handles;
-        snapshot_handles.reserve(commit_plan.abandon_block_ids.size());
-        for (const BlockID id : commit_plan.abandon_block_ids) {
+        snapshot_handles.reserve(abandon_block_ids.size());
+        for (const BlockID id : abandon_block_ids) {
           snapshot_handles.push_back(abandon_snapshot(id));
         }
         const std::vector<DbSchedResult> results =
@@ -3132,146 +3105,121 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         co_return;
       });
 
-  auto abandon_events_node = commit_dag.async<void>(
-      "abandon event blocks", commit_dag.after(commit_block_node),
-      [&]() -> x23::Async<void> {
-        if (invalid_consensus_value) {
-          co_return;
-        }
-        x23::Vec<x23::Async<RPCError>> event_handles;
-        event_handles.reserve(commit_plan.abandon_block_ids.size());
-        for (const BlockID id : commit_plan.abandon_block_ids) {
-          event_handles.push_back(eventsched_abandon_block(id));
-        }
-        const std::vector<RPCError> results =
-            co_await AsyncJoin::all(event_handles);
-        for (const RPCError result : results) {
-          CHECK_EQ(result, RPCError::kRPCNone);
-        }
-        co_return;
-      });
+  auto abandon_events_node =
+      commit_dag.async<void>("abandon event blocks",
+                             commit_dag.after(commit_block_node),
+                             [&]() -> x23::Async<void> {
+                               x23::Vec<x23::Async<RPCError>> event_handles;
+                               event_handles.reserve(abandon_block_ids.size());
+                               for (const BlockID id : abandon_block_ids) {
+                                 event_handles.push_back(
+                                     eventsched_abandon_block(id));
+                               }
+                               const std::vector<RPCError> results =
+                                   co_await AsyncJoin::all(event_handles);
+                               for (const RPCError result : results) {
+                                 CHECK_EQ(result, RPCError::kRPCNone);
+                               }
+                               co_return;
+                             });
 
-  // Scheduler updates only need the commit plan and native-token-age lock. Run
-  // them in parallel with external commit/abandon RPCs so committed txs stop
-  // occupying scheduler capacity while those RPCs finish.
+  // Release scheduler capacity while the DB and event RPCs finish.
   auto scheduler_update_node = commit_dag.async<void>(
       "update scheduler",
-      commit_dag.after(prepare_node, lock_native_token_age_node),
+      commit_dag.after(lock_commit_node, lock_native_token_age_node),
       [&]() -> x23::Async<void> {
-        if (invalid_consensus_value) {
-          co_return;
-        }
-
         // A validated sibling replaces the entire speculative suffix.
         // Return even failed attempts, except bodies included by the winner.
-        CHECK_PTR(commit_plan.committed_cache);
-        const auto *remove_from_scheduler =
-            &commit_plan.committed_cache->tx_hashes;
+        const auto &remove_from_scheduler = block.tx_hashes;
         std::unordered_set<TransactionHash, SipHash24Hasher> return_to_runqueue;
-        if (!commit_plan.committed_head && head) {
-          for (const auto *block : reserved_chain_) {
-            return_to_runqueue.insert(block->tx_hashes.begin(),
-                                      block->tx_hashes.end());
+        if (!committed_head && head) {
+          for (const auto *reserved : reserved_chain_) {
+            return_to_runqueue.insert(reserved->tx_hashes.begin(),
+                                      reserved->tx_hashes.end());
           }
-          for (const auto &hash : *remove_from_scheduler)
+          for (const auto &hash : remove_from_scheduler)
             return_to_runqueue.erase(hash);
           x23::CoroGuard guard;
           co_await guard(scheduler_->global_lock_);
           scheduler_->restore_reservations(return_to_runqueue);
         }
         reenqueue_size = return_to_runqueue.size();
-        CHECK_PTR(remove_from_scheduler);
-        remove_from_scheduler_size = remove_from_scheduler->size();
-        if (commit_plan.committed_cache->proposed_here()) {
-          // We committed the block we nominated.
-          co_await scheduler_->record_committed_transaction_outcomes(
-              x23::span<const TransactionHash>(head->result_tx_hashes),
-              expected_value.proposal_header.block_height);
-          CHECK_EQ(head->failed_tx_hashes.size(),
-                   head->failed_tx_results.size());
-          for (size_t i = 0; i < head->failed_tx_hashes.size(); i++) {
-            const ExecResult result = head->failed_tx_results[i];
-            scheduler_->record_transaction_outcome(
-                /*tx_hash=*/head->failed_tx_hashes[i],
-                /*status=*/transaction_status_for_exec(result),
-                /*height=*/expected_value.proposal_header.block_height,
-                /*error_source=*/
-                SchedulerTransactionErrorSource::
-                    SchedulerTransactionErrorExecutor,
-                /*error_code=*/static_cast<int32_t>(result));
-          }
-        }
-        else {
-          // We committed a block we validated.
-          co_await scheduler_->record_committed_transaction_outcomes(
-              x23::span<const TransactionHash>(*remove_from_scheduler),
-              expected_value.proposal_header.block_height);
+
+        remove_from_scheduler_size = remove_from_scheduler.size();
+        const auto &included =
+            block.proposed_here() ? block.result_tx_hashes : block.tx_hashes;
+        co_await scheduler_->record_committed_transaction_outcomes(
+            x23::span<const TransactionHash>(included),
+            expected_value.proposal_header.block_height);
+        CHECK_EQ(block.failed_tx_hashes.size(), block.failed_tx_results.size());
+        for (size_t i = 0; i < block.failed_tx_hashes.size(); i++) {
+          const ExecResult result = block.failed_tx_results[i];
+          scheduler_->record_transaction_outcome(
+              /*tx_hash=*/block.failed_tx_hashes[i],
+              /*status=*/transaction_status_for_exec(result),
+              /*height=*/expected_value.proposal_header.block_height,
+              /*error_source=*/
+              SchedulerTransactionErrorSource::
+                  SchedulerTransactionErrorExecutor,
+              /*error_code=*/static_cast<int32_t>(result));
         }
         co_await scheduler_->remove_from_scheduler(
-            x23::span<const TransactionHash>(*remove_from_scheduler));
+            x23::span<const TransactionHash>(remove_from_scheduler));
         if (head && head->ages_pending) {
           x23::CoroGuard guard;
           co_await guard(scheduler_->global_lock_);
-          if (commit_plan.committed_head) {
+          if (committed_head) {
             scheduler_->commit_pending_nomination(block_id);
           }
           else {
             scheduler_->abandon_pending_nomination(head->block_id);
           }
         }
-        if (!commit_plan.committed_head || !head->ages_pending) {
+        if (!committed_head || !block.ages_pending) {
           // [apply_committed_block_native_token_ages] acquires
           // [scheduler_->global_lock_] for us, so we do not need to do it here.
           co_await scheduler_->apply_committed_block_native_token_ages(
-              commit_plan.committed_cache->txs,
-              commit_plan.committed_cache->db_tip.value.proposal_header
-                  .block_height);
+              block.txs, block.db_tip.value.proposal_header.block_height);
         }
         co_return;
       });
 
-  auto advance_node = commit_dag.async<size_t>(
-      "advance scheduler for next proposal",
-      commit_dag.after(scheduler_update_node, measure_block_node),
-      [&]() -> x23::Async<size_t> {
-        if (invalid_consensus_value) {
-          co_return 0;
-        }
-        CHECK_PTR(commit_plan.committed_cache);
-        const size_t tx_count = commit_plan.committed_cache->txs.size();
-        last_committed_block_ = commit_plan.committed_cache->db_tip;
-        commit_plan.committed_cache = nullptr;
-        if (commit_plan.committed_head) {
-          pending_auth_.release(head->auth_writes);
-          reserved_chain_.pop_front();
-        }
-        else {
-          pending_auth_.changed_accounts.clear();
-          reserved_chain_.clear();
-        }
-        for (const auto id : commit_plan.abandon_block_ids)
-          pending_blocks_.erase(id);
-        pending_blocks_.erase(block_id);
-        co_await scheduler_->increment_current_block();
+  auto advance_node =
+      commit_dag.async<size_t>("advance scheduler for next proposal",
+                               commit_dag.after(scheduler_update_node,
+                                                measure_block_node),
+                               [&]() -> x23::Async<size_t> {
+                                 const size_t tx_count = block.txs.size();
+                                 last_committed_block_ = block.db_tip;
+                                 if (committed_head) {
+                                   pending_auth_.release(block.auth_writes);
+                                   reserved_chain_.pop_front();
+                                 }
+                                 else {
+                                   pending_auth_.changed_accounts.clear();
+                                   reserved_chain_.clear();
+                                 }
+                                 for (const auto id : abandon_block_ids)
+                                   pending_blocks_.erase(id);
+                                 pending_blocks_.erase(block_id);
+                                 co_await scheduler_->increment_current_block();
 
-        // Both successor paths wait for this height's auth and transfers.
-        // Let both callbacks run during DB sync and event commit.
-        native_token_age_guard.reset();
-        commit_guard.reset();
-        reopen_validation_gate.release();
-        open_validation_gate();
-        nominated_guard.reset();
-        co_return tx_count;
-      });
+                                 // Both successor paths wait for this height's
+                                 // auth and transfers. Let both callbacks run
+                                 // during DB sync and event commit.
+                                 native_token_age_guard.reset();
+                                 commit_guard.reset();
+                                 reopen_validation_gate.release();
+                                 open_validation_gate();
+                                 nominated_guard.reset();
+                                 co_return tx_count;
+                               });
 
   commit_dag.async<void>(
       "finalize commit",
       commit_dag.after(advance_node, abandon_snapshots_node,
                        abandon_events_node, commit_block_node),
       [&]() -> x23::Async<void> {
-        if (invalid_consensus_value) {
-          co_return;
-        }
         const JointCommitResult &joint_commit = commit_block_node.get();
         CHECK_EQ(joint_commit.db.result(), DbSchedResult::DbSchedResultOK);
         CHECK_EQ(joint_commit.event_commit, RPCError::kRPCNone);
@@ -3316,7 +3264,6 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
         // Last, so [schedcoord_get_tip()] reports the new tip only once the
         // scheduler, health, and event tip all reflect it.
         publish_tip();
-        commit_outcome = SchedulerCommitOutcome::SchedulerCommitOK;
         fatal_commit_cleanup.disarm();
         co_return;
       });
@@ -3338,7 +3285,7 @@ MempoolCoordinatorRpc::schedulercoord_commit_block(
     graph_dot << commit_dag.dot();
   }
 
-  co_return commit_outcome;
+  co_return SchedulerCommitOutcome::SchedulerCommitOK;
 }
 
 // TODO(jhumphri): After a commit, I think I need to check that

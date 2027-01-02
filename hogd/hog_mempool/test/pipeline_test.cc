@@ -170,6 +170,100 @@ INSTANTIATE_TEST_SUITE_P(Roles, PipelineReplay,
                                   std::to_string(info.param.second);
                          });
 
+TEST_F(Pipeline, CommitPrunesOnlyTheLosingSubtrees)
+{
+  ASSERT_NO_FATAL_FAILURE(record(4));
+  MempoolTestInfra server;
+  auto client = server.mempool_coord_client();
+  const auto tip = client.schedcoord_get_tip()().db_tip();
+  auto &scheduler = *server.mempool_coord_rpc().scheduler();
+  for (const auto &block : chain_) {
+    client.schedulercoord_submit_unvetted(t_to_parallel_batch(block.txs)())();
+  }
+
+  // All copies agree on the consensus value. Only the local IDs distinguish
+  // three roots, two children per root and a grandchild per child.
+  struct Fork {
+    BlockID root;
+    std::array<BlockID, 2> children;
+    std::array<BlockID, 2> leaves;
+  };
+  std::array<Fork, 3> forks{};
+  for (auto &fork : forks) {
+    const auto root =
+        client.schedulercoord_validate_block(tip.id, chain_[0].input)();
+    ASSERT_EQ(root.outcome(), SchedulerValidationOK);
+    fork.root = root.block().block_id;
+    for (size_t i = 0; i < fork.children.size(); ++i) {
+      const auto child =
+          client.schedulercoord_validate_block(fork.root, chain_[1].input)();
+      ASSERT_EQ(child.outcome(), SchedulerValidationOK);
+      fork.children[i] = child.block().block_id;
+      const auto leaf = client.schedulercoord_validate_block(fork.children[i],
+                                                             chain_[2].input)();
+      ASSERT_EQ(leaf.outcome(), SchedulerValidationOK);
+      fork.leaves[i] = leaf.block().block_id;
+    }
+  }
+
+  const auto &context = chain_[3].input.context;
+  const auto old =
+      client.schedulercoord_propose_block(forks[0].leaves[1], context)();
+  ASSERT_EQ(old.outcome(), SchedulerProposalOK);
+  ASSERT_EQ(old.proposed_block().proposal.header,
+            chain_[3].value.proposal_header);
+  ASSERT_EQ(scheduler.size(), 0);
+  const auto &winner = forks[1];
+  auto wrong = chain_[0].value;
+  wrong.proposal_txs_hash[0] ^= 1;
+  EXPECT_EQ(client.schedulercoord_commit_block(winner.root, wrong)(),
+            SchedulerCommitInvalidConsensusValue);
+  EXPECT_EQ(client.schedulercoord_propose_block(forks[0].leaves[1], context)(),
+            old);
+  EXPECT_EQ(client.schedcoord_get_tip()().db_tip(), tip);
+  ASSERT_EQ(client.schedulercoord_commit_block(winner.root, chain_[0].value)(),
+            SchedulerCommitOK);
+  EXPECT_EQ(scheduler.size(), 3);
+  EXPECT_TRUE(cache_matches_runqueue(scheduler, 0));
+  auto &db = server.db_context();
+  EXPECT_TRUE(db.is_snapshot_read_stale(old.proposed_block().block_id));
+  for (const auto &fork : forks) {
+    const bool lost = fork.root != winner.root;
+    for (const auto child : fork.children)
+      EXPECT_EQ(db.is_snapshot_read_stale(child), lost);
+    for (const auto leaf : fork.leaves)
+      EXPECT_EQ(db.is_snapshot_read_stale(leaf), lost);
+  }
+
+  // Switch paths again after extending a surviving grandchild.
+  const auto replacement =
+      client.schedulercoord_propose_block(winner.leaves[0], context)();
+  ASSERT_EQ(replacement.outcome(), SchedulerProposalOK);
+  EXPECT_EQ(replacement.proposed_block().proposal,
+            old.proposed_block().proposal);
+  ASSERT_EQ(client.schedulercoord_commit_block(winner.children[1],
+                                               chain_[1].value)(),
+            SchedulerCommitOK);
+  EXPECT_TRUE(db.is_snapshot_read_stale(replacement.proposed_block().block_id));
+  EXPECT_FALSE(db.is_snapshot_read_stale(winner.leaves[1]));
+  EXPECT_EQ(scheduler.size(), 2);
+
+  const auto final =
+      client.schedulercoord_propose_block(winner.leaves[1], context)();
+  ASSERT_EQ(final.outcome(), SchedulerProposalOK);
+  ASSERT_EQ(client.schedulercoord_commit_block(winner.leaves[1],
+                                               chain_[2].value)(),
+            SchedulerCommitOK);
+  EXPECT_EQ(client.schedulercoord_commit_block(old.proposed_block().block_id,
+                                               chain_[3].value)(),
+            SchedulerCommitBlockNotFound);
+  ASSERT_EQ(client.schedulercoord_commit_block(final.proposed_block().block_id,
+                                               chain_[3].value)(),
+            SchedulerCommitOK);
+  EXPECT_EQ(scheduler.tx_cache_size(), 0UL);
+  EXPECT_EQ(client.schedcoord_get_tip()().db_tip().value, chain_.back().value);
+}
+
 TEST_F(Pipeline, ValidationUsesReplayHistoryOfTheNamedParent)
 {
   ASSERT_NO_FATAL_FAILURE(record(2));
