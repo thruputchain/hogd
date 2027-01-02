@@ -4,7 +4,7 @@
 #include <future>
 #include <print>
 #include <string>
-#include <string_view>
+#include <system_error>
 
 #include "hogd/base/log.h"
 #include "hogd/base/network.h"
@@ -89,9 +89,9 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
 
   size_t lookahead = 0;
   if (argc == 4) {
-    std::string_view arg(argv[3]);
+    const std::string arg(argv[3]);
     const auto *end = arg.data() + arg.size();
-    auto [ptr, ec] = std::from_chars(arg.data(), end, lookahead);
+    auto [ptr, ec] = std::from_chars(arg.c_str(), end, lookahead);
     if (ec != std::errc{} || ptr != end) {
       std::println("lookahead must be a nonnegative integer");
       return EXIT_FAILURE;

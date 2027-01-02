@@ -13,23 +13,24 @@
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/materialized_change.h"
 #include "hogd/ramdb/db_status.h"
-#include "rpc_types.hh"
 #include "x23/serialize.h"
 
 namespace hogd {
 
-ChangeSet::ChangeSet(HogDbDAO *dao, bool compute_hash)
-  : dao_(dao), compute_hash_(compute_hash)
+ChangeSet::ChangeSet(HogDbDAO &dao, bool compute_hash)
+  : dao_(&dao), compute_hash_(compute_hash)
 {}
 
 void
 ChangeSet::stage_auth(KeyChange change)
 {
   const auto key = make_address_key(change.address, Prefix::kAddressAuthData);
-  if (change.auth_data)
+  if (change.auth_data) {
     put(key, 0, x23::serialize(*change.auth_data));
-  else
+  }
+  else {
     remove(key);
+  }
   key_changes_->push_back(std::move(change));
 }
 
