@@ -412,6 +412,13 @@ private:
     auto db = HogDbDAO(RAMDB(std::move(*ramdb)));
     ctx_ =
         std::make_unique<RPCContext>(std::move(db), std::move(sched_db_client));
+    if (ctx_->has_committed_tip()) {
+      const auto model = ctx_->get_db().read_cost_model();
+      CHECK(model.has_value());
+      ctx_->initialize_cost_model(*model);
+      return;
+    }
+    // Tests without genesis use placeholder execution parameters.
     ctx_->initialize_cost_model(StorageCostModel(StorageCostModelXdr{
         .ext = ExtensionPoint(0),
         .base_data_item_cost = 12000,
@@ -419,12 +426,7 @@ private:
         .base_contract_deployment_cost = 12000,
         .contract_deployment_cost_per_byte = 10,
     }));
-    // Placeholder parameters for tests that never load genesis; a genesis
-    // load installs the real ones over these. A recovered database already
-    // carries the parameters its genesis installed.
-    if (!ctx_->has_committed_tip()) {
-      ctx_->set_network_config(mempool_test_network_config());
-    }
+    ctx_->set_network_config(mempool_test_network_config());
   }
 
   HogDbDAO &get_db()

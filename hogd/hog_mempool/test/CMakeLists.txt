@@ -16,6 +16,7 @@ add_dependencies(mempool_test_infra
 
 add_library(mempool_test_objects OBJECT
   mempool_test.cc
+  pipeline_test.cc
   scheduler_test.cc
   config_hash_test.cc
 )

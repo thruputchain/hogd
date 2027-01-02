@@ -6673,7 +6673,164 @@ threshold_change_txs(MempoolTestInfra &server)
   }
   return txs;
 }
+
+SchedulerValidationInput
+validation_for_signing(const ProposalHeader &parent,
+                       const SignedTransaction &tx)
+{
+  return SchedulerValidationInput{
+      .network_hash = parent.network_hash,
+      .block_height = parent.block_height + 1,
+      .context = {.block_timepoint = parent.block_timepoint},
+      .transactions = {.signed_hash = t_to_parallel_batch(
+                           SignedTransactionHashBatch{sha256(tx)})(),
+                       .nondeterministic_data = t_to_parallel_batch(
+                           x23::XdrVec<NondeterministicProposalData>{{}})()},
+  };
+}
 } // namespace
+
+TEST(Mempool, SpeculativeRepairIsLocalToOneCopyOfAParent)
+{
+  using enum SchedulerValidationOutcome;
+  MempoolTestInfra server;
+  auto client = server.mempool_coord_client();
+  const auto txs = threshold_change_txs(server);
+  const auto base = client.schedcoord_get_tip()().db_tip();
+  client.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+  const auto raise = client.schedulercoord_propose_block(base.id, {})();
+  ASSERT_EQ(raise.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  ASSERT_EQ(commit_block(server, base, raise.proposed_block()),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  const auto tip = client.schedcoord_get_tip()().db_tip();
+
+  // The same threshold change has two distinct local execution IDs.
+  client.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[3]})())();
+  const auto lower = client.schedulercoord_propose_block(tip.id, {})();
+  ASSERT_EQ(lower.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  const auto &local = lower.proposed_block();
+  const auto copy =
+      validate_block(server.mempool_coord_rpc(), tip.id, local.proposal);
+  ASSERT_EQ(copy.outcome(), SchedulerValidationOK);
+  const auto peer = copy.block().block_id;
+  ASSERT_NE(peer, local.block_id);
+  const auto &weak = txs[1];
+  const auto input = validation_for_signing(local.proposal.header, weak);
+  const auto missing = client.schedulercoord_validate_block(peer, input)();
+  ASSERT_EQ(missing.outcome(), SchedulerValidationMissingTxs);
+  ASSERT_EQ(missing.missing_signed_tx_hashes(),
+            SignedTransactionHashBatch{sha256(weak)});
+
+  // The requested body under a different signing must not fill the slot.
+  auto corrupted = weak;
+  corrupted.signatures.front().signature.ed25519()[0] ^= 1;
+  const auto before = server.auth_checks().speculative.load();
+  client.schedulercoord_submit_vetted(ValidatorID{}, t_to_parallel_batch(
+                                                         SignedTransactionBatch{
+                                                             corrupted})())();
+  EXPECT_EQ(server.auth_checks().speculative.load(), before);
+  ASSERT_EQ(client.schedulercoord_validate_block(peer, input)().outcome(),
+            SchedulerValidationMissingTxs);
+  client.schedulercoord_submit_vetted(ValidatorID{},
+                                      t_to_parallel_batch(
+                                          SignedTransactionBatch{weak})())();
+  EXPECT_EQ(server.auth_checks().speculative.load() - before, 1UL);
+  auto repaired = client.schedulercoord_validate_block(peer, input)();
+  ASSERT_EQ(repaired.outcome(), SchedulerValidationOK);
+  SignedTransactionBatch returned;
+  ASSERT_TRUE(parallel_batch_to_t(repaired.block().signed_transactions,
+                                  returned, kNoBatchSizeLimit)());
+  EXPECT_EQ(returned, SignedTransactionBatch{weak});
+  EXPECT_EQ(
+      client.schedulercoord_validate_block(local.block_id, input)().outcome(),
+      SchedulerValidationMissingTxs);
+  EXPECT_EQ(server.mempool_coord_rpc().scheduler()->size(), 0UL);
+
+  // The other ID wins. Repair must now go through committed admission.
+  ASSERT_EQ(commit_block(server, tip, local),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+  EXPECT_EQ(client.schedulercoord_validate_block(peer, input)().outcome(),
+            SchedulerValidationUnknownParentBlock);
+  ASSERT_EQ(
+      client.schedulercoord_validate_block(local.block_id, input)().outcome(),
+      SchedulerValidationMissingTxs);
+  client.schedulercoord_submit_vetted(ValidatorID{},
+                                      t_to_parallel_batch(
+                                          SignedTransactionBatch{weak})())();
+  const auto retry =
+      client.schedulercoord_validate_block(local.block_id, input)();
+  ASSERT_EQ(retry.outcome(), SchedulerValidationOK);
+  EXPECT_EQ(retry.block().header, repaired.block().header);
+  EXPECT_EQ(server.auth_checks().speculative.load() - before, 1UL);
+  const DbTip parent{.id = local.block_id,
+                     .value = consensus_value(tip, local.proposal)};
+  const Proposal proposal{.header = retry.block().header,
+                          .transactions = input.transactions};
+  EXPECT_EQ(commit_block(server, retry.block().block_id, parent, proposal),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+}
+
+TEST(Mempool, CommitDrainsConcurrentSpeculativeSignings)
+{
+  using enum SchedulerValidationOutcome;
+  MempoolTestInfra server;
+  const auto txs = threshold_change_txs(server);
+  auto client = server.mempool_coord_client();
+  auto other = server.mempool_coord_client();
+  const auto base = client.schedcoord_get_tip()().db_tip();
+  client.schedulercoord_submit_unvetted(
+      t_to_parallel_batch(SignedTransactionBatch{txs[0]})())();
+  auto &paused = server.pause_snapshot_delivery();
+  auto resume = [&] {
+    paused.store(false);
+    paused.broadcast(&default_threadpool());
+  };
+  paused.store(true);
+  x23::Defer release(resume);
+  auto root = client.schedulercoord_propose_block(base.id, {})();
+  ASSERT_EQ(root.outcome(), SchedulerProposalOutcome::SchedulerProposalOK);
+  const auto &parent = root.proposed_block();
+  auto weak = txs[2];
+  weak.signatures.pop_back();
+  client.schedulercoord_submit_vetted(
+      ValidatorID{},
+      t_to_parallel_batch(SignedTransactionBatch{txs[2], weak})())();
+
+  // Both encodings pass admission. Only one meets the parent's new threshold.
+  const auto strong_input =
+      validation_for_signing(parent.proposal.header, txs[2]);
+  auto good =
+      client.schedulercoord_validate_block(parent.block_id, strong_input);
+  auto bad = other.schedulercoord_validate_block(
+      parent.block_id, validation_for_signing(parent.proposal.header, weak));
+  auto &requests = server.auth_checks().snapshot_requests;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  EXPECT_TRUE(requests.try_acquire_until(deadline));
+  EXPECT_TRUE(requests.try_acquire_until(deadline));
+  const auto value = consensus_value(base, parent.proposal);
+  auto committing = client.schedulercoord_commit_block(parent.block_id, value);
+  auto done = std::async(std::launch::async, [&] { return committing(); });
+  EXPECT_EQ(done.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
+  EXPECT_EQ(server.db_context().get_tip().id, base.id);
+  resume();
+  release.release();
+  const auto valid = good();
+  const auto invalid = bad();
+  const auto committed = done.get();
+  ASSERT_EQ(valid.outcome(), SchedulerValidationOK);
+  EXPECT_EQ(invalid.outcome(), SchedulerValidationInvalid);
+  ASSERT_EQ(committed, SchedulerCommitOutcome::SchedulerCommitOK);
+  const auto tip = client.schedcoord_get_tip()().db_tip();
+  ASSERT_EQ(tip.id, parent.block_id);
+  const Proposal proposal{.header = valid.block().header,
+                          .transactions = strong_input.transactions};
+  EXPECT_EQ(commit_block(server, valid.block().block_id, tip, proposal),
+            SchedulerCommitOutcome::SchedulerCommitOK);
+}
 
 TEST(Mempool, RepairsSigningAuthorizedOnlyOnPendingParent)
 {
@@ -6706,14 +6863,7 @@ TEST(Mempool, RepairsSigningAuthorizedOnlyOnPendingParent)
                      .value = consensus_value(tip, first.proposal)};
   const auto &weak = txs[1];
   const auto hash = sha256(weak);
-  SchedulerValidationInput input{
-      .network_hash = MempoolTestInfra::kNetworkHash,
-      .block_height = parent.value.proposal_header.block_height + 1,
-      .transactions = {.signed_hash = t_to_parallel_batch(
-                           SignedTransactionHashBatch{hash})(),
-                       .nondeterministic_data = t_to_parallel_batch(
-                           x23::XdrVec<NondeterministicProposalData>{{}})()},
-  };
+  const auto input = validation_for_signing(first.proposal.header, weak);
   auto submit = [&] {
     rpc.schedulercoord_submit_vetted(ValidatorID{},
                                      t_to_parallel_batch(
@@ -6778,14 +6928,7 @@ TEST(Mempool, DiscardDrainsPendingParentValidation)
   const auto &block = parent.proposed_block();
   rpc.schedulercoord_submit_unvetted(
       t_to_parallel_batch(SignedTransactionBatch{txs[2]})())();
-  SchedulerValidationInput input{
-      .network_hash = MempoolTestInfra::kNetworkHash,
-      .block_height = block.proposal.header.block_height + 1,
-      .transactions = {.signed_hash = t_to_parallel_batch(
-                           SignedTransactionHashBatch{sha256(txs[2])})(),
-                       .nondeterministic_data = t_to_parallel_batch(
-                           x23::XdrVec<NondeterministicProposalData>{{}})()},
-  };
+  const auto input = validation_for_signing(block.proposal.header, txs[2]);
   auto validating = std::async(std::launch::async, [&] {
     return rpc.schedulercoord_validate_block(block.block_id, input)();
   });
