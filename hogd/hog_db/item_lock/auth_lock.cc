@@ -177,8 +177,8 @@ AuthLock::stage_committed_changes(const LockContext &ctx,
     return {};
   }
   changes.stage_auth(
-      {ctx.key.to_contract_address(),
-       x23::Ptr<AddressAuthData>(build_result(ctx.block_height))});
+      {.address = ctx.key.to_contract_address(),
+       .auth_data = x23::Ptr<AddressAuthData>(build_result(ctx.block_height))});
   return {};
 }
 

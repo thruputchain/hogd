@@ -47,6 +47,8 @@
 #include "x23/async.h"
 #include "x23/cleanup.h"
 #include "x23/corosync.h"
+#include "x23/rpc_common.h"
+#include "x23/serialize.h"
 #include "x23/threadpool.h"
 #include "x23/vec.h"
 
@@ -119,7 +121,7 @@ HogDbSchedRpc::dbsched_get_address_auth_data(
     BlockID block_id, const ContractAddressBatch &accounts)
 {
   const auto tip = ctx_.get_tip();
-  if (tip.id != block_id || !ctx_.has_committed_tip(tip))
+  if (tip.id != block_id || !RPCContext::has_committed_tip(tip))
     return DbAddressAuthDataBatchResult(DbSchedResult::DbSchedResultError);
 
   DbAddressAuthDataBatchResult ret(DbSchedResult::DbSchedResultOK);
