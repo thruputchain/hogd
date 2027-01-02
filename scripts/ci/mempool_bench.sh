@@ -15,6 +15,8 @@ WORK_ROOT=$([[ $WORK_DIR = /* ]] && printf '%s' "${WORK_DIR%/}" || printf '%s/%s
 EVENT_WORK_DIR="$WORK_ROOT/event"
 INDEXER_DB_DIR="$WORK_ROOT/indexer"
 declare -A service_stdout=() service_stderr=()
+# x23 assertions, hogd critical lines (with optional ANSI color), and ENOSPC.
+readonly EVENT_HOST_ERRORS=':PANIC: |C([[:cntrl:]]\[[0-9;]+m)?\[[0-9]{4} |No space left on device'
 
 remote_run() {
   ci_remote_run "$@"
@@ -36,7 +38,8 @@ check_event_host() {
   "$CONTROL_CLI" hog9 "$CI_CONTROL_PORT" expect_running || return 1
   local logs
   printf -v logs '%q %q' "${service_stderr[hog-event]}" "${service_stderr[hog-indexer]}"
-  ci_remote_run hog9 "grep -Fq ':PANIC: ' -- $logs; test \$? -eq 1"
+  ci_remote_run hog9 "ps -eo comm= | grep -Fx hog-event >/dev/null || exit 1
+    grep -Eq '$EVENT_HOST_ERRORS' -- $logs; test \$? -eq 1"
 }
 
 kill_stale_processes() {
@@ -51,13 +54,14 @@ cleanup() {
     local paths service
     printf -v paths '%q %q' "$EVENT_WORK_DIR" "$INDEXER_DB_DIR"
     ci_remote_run hog9 "df -B1 -- $paths; du -s -B1 -- $paths"
+    if [[ -n ${service_stderr[hog-indexer]} ]]; then
+      ci_remote_run hog9 "grep -F 'applied committed block ' -- $(printf '%q' "${service_stderr[hog-indexer]}") | tail -n 1"
+    fi
     if [[ $exit_code -ne 0 ]]; then
-      # The indexer logs the RocksDB error just before its panic.
-      if [[ -n ${service_stderr[hog-indexer]} ]]; then
-        ci_remote_run hog9 "grep -m 1 -F -B 5 ':PANIC: ' -- $(printf '%q' "${service_stderr[hog-indexer]}")"
-      fi
       for service in hog-event hog-indexer; do
         if [[ -n ${service_stderr[$service]} ]]; then
+          # Include the RocksDB error immediately before an indexer panic.
+          ci_remote_run hog9 "grep -m 1 -E -B 5 '$EVENT_HOST_ERRORS' -- $(printf '%q' "${service_stderr[$service]}")"
           replay_control_log hog9 "$service" "${service_stdout[$service]}" "${service_stderr[$service]}"
         fi
       done
@@ -116,6 +120,11 @@ echo 'kill stale processes'
 kill_stale_processes
 
 echo 'create event and indexer work dirs'
+if [[ -n ${HOGD_PAYMENT_WORK_DIR:-} ]]; then
+  # The payment container gives hog9 one 48 GiB tmpfs. Event alone retains
+  # about 35 GiB. Put RocksDB in the disposable workspace, as in combined CI.
+  INDEXER_DB_DIR=$(ci_remote_run hog9 'mktemp -d "$PWD/.ci/payment-indexer.XXXXXXXX"')
+fi
 ci_remote_run hog9 "mkdir -p $(printf '%q' "$EVENT_WORK_DIR") $(printf '%q' "$INDEXER_DB_DIR")"
 
 echo 'launch loadgen'
