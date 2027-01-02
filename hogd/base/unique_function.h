@@ -115,11 +115,6 @@ operator==(const UniqueFunction<Ret, Args...> &f, std::nullptr_t)
   return !f;
 }
 
-// The const specialization that std::move_only_function has and this shim was
-// missing.  NativeContract::function_t needs it: its targets return x23::Async,
-// whose frame is allocated in the ramp function, so an allocation failure
-// escapes the call instead of reaching the promise -- and a noexcept target
-// would turn that into a terminate.
 template<typename Ret, typename... Args>
 class UniqueFunction<Ret(Args...) const> {
 public:

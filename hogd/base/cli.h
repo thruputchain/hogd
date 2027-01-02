@@ -51,8 +51,7 @@ template<std::integral T>
 std::optional<T>
 try_parse_integer(std::string_view value, int base = 10)
 {
-  // std::from_chars rejects a "0x" prefix, but std::stoul (which this replaces)
-  // accepted one for base 16 and base 0, so keep taking it.
+  // std::from_chars rejects a "0x" prefix, so strip it here.
   std::string_view digits = value;
   const bool hex_prefix = digits.starts_with("0x") || digits.starts_with("0X");
   if (base == 0) {
