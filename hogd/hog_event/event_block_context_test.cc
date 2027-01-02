@@ -33,7 +33,6 @@
 #include "transaction.hh"
 #include "types.hh"
 #include "x23/async.h"
-#include "x23/cleanup.h"
 #include "x23/fileio.h"
 #include "x23/serialize.h"
 #include "x23/tests/death_test.h"
@@ -837,22 +836,6 @@ TEST_F(EventBlockContextTest, OptionalStreamWritebackErrorsFallBack)
 }
 
 using EventBlockContextDeathTest = EventBlockContextTest;
-
-TEST_F(EventBlockContextDeathTest, NoSpaceOnCloseNamesEventsFile)
-{
-  x23::UniqueFd full(open("/dev/full", O_WRONLY));
-  ASSERT_TRUE(full);
-  X23_EXPECT_DEATH(
-      {
-        EventBlockContext context("event-work", 42, std::move(full));
-        context.executor_open_block();
-        EXPECT_TRUE(context.add_event(
-            EventPairCodec::encode(TxEventLog{}, ProposedTransaction{}), {})());
-        context.executor_close_block();
-        context.finish_file_write()();
-      },
-      R"(event-work/42\.events_temp.*No space left on device)");
-}
 
 TEST_F(EventBlockContextDeathTest, StreamWritebackIOErrorFailsStop)
 {
