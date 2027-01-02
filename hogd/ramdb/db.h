@@ -96,24 +96,46 @@ public:
   // get finds an item for a given key.
   //
   // Read-only: safe to call concurrently with put()/remove() and with sync().
-  DBStatus<DBItem> get(std::span<const std::byte> key);
+  DBStatus<DBItem> get(std::span<const std::byte> key)
+  {
+    return get(ScalableMap::HashedKey(key));
+  }
+  DBStatus<DBItem> get(ScalableMap::HashedKey key);
 
   // get_if_type finds an item of a specific type for a given key. If the type
   // does not match, it will return DBCode::kTypeMismatch.
   DBStatus<OwningSpan<const std::byte>>
-  get_if_type(std::span<const std::byte> key, uint8_t type);
+  get_if_type(std::span<const std::byte> key, uint8_t type)
+  {
+    return get_if_type(ScalableMap::HashedKey(key), type);
+  }
+  DBStatus<OwningSpan<const std::byte>> get_if_type(ScalableMap::HashedKey key,
+                                                    uint8_t type);
 
   // get_if_type finds an item of a specific type for a given key. If the
   // type or the size of val_out do not match exactly, it will return
   // DBCode::kTypeMismatch.
   DBStatus<void> get_if_type(std::span<const std::byte> key, uint8_t type,
+                             std::span<std::byte> val_out)
+  {
+    return get_if_type(ScalableMap::HashedKey(key), type, val_out);
+  }
+  DBStatus<void> get_if_type(ScalableMap::HashedKey key, uint8_t type,
                              std::span<std::byte> val_out);
 
   // get_size returns the size of the item (if it exists).
-  DBStatus<size_t> get_size(std::span<const std::byte> key);
+  DBStatus<size_t> get_size(std::span<const std::byte> key)
+  {
+    return get_size(ScalableMap::HashedKey(key));
+  }
+  DBStatus<size_t> get_size(ScalableMap::HashedKey key);
 
   // get_type returns the type of the item (if it exists).
-  DBStatus<uint8_t> get_type(std::span<const std::byte> key);
+  DBStatus<uint8_t> get_type(std::span<const std::byte> key)
+  {
+    return get_type(ScalableMap::HashedKey(key));
+  }
+  DBStatus<uint8_t> get_type(ScalableMap::HashedKey key);
 
   // item_fits reports whether an item with the given key and value lengths is
   // within the storage limits put() enforces (otherwise put() returns
@@ -357,21 +379,21 @@ Database::open_truncate(std::string_view path, uint64_t lsn, size_t heap_size,
 }
 
 inline DBStatus<DBItem>
-Database::get(std::span<const std::byte> key)
+Database::get(ScalableMap::HashedKey key)
 {
   assert(active_);
   return map_.get(key);
 }
 
 inline DBStatus<OwningSpan<const std::byte>>
-Database::get_if_type(std::span<const std::byte> key, uint8_t type)
+Database::get_if_type(ScalableMap::HashedKey key, uint8_t type)
 {
   assert(active_);
   return map_.get_if_type(key, type);
 }
 
 inline DBStatus<void>
-Database::get_if_type(std::span<const std::byte> key, uint8_t type,
+Database::get_if_type(ScalableMap::HashedKey key, uint8_t type,
                       std::span<std::byte> val_out)
 {
   assert(active_);
@@ -379,14 +401,14 @@ Database::get_if_type(std::span<const std::byte> key, uint8_t type,
 }
 
 inline DBStatus<size_t>
-Database::get_size(std::span<const std::byte> key)
+Database::get_size(ScalableMap::HashedKey key)
 {
   assert(active_);
   return map_.get_size(key);
 }
 
 inline DBStatus<uint8_t>
-Database::get_type(std::span<const std::byte> key)
+Database::get_type(ScalableMap::HashedKey key)
 {
   assert(active_);
   return map_.get_type(key);

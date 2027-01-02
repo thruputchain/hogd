@@ -24,10 +24,10 @@
 #include "contract.hh"
 #include "db_sched.hh"
 #include "hogd/base/log.h"
-#include "hogd/crypto/crypto.h"
 #include "hogd/crypto/lthash16.h"
 #include "hogd/hog_db/item_lock/retrocausal_queue_lock.h"
 #include "hogd/ramdb/db_status.h"
+#include "hogd/ramdb/scalable_map.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
@@ -109,7 +109,7 @@ RAMDB::index(std::shared_ptr<ChangeSet> changes)
   layer->slots.resize(std::bit_ceil(count + (count / 2) + 1));
   changes->changes_.for_each(lock, [&](const auto &part) {
     for (const auto &row : part) {
-      const auto hash = SipHash24::get_default()(row.key());
+      const auto hash = ScalableMap::HashedKey(row.key()).hash;
       layer->filter[layer->filter_index(hash)] |= Layer::filter_bits(hash);
       auto &slot = layer->slots[layer->probe(hash, row.key())];
       CHECK_EQ(slot.row, 0U);
@@ -123,9 +123,9 @@ RAMDB::index(std::shared_ptr<ChangeSet> changes)
 }
 
 std::optional<RAMDB::LayerHit>
-RAMDB::lookup(std::span<const std::byte> key) const
+RAMDB::lookup(ScalableMap::HashedKey query) const
 {
-  const auto hash = SipHash24::get_default()(key);
+  const auto &[key, hash] = query;
   const auto bits = Layer::filter_bits(hash);
   for (const auto &layer : layers_) {
     if ((layer->filter[layer->filter_index(hash)] & bits) != bits)
