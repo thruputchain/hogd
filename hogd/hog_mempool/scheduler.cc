@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <stop_token>
@@ -302,8 +303,18 @@ x23::Async<void>
 Scheduler::apply_committed_block_native_token_ages(
     const x23::XdrVec<SignedTransaction> &txs, BlockHeight block_height)
 {
-  ReadAverageNativeTokenAgesResult read_result =
-      co_await read_average_native_token_ages(txs);
+  // Nominations visit one sender at a time. A peer may interleave senders,
+  // so disjoint runs for the same account still share one running balance.
+  auto runs =
+      txs | std::views::chunk_by([](const auto &left, const auto &right) {
+        return left.tx.invocation.invoked_address ==
+               right.tx.invocation.invoked_address;
+      });
+  std::unordered_set<ContractAddress, SipHash24Hasher> accounts;
+  for (auto run : runs)
+    accounts.insert(run.front().tx.invocation.invoked_address);
+  const auto read_result =
+      co_await read_uncached_native_token_ages(std::move(accounts));
 
   InstrumentedCoroGuard cg(
       MempoolMetrics::instance().scheduler_global_lock_wait_seconds,
@@ -323,14 +334,17 @@ Scheduler::apply_committed_block_native_token_ages(
     updates.emplace(account, Update{.age = state->native_token_age});
   }
 
-  for (const auto &tx : txs) {
-    auto it = updates.find(tx.tx.invocation.invoked_address);
+  for (auto run : runs) {
+    auto it = updates.find(run.front().tx.invocation.invoked_address);
     if (it == updates.end())
       continue;
     auto &update = it->second;
-    if (!apply_committed_tx_native_token_age(tx, update.age, update.spent,
-                                             block_height)) {
-      updates.erase(it);
+    for (const auto &tx : run) {
+      if (!apply_committed_tx_native_token_age(tx, update.age, update.spent,
+                                               block_height)) {
+        updates.erase(it);
+        break;
+      }
     }
   }
 
