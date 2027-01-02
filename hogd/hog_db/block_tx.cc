@@ -394,7 +394,7 @@ BlockTX::commit(WorkerPool &pool) noexcept
       },
       pool);
 
-  contract_refcounts_.clear(pool);
+  contract_refcounts_.dispose_in_background();
 
   background_commit_worker_.submit_job(block_height_, std::move(key_changes),
                                        std::move(balance_deltas));
