@@ -10,7 +10,9 @@
 
 #include "contract.hh"
 #include "hogd/base/network_config_params.h"
+#include "hogd/base/os.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
+#include "hogd/container/arena_allocator.h"
 #include "hogd/container/flat_key_set.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
@@ -165,8 +167,9 @@ public:
   {
     contract_cache_.unsafe_clear();
     deployment_cache_.unsafe_clear();
-    snapshot_item_cache_.unsafe_clear();
-    item_bytes_.reset_all_regions();
+    // The map lets go of its nodes before their arena is rewound.
+    snapshot_item_cache_.unsafe_clear_and_release();
+    item_arena_.reset_all_regions();
     block_id_ = UINT64_MAX;
     // Poison rather than leave the last block's context behind:
     // get_snapshot_cache() re-arms it, and anything that reads it before then
@@ -220,9 +223,9 @@ private:
                   std::shared_mutex>
       deployment_cache_;
 
-  // Holds the bytes of the bytestrings in snapshot_item_cache_; declared first
-  // so it outlives them.
-  ItemArena item_bytes_;
+  // Holds snapshot_item_cache_'s nodes and its bytestrings' bytes; declared
+  // first so it outlives them.
+  ItemArena item_arena_;
 
   // Keyed by the frame key rather than the XDR AddressAndKey: the hasher
   // returns the hash cached in the key, so a probe costs one shard index and
@@ -231,11 +234,13 @@ private:
   // Same process-keyed SipHash24 as before; the key is contract-chosen and
   // the map has to stay flood-resistant. The XDR form is rebuilt once, on a
   // miss, for the database read and the item.
-  SynchronizedMap<
-      FrameItemKey, SnapshotStorageItem, FrameItemKeyHash, std::equal_to<>,
-      std::allocator<std::pair<const FrameItemKey, SnapshotStorageItem>>,
-      std::shared_mutex>
-      snapshot_item_cache_;
+  using ItemAllocator =
+      ArenaAllocator<std::pair<const FrameItemKey, SnapshotStorageItem>,
+                     ItemArena>;
+  SynchronizedMap<FrameItemKey, SnapshotStorageItem, FrameItemKeyHash,
+                  std::equal_to<>, ItemAllocator, std::shared_mutex>
+      snapshot_item_cache_{scalable_shard_size(), FrameItemKeyHash{},
+                           std::equal_to<>{}, ItemAllocator{item_arena_}};
 
   BlockID block_id_;
 

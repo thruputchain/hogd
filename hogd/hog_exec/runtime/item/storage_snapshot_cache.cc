@@ -290,7 +290,7 @@ StorageSnapshotCache::load_snapshot_item(FrameItemKey key)
 
   // cache both positive and negative lookups.
   auto entry = SnapshotStorageItem::make_variant(std::move(*db_res),
-                                                 addrkey.key, item_bytes_);
+                                                 addrkey.key, item_arena_);
   if (!entry) {
     co_return entry.error();
   }

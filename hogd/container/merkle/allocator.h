@@ -53,12 +53,19 @@ public:
     return ret;
   }
 
+  // Whether alloc_bytes() can serve the request: it must fit in one chunk.
+  static constexpr bool fits_chunk(size_t n, size_t align)
+      requires (sizeof(T) == 1)
+  {
+    return n + align - 1 <= kPerThreadAllocLength;
+  }
+
   // For a byte allocator (see ValueArena): returns n bytes aligned to align,
   // a power of two, from the calling thread's chunk. The request must fit in
   // one chunk.
   void *alloc_bytes(size_t n, size_t align) requires (sizeof(T) == 1)
   {
-    CHECK_LE(n + align - 1, kPerThreadAllocLength);
+    CHECK(fits_chunk(n, align));
     PrivateRegion &region = *private_region_;
     void *p = region.region_;
     size_t space = region.num_elements_;
