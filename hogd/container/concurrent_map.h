@@ -222,6 +222,9 @@ public:
 
   ~ConcurrentMap()
   {
+    if (value_allocator_ == nullptr) {
+      return; // dispose_in_background() took the storage
+    }
     Storage storage{std::move(buckets_), std::move(value_allocator_)};
     if (cleared_) {
       recycle(std::move(storage));
@@ -235,10 +238,7 @@ public:
       recycle(std::move(storage));
       return;
     }
-    default_threadpool().spawn([storage = std::move(storage)]() mutable {
-      dispose_heads(storage.buckets);
-      recycle(std::move(storage));
-    });
+    spawn_dispose(std::move(storage));
   }
 
   // Blocks until storage handed to the pool by earlier destructors has been
@@ -374,14 +374,12 @@ public:
     for_each_parallel_destructive(std::move(f), worker_width(pool), pool);
   }
 
-  // Like clear(), for a map the caller knows to be empty: it leaves the heads
-  // untouched, so it costs nothing however many buckets the map has.
-  void clear_known_empty() noexcept
+  // Like clear(), but a background worker walks the heads and recycles the
+  // storage. The map must not be used again.
+  void dispose_in_background()
   {
     assert(!cleared_);
-    assert(std::ranges::all_of(buckets_, [](const auto &bucket) {
-      return bucket.load(std::memory_order_relaxed) == nullptr;
-    }));
+    spawn_dispose(Storage{std::move(buckets_), std::move(value_allocator_)});
     cleared_ = true;
   }
 
@@ -489,6 +487,14 @@ private:
   {
     storage.value_allocator->reset_all_regions();
     release_storage(std::move(storage));
+  }
+
+  static void spawn_dispose(Storage storage)
+  {
+    default_threadpool().spawn([storage = std::move(storage)]() mutable {
+      dispose_heads(storage.buckets);
+      recycle(std::move(storage));
+    });
   }
 
   // Leaves every head nullptr, destroying values unless kSkipDestructors.

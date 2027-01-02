@@ -1,6 +1,5 @@
 #include "hogd/hog_db/block_tx.h"
 
-#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <mutex>
@@ -240,10 +239,6 @@ BlockTX::bump_contract_refcount(const SHA256Hash &hash) noexcept
       panic("corrupt contract refcount for code hash {}: {}", hash,
             base.error());
     }
-    // Load first, so later inserts leave the flag's cache line shared.
-    if (!refcounts_touched_.load(std::memory_order_relaxed)) {
-      refcounts_touched_.store(true, std::memory_order_relaxed);
-    }
     refcount = contract_refcounts_.insert_or_get(hash, *base);
   }
   CHECK_PTR(refcount);
@@ -399,14 +394,7 @@ BlockTX::commit(WorkerPool &pool) noexcept
       },
       pool);
 
-  // A block that bumped no refcount leaves every head nullptr, so skip walking
-  // them.
-  if (refcounts_touched_.load(std::memory_order_relaxed)) {
-    contract_refcounts_.clear(pool);
-  }
-  else {
-    contract_refcounts_.clear_known_empty();
-  }
+  contract_refcounts_.dispose_in_background();
 
   background_commit_worker_.submit_job(block_height_, std::move(key_changes),
                                        std::move(balance_deltas));
@@ -479,9 +467,7 @@ BlockTX::stage_locks(ChangeSet &changes, WorkerPool &pool)
   WorkerPool::JobScope scope(pool);
   item_locks_.submit_for_each(scope, stage_item, n_jobs);
   addr_balance_locks_.submit_for_each(scope, stage_balance, n_jobs);
-  if (refcounts_touched_.load(std::memory_order_relaxed)) {
-    contract_refcounts_.submit_for_each(scope, stage_refcount, /*n_jobs=*/1);
-  }
+  contract_refcounts_.submit_for_each(scope, stage_refcount, /*n_jobs=*/1);
   scope.wait();
 
   return status;
