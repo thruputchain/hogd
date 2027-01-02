@@ -13,6 +13,7 @@ SyscallInnerResult
 syscall_DeleteObject_inner(SystemCallHandler &syscall_handler,
                            const StorageKeyContractData &input_key)
 {
+  const GasAmount commit_gas = syscall_handler.commit_key_gas(input_key);
   auto status = syscall_handler.delete_object(input_key);
   // The frame walk and first-touch item-view insertion have happened by now, so
   // both syscall-visible exits pay the access, as the storage-flags and NNInt
@@ -23,7 +24,7 @@ syscall_DeleteObject_inner(SystemCallHandler &syscall_handler,
   }
 
   return SyscallInnerResult{SyscallErrorCode::kSyscallErrorCodeNone,
-                            WrappedGasAmount{kStorageAccessCost}};
+                            WrappedGasAmount{kStorageAccessCost + commit_gas}};
 }
 
 } // namespace hogd
