@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cstddef>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -28,7 +29,6 @@
 #include "sched_db.hh"
 #include "types.hh"
 #include "x23/vec.h"
-#include "x23/x23.h"
 
 namespace hogd {
 
@@ -374,11 +374,11 @@ BlockTX::close_skip_hash_for_testing(WorkerPool &pool)
   if (is_poisoned()) {
     return HogDbError(HogDbCode::kInternal);
   }
-  ChangeSet changes = db_.create_changeset(/*compute_hash=*/false);
-  if (auto r = stage_locks(changes, pool); !r) {
+  auto changes = std::make_shared<ChangeSet>(db_, /*compute_hash=*/false);
+  if (auto r = stage_locks(*changes, pool); !r) {
     return r;
   }
-  changeset_ = std::make_shared<ChangeSet>(std::move(changes));
+  changeset_ = std::move(changes);
   return {};
 }
 
@@ -388,13 +388,13 @@ BlockTX::close(const StorageLongHash &base_hash, WorkerPool &pool)
   if (is_poisoned()) {
     return HogDbError(HogDbCode::kInternal);
   }
-  ChangeSet changes = db_.create_changeset(/*compute_hash=*/true);
-  if (auto r = stage_locks(changes, pool); !r) {
+  auto changes = std::make_shared<ChangeSet>(db_, /*compute_hash=*/true);
+  if (auto r = stage_locks(*changes, pool); !r) {
     return r.error();
   }
 
-  LtHash16 delta = changes.close();
-  changeset_ = std::make_shared<ChangeSet>(std::move(changes));
+  LtHash16 delta = changes->close();
+  changeset_ = std::move(changes);
 
   LtHash16 final_hash = lthash16_from_db_hash(base_hash);
   final_hash += delta;

@@ -1453,7 +1453,8 @@ Scheduler::schedule(size_t num_txs, x23::XdrVec<TransactionHash> &tx_hashes,
     std::map<TxKey, std::shared_ptr<TxValue>> &txs_to_schedule =
         account_state->txs;
     erase_expired_txs(*account_state);
-    const bool changed = checks && !checks->changed_accounts.empty() &&
+    const bool changed = checks != nullptr &&
+                         !checks->changed_accounts.empty() &&
                          checks->changed_accounts.contains(account);
     uint128_t native_tokens_spent_by_account = 0;
     while (num_scheduled < num_txs && size_.load(std::memory_order_relaxed)) {

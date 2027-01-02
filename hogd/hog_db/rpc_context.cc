@@ -3,7 +3,9 @@
 #include <atomic>
 #include <cassert>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <tuple>
 #include <unordered_map>
@@ -16,6 +18,7 @@
 #include "hogd/base/types.h"
 #include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/block_tx.h"
+#include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/status.h"
 #include "rpc_types.hh"
@@ -28,11 +31,12 @@ HogDbStatus<PerThreadARC<BlockTX> *>
 RPCContext::open_block_tx(BlockTXID bid, BlockExecutionMode mode)
 {
   std::scoped_lock g(lock_);
-  return open_block_tx_locked(bid, mode);
+  return open_block_tx_locked(g, bid, mode);
 }
 
 HogDbStatus<PerThreadARC<BlockTX> *>
-RPCContext::open_block_tx_locked(BlockTXID bid, BlockExecutionMode mode,
+RPCContext::open_block_tx_locked(const std::scoped_lock<std::mutex> &guard,
+                                 BlockTXID bid, BlockExecutionMode mode,
                                  std::optional<BlockTXID> parent)
 {
   // The new block's height is the tip's height + 1. A recovered tip can carry
@@ -51,7 +55,7 @@ RPCContext::open_block_tx_locked(BlockTXID bid, BlockExecutionMode mode,
   auto parent_id = parent.value_or(committed);
   std::shared_ptr<HogDbDAO> view;
   if (parent_id != committed) {
-    auto closed = closed_view_locked(parent_id);
+    auto closed = closed_view_locked(guard, parent_id);
     if (!closed)
       return HogDbError(HogDbCode::kStaleBlock);
     parent_height = closed->height;
@@ -89,7 +93,7 @@ RPCContext::open_block_tx_at_parent(BlockTXID parent_id, BlockTXID bid,
       if (!commit_publishing_.load(std::memory_order_acquire)) {
         if (bid == current_committed_id_.load() || bid == parent_id)
           co_return HogDbError(HogDbCode::kStaleBlock);
-        co_return open_block_tx_locked(bid, mode, parent_id);
+        co_return open_block_tx_locked(g, bid, mode, parent_id);
       }
     }
     co_await co_wait_for_no_commit_publishing();
@@ -108,7 +112,7 @@ RPCContext::open_viewing_snapshot(BlockTXID bid)
           co_return HogDbError(HogDbCode::kNotFound);
         }
         auto res = open_block_tx_locked(
-            bid, BlockExecutionMode::kBlockExecutionModeViewing);
+            g, bid, BlockExecutionMode::kBlockExecutionModeViewing);
         if (!res) {
           co_return res.error();
         }
@@ -221,11 +225,12 @@ RPCContext::closed_view(BlockTXID bid)
   std::scoped_lock guard(lock_);
   if (commit_publishing_.load())
     return {};
-  return closed_view_locked(bid);
+  return closed_view_locked(guard, bid);
 }
 
 std::optional<RPCContext::ClosedView>
-RPCContext::closed_view_locked(BlockTXID bid)
+RPCContext::closed_view_locked(const std::scoped_lock<std::mutex> &guard,
+                               BlockTXID bid)
 {
   RAMDB::Layers layers;
   BlockHeight height = -1;
@@ -239,13 +244,14 @@ RPCContext::closed_view_locked(BlockTXID bid)
     auto &tx = it->second.get();
     if (layers.empty())
       height = tx.get_height();
-    layers.push_back(tx.layer());
+    layers.push_back(tx.layer(guard));
     bid = tx.parent();
   }
   if (layers.empty())
     return {};
-  return ClosedView{height, std::make_shared<HogDbDAO>(
-                                RAMDB(db_.get_ramdb(), std::move(layers)))};
+  return ClosedView{.height = height,
+                    .db = std::make_shared<HogDbDAO>(
+                        RAMDB(db_.get_ramdb(), std::move(layers)))};
 }
 
 std::optional<DbTip>
