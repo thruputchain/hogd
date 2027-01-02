@@ -155,6 +155,7 @@ private:
   // which would resume the next waiter as a nested call and can build an
   // unbounded unlock->resume chain under contention.
   x23::CoroLock view_state_lock_;
+  // 0, or the key of an entry in view_states_ whenever the lock is free.
   BlockID current_view_block_id_ = 0;
   std::unordered_map<BlockID, PerThreadARC<ViewState>> view_states_;
   std::jthread refresh_thread_;
