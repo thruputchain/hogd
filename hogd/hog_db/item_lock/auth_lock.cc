@@ -12,14 +12,13 @@
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
 #include "hogd/hog_db/change_set.h"
-#include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/storage_cost/storage_cost_model.h"
-#include "x23/serialize.h"
 #include "x23/testlock.h"
+#include "x23/x23.h"
 
 namespace hogd {
 
@@ -177,10 +176,9 @@ AuthLock::stage_committed_changes(const LockContext &ctx,
   if (!writes_row()) {
     return {};
   }
-  auto auth = build_result(ctx.block_height);
-  auto key = make_address_key(ctx.key.get_address(), Prefix::kAddressAuthData);
-  auto serialized = x23::serialize(auth);
-  changes.put(key, 0, serialized);
+  changes.stage_auth(
+      {ctx.key.to_contract_address(),
+       x23::Ptr<AddressAuthData>(build_result(ctx.block_height))});
   return {};
 }
 
