@@ -1474,7 +1474,7 @@ IndexDB::apply_validated_committed_block(const IndexerOutboxOrigin &origin,
   const auto record_bytes_status = x23::try_serialize_to(&record_bytes, record);
   CHECK(record_bytes_status.has_value());
   batch.Put(db_->DefaultColumnFamily(),
-            IndexerKeyFormat::make_block_query_key(
+            IndexerKeyFormat::make_height_key(
                 IndexerKeyFormat::kBlockQueryRecordPrefix, height),
             rocksdb::Slice(reinterpret_cast<const char *>(record_bytes.data()),
                            record_bytes.size()));
@@ -1802,9 +1802,25 @@ IndexDB::initialize_progress_from_db()
     return IndexerError(IndexerErrorCode::kInternal);
   }
 
-  if (progress.contiguous_height >= progress.origin.first_height) {
+  const bool epoch_applied =
+      progress.contiguous_height >= progress.origin.first_height;
+  if (!epoch_applied) {
+    if (progress.contiguous_height != progress.origin.first_height - 1 ||
+        progress.last_consensus_hash != progress.origin.first_prev_hash) {
+      error("unapplied durable indexer epoch has invalid boundary identity");
+      return IndexerError(IndexerErrorCode::kInternal);
+    }
+    if (progress.contiguous_height == 0 &&
+        (progress.origin.first_height != kFirstOutboxBlockHeight ||
+         progress.origin.first_prev_hash == ConsensusValueHash{})) {
+      error("fresh durable indexer epoch has invalid genesis boundary");
+      return IndexerError(IndexerErrorCode::kInternal);
+    }
+  }
+  // Every boundary but genesis has a stored identity, whichever epoch wrote it.
+  if (epoch_applied || progress.contiguous_height != 0) {
     std::string identity_bytes;
-    rocksdb::Status identity_status =
+    const rocksdb::Status identity_status =
         db_->Get(rocksdb::ReadOptions(), db_->DefaultColumnFamily(),
                  IndexerKeyFormat::make_block_identity_meta_key(
                      progress.contiguous_height),
@@ -1827,46 +1843,6 @@ IndexDB::initialize_progress_from_db()
     if (identity.consensus_hash != progress.last_consensus_hash) {
       error("durable indexer boundary identity disagrees with progress");
       return IndexerError(IndexerErrorCode::kInternal);
-    }
-  }
-  else {
-    if (progress.contiguous_height != progress.origin.first_height - 1 ||
-        progress.last_consensus_hash != progress.origin.first_prev_hash) {
-      error("unapplied durable indexer epoch has invalid boundary identity");
-      return IndexerError(IndexerErrorCode::kInternal);
-    }
-    if (progress.contiguous_height == 0) {
-      if (progress.origin.first_height != kFirstOutboxBlockHeight ||
-          progress.origin.first_prev_hash == ConsensusValueHash{}) {
-        error("fresh durable indexer epoch has invalid genesis boundary");
-        return IndexerError(IndexerErrorCode::kInternal);
-      }
-    }
-    else {
-      std::string identity_bytes;
-      const rocksdb::Status identity_status =
-          db_->Get(rocksdb::ReadOptions(), db_->DefaultColumnFamily(),
-                   IndexerKeyFormat::make_block_identity_meta_key(
-                       progress.contiguous_height),
-                   &identity_bytes);
-      if (!identity_status.ok()) {
-        error("prior epoch boundary identity is unavailable: {}",
-              identity_status.ToString());
-        return IndexerError(IndexerErrorCode::kInternal);
-      }
-      IndexerCommittedBlockIdentity identity;
-      if (auto decoded = x23::try_deserialize(
-              &identity, x23::BufView(reinterpret_cast<const uint8_t *>(
-                                          identity_bytes.data()),
-                                      identity_bytes.size()));
-          !decoded) {
-        error("malformed prior epoch boundary identity: {}", decoded.error());
-        return IndexerError(IndexerErrorCode::kInternal);
-      }
-      if (identity.consensus_hash != progress.last_consensus_hash) {
-        error("prior epoch boundary identity disagrees with progress");
-        return IndexerError(IndexerErrorCode::kInternal);
-      }
     }
   }
 
@@ -2118,6 +2094,84 @@ resolve_anchor_block(BlockAnchor const &anchor, IterationOrder order,
   return std::nullopt;
 }
 
+// Where one page of a history query starts, and the bound it is served under.
+struct PageScan {
+  HistoryCursorMethod method;
+  SHA256Hash query_hash;
+  IterationOrder order;
+  // The watermark when the first page was served. Rows above it could still
+  // change then, so no page of the scan observes them.
+  BlockHeight max_block;
+  BlockHeight anchor_block;
+  // Where the previous page stopped, when continuing one.
+  std::optional<Position> cursor;
+
+  // Resumes from the query's cursor if it has one, else starts at its anchor.
+  // nullopt when the anchor and order select nothing.
+  static IndexerStatus<std::optional<PageScan>>
+  start(const auto &query, HistoryCursorMethod method,
+        const SHA256Hash &query_hash, BlockHeight watermark)
+  {
+    PageScan scan{.method = method,
+                  .query_hash = query_hash,
+                  .order = query.order,
+                  .max_block = watermark,
+                  .anchor_block = {},
+                  .cursor = std::nullopt};
+    if (!query.cursor.empty()) {
+      const auto decoded = cursor::decode(
+          std::string_view(reinterpret_cast<const char *>(query.cursor.data()),
+                           query.cursor.size()));
+      if (!decoded || decoded->method != method ||
+          decoded->query_hash != query_hash) {
+        return IndexerError(IndexerErrorCode::kInvalidCursor);
+      }
+      if (decoded->max_block_height > watermark) {
+        return IndexerError(IndexerErrorCode::kHistoryUnavailable);
+      }
+      scan.order = decoded->order;
+      scan.max_block = decoded->max_block_height;
+      scan.anchor_block = decoded->block_height;
+      scan.cursor = Position{.block = decoded->block_height,
+                             .tx = decoded->tx_hash,
+                             .seq = decoded->sequence_number};
+      return scan;
+    }
+    if (!IndexDB::is_valid_iteration_order(scan.order)) {
+      return std::nullopt;
+    }
+    const auto resolved =
+        resolve_anchor_block(query.anchor, scan.order, watermark);
+    if (!resolved) {
+      return std::nullopt;
+    }
+    // Clamp a descending start so pending rows are never visited. Ascending
+    // scans stop at max_block themselves.
+    scan.anchor_block = scan.order == IterationOrder::IterationOrderDescending
+                            ? std::min(*resolved, watermark)
+                            : *resolved;
+    return scan;
+  }
+
+  // The cursor that continues this scan after [last].
+  PaginationCursor cursor_after(const Position &last) const
+  {
+    EventCursorPayload payload;
+    payload.method = method;
+    payload.query_hash = query_hash;
+    payload.order = order;
+    payload.block_height = last.block;
+    payload.tx_hash = last.tx;
+    payload.sequence_number = last.seq;
+    payload.max_block_height = max_block;
+    const std::string encoded = cursor::encode(payload);
+    PaginationCursor result;
+    result.append_range(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t *>(encoded.data()), encoded.size()));
+    return result;
+  }
+};
+
 } // namespace
 
 IndexerStatus<EventPage>
@@ -2129,11 +2183,7 @@ IndexDB::get_events(EventQuery const &query,
   }
 
   EventPage page;
-  // The serving bound for this entire query: rows above this height
-  // are ingested-but-mutable (a lower gap may still be filling) and
-  // must not be observed by the page or its continuation cursor.
-  BlockHeight max_serve_block = serve_watermark();
-  page.latest_block = max_serve_block;
+  page.latest_block = serve_watermark();
   page.oldest_block = oldest_block();
 
   // Validate: filters non-empty, each filter's contract_addresses
@@ -2154,59 +2204,21 @@ IndexDB::get_events(EventQuery const &query,
     }
   }
 
-  const auto query_hash = cursor::event_query_hash(query.filters);
-
   const uint32_t limit = IndexDB::clamp_events_limit(query.limit);
   const uint32_t budget =
       std::clamp(candidate_limit, std::uint32_t{1}, kEventsMaxCandidates);
 
-  // Decode cursor if present; else use the query's anchor/order.
-  IterationOrder order;
-  BlockHeight anchor_block;
-  bool have_cursor = false;
-  BlockHeight cursor_block{0};
-  SHA256Hash cursor_tx{};
-  uint32_t cursor_seq = 0;
-
-  if (!query.cursor.empty()) {
-    auto decoded = cursor::decode(
-        std::string_view(reinterpret_cast<const char *>(query.cursor.data()),
-                         query.cursor.size()));
-    if (!decoded || decoded->method != HistoryCursorMethod::CursorEvents ||
-        decoded->query_hash != query_hash) {
-      return IndexerError(IndexerErrorCode::kInvalidCursor);
-    }
-    if (decoded->max_block_height > max_serve_block) {
-      return IndexerError(IndexerErrorCode::kHistoryUnavailable);
-    }
-    order = decoded->order;
-    max_serve_block = decoded->max_block_height;
-    cursor_block = decoded->block_height;
-    cursor_tx = decoded->tx_hash;
-    cursor_seq = decoded->sequence_number;
-    have_cursor = true;
-    anchor_block = cursor_block;
+  const auto started = PageScan::start(query, HistoryCursorMethod::CursorEvents,
+                                       cursor::event_query_hash(query.filters),
+                                       page.latest_block);
+  if (!started) {
+    return started.error();
   }
-
-  else {
-    order = query.order;
-    if (!is_valid_iteration_order(order)) {
-      return page;
-    }
-    auto const resolved =
-        resolve_anchor_block(query.anchor, order, max_serve_block);
-    if (!resolved) {
-      return page;
-    }
-    anchor_block = *resolved;
+  if (!*started) {
+    return page;
   }
-  // Descending scans seek from the anchor downward; clamp the start
-  // to the watermark so pending rows are never visited.  Ascending
-  // scans are bounded inside ContractIter instead.
-  if (order == IterationOrder::IterationOrderDescending &&
-      anchor_block > max_serve_block) {
-    anchor_block = max_serve_block;
-  }
+  const PageScan &scan = **started;
+  const IterationOrder order = scan.order;
 
   // Dedupe contracts across all filters.  For each unique contract,
   // remember which filter indices included it; we'll run topic
@@ -2220,16 +2232,12 @@ IndexDB::get_events(EventQuery const &query,
       }
       else {
         iters.emplace_back(db_.get(), contract_cf_handle_, addr, order,
-                           max_serve_block, IndexerKeyFormat::kEvent);
+                           scan.max_block, IndexerKeyFormat::kEvent);
         iters.back().add_filter(fidx);
       }
     }
   }
 
-  // Seek each iterator to the anchor.
-  Position cursor_pos{.block = cursor_block,
-                      .tx = cursor_tx,
-                      .seq = cursor_seq};
   // Served rows are immutable, and merge order keeps a transaction's events
   // together. Retain one record across cursor validation and candidate checks.
   std::optional<TxRecord> cached_record;
@@ -2247,20 +2255,20 @@ IndexDB::get_events(EventQuery const &query,
     cached_position = position;
     return &cached_record.emplace(std::move(*record));
   };
-  if (have_cursor) {
+  if (scan.cursor) {
     bool found = false;
     for (const ContractIter &ci : iters) {
       auto exists =
           contract_position_exists(db_.get(), contract_cf_handle_,
                                    ci.contract(), IndexerKeyFormat::kEvent,
-                                   cursor_pos);
+                                   *scan.cursor);
       if (!exists) {
         return exists.error();
       }
       if (*exists) {
-        const auto *record = load_record(cursor_pos);
+        const auto *record = load_record(*scan.cursor);
         if (!record ||
-            !valid_event_position(*record, cursor_pos, ci.contract())) {
+            !valid_event_position(*record, *scan.cursor, ci.contract())) {
           return IndexerError(IndexerErrorCode::kInternal);
         }
         found = true;
@@ -2270,10 +2278,11 @@ IndexDB::get_events(EventQuery const &query,
       return IndexerError(IndexerErrorCode::kInvalidCursor);
     }
   }
+  // Seek each iterator to the anchor, or past the cursor.
   for (ContractIter &ci : iters) {
-    ci.seek(anchor_block, order, have_cursor ? &cursor_pos : nullptr);
-    if (have_cursor && ci.has_current()) {
-      ci.skip_past(order, cursor_pos);
+    ci.seek(scan.anchor_block, order, scan.cursor ? &*scan.cursor : nullptr);
+    if (scan.cursor && ci.has_current()) {
+      ci.skip_past(order, *scan.cursor);
     }
     if (ci.failed()) {
       return IndexerError(IndexerErrorCode::kInternal);
@@ -2356,17 +2365,7 @@ IndexDB::get_events(EventQuery const &query,
   });
 
   if (scanned != 0 && any_more) {
-    EventCursorPayload payload;
-    payload.method = HistoryCursorMethod::CursorEvents;
-    payload.query_hash = query_hash;
-    payload.order = order;
-    payload.block_height = last_scanned.block;
-    payload.tx_hash = last_scanned.tx;
-    payload.sequence_number = last_scanned.seq;
-    payload.max_block_height = max_serve_block;
-    std::string encoded = cursor::encode(payload);
-    page.cursor.append_range(std::span<const uint8_t>(
-        reinterpret_cast<const uint8_t *>(encoded.data()), encoded.size()));
+    page.cursor = scan.cursor_after(last_scanned);
   }
 
   return page;
@@ -2380,67 +2379,35 @@ IndexDB::get_transactions(TransactionQuery const &query) const
   }
 
   TransactionPage page;
-  BlockHeight max_serve_block = serve_watermark();
-  page.latest_block = max_serve_block;
+  page.latest_block = serve_watermark();
   page.oldest_block = oldest_block();
 
   const uint32_t limit = IndexDB::clamp_events_limit(query.limit);
 
-  IterationOrder order;
-  BlockHeight anchor_block;
-  bool have_cursor = false;
-  Position cursor_pos{};
-
-  if (!query.cursor.empty()) {
-    auto decoded = cursor::decode(
-        std::string_view(reinterpret_cast<const char *>(query.cursor.data()),
-                         query.cursor.size()));
-    if (!decoded ||
-        decoded->method != HistoryCursorMethod::CursorTransactions ||
-        decoded->query_hash != SHA256Hash{}) {
-      return IndexerError(IndexerErrorCode::kInvalidCursor);
-    }
-    if (decoded->max_block_height > max_serve_block) {
-      return IndexerError(IndexerErrorCode::kHistoryUnavailable);
-    }
-    order = decoded->order;
-    max_serve_block = decoded->max_block_height;
-    cursor_pos.block = decoded->block_height;
-    cursor_pos.tx = decoded->tx_hash;
-    cursor_pos.seq = 0;
-    anchor_block = cursor_pos.block;
-    have_cursor = true;
+  const auto started =
+      PageScan::start(query, HistoryCursorMethod::CursorTransactions,
+                      /*query_hash=*/{}, page.latest_block);
+  if (!started) {
+    return started.error();
   }
-
-  else {
-    order = query.order;
-    if (!is_valid_iteration_order(order)) {
-      return page;
-    }
-    auto const resolved =
-        resolve_anchor_block(query.anchor, order, max_serve_block);
-    if (!resolved) {
-      return page;
-    }
-    anchor_block = *resolved;
+  if (!*started) {
+    return page;
   }
-  if (order == IterationOrder::IterationOrderDescending &&
-      anchor_block > max_serve_block) {
-    anchor_block = max_serve_block;
-  }
+  const PageScan &scan = **started;
+  const IterationOrder order = scan.order;
 
-  if (have_cursor) {
-    auto record = get_tx_record(cursor_pos.tx);
+  if (scan.cursor) {
+    auto record = get_tx_record(scan.cursor->tx);
     if (!record) {
       if (record.error() == IndexerErrorCode::kDBNotFound) {
         return IndexerError(IndexerErrorCode::kInvalidCursor);
       }
       return record.error();
     }
-    if (!valid_transaction_record(*record, cursor_pos.tx)) {
+    if (!valid_transaction_record(*record, scan.cursor->tx)) {
       return IndexerError(IndexerErrorCode::kInternal);
     }
-    if (record->height != cursor_pos.block) {
+    if (record->height != scan.cursor->block) {
       return IndexerError(IndexerErrorCode::kInvalidCursor);
     }
   }
@@ -2473,29 +2440,29 @@ IndexDB::get_transactions(TransactionQuery const &query) const
     if (block_height < 0) {
       return IndexerError(IndexerErrorCode::kInternal);
     }
-    if (block_height < oldest_block() || block_height > max_serve_block) {
+    if (block_height < oldest_block() || block_height > scan.max_block) {
       continue;
     }
 
     Position pos{.block = block_height, .tx = {}, .seq = 0};
     std::memcpy(pos.tx.data(), key.data(), pos.tx.size());
 
-    if (have_cursor) {
+    if (scan.cursor) {
       if (order == IterationOrder::IterationOrderAscending &&
-          !(pos > cursor_pos)) {
+          !(pos > *scan.cursor)) {
         continue;
       }
       if (order == IterationOrder::IterationOrderDescending &&
-          !(pos < cursor_pos)) {
+          !(pos < *scan.cursor)) {
         continue;
       }
     }
     else if (order == IterationOrder::IterationOrderAscending) {
-      if (pos.block < anchor_block) {
+      if (pos.block < scan.anchor_block) {
         continue;
       }
     }
-    else if (pos.block > anchor_block) {
+    else if (pos.block > scan.anchor_block) {
       continue;
     }
 
@@ -2545,17 +2512,7 @@ IndexDB::get_transactions(TransactionQuery const &query) const
   }
 
   if (any_emitted && page.transactions.size() < rows.size()) {
-    EventCursorPayload payload;
-    payload.method = HistoryCursorMethod::CursorTransactions;
-    payload.query_hash = {};
-    payload.order = order;
-    payload.block_height = last_emitted.block;
-    payload.tx_hash = last_emitted.tx;
-    payload.sequence_number = 0;
-    payload.max_block_height = max_serve_block;
-    std::string encoded = cursor::encode(payload);
-    page.cursor.append_range(std::span<const uint8_t>(
-        reinterpret_cast<const uint8_t *>(encoded.data()), encoded.size()));
+    page.cursor = scan.cursor_after(last_emitted);
   }
 
   return page;
@@ -2569,62 +2526,28 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
   }
 
   TransactionRefPage page;
-  BlockHeight max_serve_block = serve_watermark();
-  page.latest_block = max_serve_block;
+  page.latest_block = serve_watermark();
   page.oldest_block = oldest_block();
 
-  const auto query_hash = cursor::address_query_hash(query.address);
   const uint32_t limit = IndexDB::clamp_events_limit(query.limit);
 
-  IterationOrder order;
-  BlockHeight anchor_block;
-  bool have_cursor = false;
-  Position cursor_pos{};
-
-  if (!query.cursor.empty()) {
-    auto decoded = cursor::decode(
-        std::string_view(reinterpret_cast<const char *>(query.cursor.data()),
-                         query.cursor.size()));
-    if (!decoded ||
-        decoded->method != HistoryCursorMethod::CursorAddressTransactions ||
-        decoded->query_hash != query_hash) {
-      return IndexerError(IndexerErrorCode::kInvalidCursor);
-    }
-    if (decoded->max_block_height > max_serve_block) {
-      return IndexerError(IndexerErrorCode::kHistoryUnavailable);
-    }
-    order = decoded->order;
-    max_serve_block = decoded->max_block_height;
-    cursor_pos.block = decoded->block_height;
-    cursor_pos.tx = decoded->tx_hash;
-    // ROOT_TX rows are always written with seq == 0, so the position we
-    // resume past never carries a meaningful sequence number.
-    cursor_pos.seq = 0;
-    anchor_block = cursor_pos.block;
-    have_cursor = true;
+  const auto started =
+      PageScan::start(query, HistoryCursorMethod::CursorAddressTransactions,
+                      cursor::address_query_hash(query.address),
+                      page.latest_block);
+  if (!started) {
+    return started.error();
   }
-
-  else {
-    order = query.order;
-    if (!is_valid_iteration_order(order)) {
-      return page;
-    }
-    auto const resolved =
-        resolve_anchor_block(query.anchor, order, max_serve_block);
-    if (!resolved) {
-      return page;
-    }
-    anchor_block = *resolved;
+  if (!*started) {
+    return page;
   }
-  if (order == IterationOrder::IterationOrderDescending &&
-      anchor_block > max_serve_block) {
-    anchor_block = max_serve_block;
-  }
+  const PageScan &scan = **started;
+  const IterationOrder order = scan.order;
 
-  if (have_cursor) {
+  if (scan.cursor) {
     auto exists =
         contract_position_exists(db_.get(), contract_cf_handle_, query.address,
-                                 IndexerKeyFormat::kRootTx, cursor_pos);
+                                 IndexerKeyFormat::kRootTx, *scan.cursor);
     if (!exists) {
       return exists.error();
     }
@@ -2634,10 +2557,10 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
   }
 
   ContractIter iter(db_.get(), contract_cf_handle_, query.address, order,
-                    max_serve_block, IndexerKeyFormat::kRootTx);
-  iter.seek(anchor_block, order, have_cursor ? &cursor_pos : nullptr);
-  if (have_cursor && iter.has_current()) {
-    iter.skip_past(order, cursor_pos);
+                    scan.max_block, IndexerKeyFormat::kRootTx);
+  iter.seek(scan.anchor_block, order, scan.cursor ? &*scan.cursor : nullptr);
+  if (scan.cursor && iter.has_current()) {
+    iter.skip_past(order, *scan.cursor);
   }
 
   Position last_emitted{};
@@ -2660,17 +2583,7 @@ IndexDB::get_transactions_by_address(AddressTransactionQuery const &query) const
 
   // More rows remain past the page; emit a continuation cursor.
   if (any_emitted && iter.has_current()) {
-    EventCursorPayload payload;
-    payload.method = HistoryCursorMethod::CursorAddressTransactions;
-    payload.query_hash = query_hash;
-    payload.order = order;
-    payload.block_height = last_emitted.block;
-    payload.tx_hash = last_emitted.tx;
-    payload.sequence_number = 0;
-    payload.max_block_height = max_serve_block;
-    std::string encoded = cursor::encode(payload);
-    page.cursor.append_range(std::span<const uint8_t>(
-        reinterpret_cast<const uint8_t *>(encoded.data()), encoded.size()));
+    page.cursor = scan.cursor_after(last_emitted);
   }
 
   return page;

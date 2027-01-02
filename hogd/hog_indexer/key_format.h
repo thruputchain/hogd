@@ -71,8 +71,8 @@ public:
       "meta:indexer_durable:queries:blocks:";
   static constexpr std::string_view kBlockQueryRefPrefix =
       "meta:indexer_durable:queries:refs:";
-  static std::string make_block_query_key(std::string_view prefix,
-                                          BlockHeight height);
+  static std::string make_height_key(std::string_view prefix,
+                                     BlockHeight height);
   static std::string make_block_ref_key(BlockHeight height,
                                         const TransactionHash &hash);
   static std::string make_block_identity_meta_key(BlockHeight block_height);

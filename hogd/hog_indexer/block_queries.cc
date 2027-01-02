@@ -81,7 +81,7 @@ IndexDB::read_block_query_record(BlockHeight height) const
   std::string stored;
   const auto status =
       db_->Get(rocksdb::ReadOptions(), db_->DefaultColumnFamily(),
-               IndexerKeyFormat::make_block_query_key(
+               IndexerKeyFormat::make_height_key(
                    IndexerKeyFormat::kBlockQueryRecordPrefix, height),
                &stored);
   // Called only within established coverage. A missing row is corruption.
@@ -188,8 +188,9 @@ IndexDB::get_transactions_by_block(const BlockTransactionQuery &query) const
     return IndexerError(IndexerErrorCode::kInvalidCursor);
   }
   const bool ascending = order == IterationOrder::IterationOrderAscending;
-  const std::string prefix = IndexerKeyFormat::make_block_query_key(
-      IndexerKeyFormat::kBlockQueryRefPrefix, query.height);
+  const std::string prefix =
+      IndexerKeyFormat::make_height_key(IndexerKeyFormat::kBlockQueryRefPrefix,
+                                        query.height);
   // The suffix after the 8-byte height bounds this exact prefix, even at
   // INT64_MAX; no height + 1 arithmetic or whole-block scan is needed.
   std::string end = prefix;

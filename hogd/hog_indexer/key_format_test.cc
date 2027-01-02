@@ -24,8 +24,9 @@ TEST_F(IndexerKeyFormatTest, BlockReferenceKeysSortByHeightThenUnsignedHash)
   TransactionHash high{};
   low[0] = 0x7F;
   high[0] = 0x80;
-  const auto prefix = IndexerKeyFormat::make_block_query_key(
-      IndexerKeyFormat::kBlockQueryRefPrefix, 0x0102030405060708);
+  const auto prefix =
+      IndexerKeyFormat::make_height_key(IndexerKeyFormat::kBlockQueryRefPrefix,
+                                        0x0102030405060708);
   ASSERT_EQ(prefix.size(), IndexerKeyFormat::kBlockQueryRefPrefix.size() + 8);
   for (size_t i = 0; i < 8; ++i) {
     EXPECT_EQ(static_cast<uint8_t>(prefix[prefix.size() - 8 + i]), i + 1);
