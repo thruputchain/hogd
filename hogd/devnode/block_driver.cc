@@ -20,6 +20,7 @@
 #include "hogd/crypto/crypto.h"
 #include "proposal.hh"
 #include "proposal_hash.h"
+#include "rpc_types.hh"
 #include "sched_coord.hh"
 #include "transaction.hh"
 #include "types.hh"

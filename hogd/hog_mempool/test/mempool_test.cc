@@ -2623,7 +2623,9 @@ TEST(Mempool, ProducesSuccessorDuringParentSync)
             SchedulerValidationOutcome::SchedulerValidationOK);
   ASSERT_EQ(during.outcome(), SchedulerGetTipOutcome::SchedulerGetTipOK);
   EXPECT_EQ(during.db_tip().id, before.db_tip().id);
-  ASSERT_TRUE(event_tip.has_value());
+  if (!event_tip) {
+    FAIL() << "missing canonical event tip while commit is paused";
+  }
   EXPECT_EQ(event_tip->block_id, before.db_tip().id);
   EXPECT_EQ(concurrent, SchedulerCommitOutcome::SchedulerConcurrentCommit);
 
