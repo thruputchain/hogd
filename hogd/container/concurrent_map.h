@@ -374,6 +374,17 @@ public:
     for_each_parallel_destructive(std::move(f), worker_width(pool), pool);
   }
 
+  // Like clear(), for a map the caller knows to be empty: it leaves the heads
+  // untouched, so it costs nothing however many buckets the map has.
+  void clear_known_empty() noexcept
+  {
+    assert(!cleared_);
+    assert(std::ranges::all_of(buckets_, [](const auto &bucket) {
+      return bucket.load(std::memory_order_relaxed) == nullptr;
+    }));
+    cleared_ = true;
+  }
+
   // With kSkipDestructors this only zeroes the heads, on the calling thread.
   void clear(WorkerPool &pool = WorkerPool::get_default_pool(),
              size_t width = 1024)
