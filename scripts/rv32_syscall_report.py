@@ -1076,10 +1076,11 @@ def check_joinable(bench, calibration):
 # What each comparison can establish differs, so each carries its own tolerance
 # rather than one shared "close enough".
 #
-# SHA256 is the same code on both sides: hogd/crypto/crypto.h calls
-# SHA256_Init/Update/Final, so the syscall and openssl run one libcrypto's
-# compression function. The per-byte terms should agree closely, and a real gap
-# means the benchmark is timing something other than hashing.
+# SHA256 is close on both sides: hogd/crypto/sha256.h compresses with Rust's
+# sha2 crate and openssl with libcrypto, but both use the CPU's SHA
+# instructions (SHA-NI, ARMv8 SHA2) where it has them. The per-byte terms
+# should agree closely, and a real gap means the benchmark is timing something
+# other than hashing.
 #
 # ed25519 is not: hogd verifies with curve25519-dalek and OpenSSL 3.0 has its
 # own implementation, several times slower than dalek's vectorised backends, so
@@ -1191,7 +1192,8 @@ def print_crosscheck(data, openssl):
         lines.append(("SHA256 ns/byte", f"{openssl_ns:.4f}", f"{ours_ns:.4f}",
                       ratio, ok,
                       f"openssl at {block}-byte blocks vs hogd's sweep slope; "
-                      "same libcrypto, so these should agree"))
+                      "both use the CPU's SHA instructions, so these "
+                      "should agree"))
 
     verify = speed["ed25519"].get("verify_per_second")
     ours = [row for name, row in measured.items()

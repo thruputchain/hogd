@@ -5,13 +5,12 @@
 #include <expected>
 #include <memory>
 #include <span>
+#include <tuple>
 #include <utility>
 #include <vector>
 
-#include <openssl/sha.h>
-
-#include "hogd/base/log.h"
 #include "hogd/base/types.h"
+#include "hogd/crypto/sha256.h"
 #include "hogd/hog_exec/runtime/rv32/encoding.h"
 #include "hogd/hog_exec/runtime/rv32/program.h"
 
@@ -226,24 +225,9 @@ parse_threaded_artifact(std::span<const uint8_t> bytes, Rv32Limits limits)
 ArtifactDigest
 artifact_digest(std::span<const uint8_t> bytes)
 {
-  // Use the same SHA-256 primitives as SHA256Hasher, without its dependencies.
-  // OpenSSL 3's one-shot API can fail during provider lookup and leave the
-  // output untouched (hogd #2696). These primitives avoid provider lookup.
-  // Failure is a local crypto failure, not an invalid artifact: stop the node
-  // rather than admit or reject artifacts using an uncomputed digest.
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  ArtifactDigest digest = {};
-  SHA256_CTX ctx;
-  // Avoid passing a null data pointer for an empty section.
-  const bool ok =
-      SHA256_Init(&ctx) == 1 &&
-      (bytes.empty() || SHA256_Update(&ctx, bytes.data(), bytes.size()) == 1) &&
-      SHA256_Final(digest.data(), &ctx) == 1;
-#pragma GCC diagnostic pop
-  CHECK(ok);
-  return digest;
+  // Sha256 avoids pulling in the rest of hogd/crypto.
+  static_assert(std::tuple_size_v<ArtifactDigest> == Sha256::kDigestBytes);
+  return Sha256::digest(bytes);
 }
 
 std::expected<ArtifactImage, ArtifactError>
