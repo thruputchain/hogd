@@ -316,3 +316,12 @@ billing the SDK's reusable scratch capacity when it reads a small item. The
 historical billed-to-measured ratios, including each call's measured VM crossing,
 were 1.18x–1.87x for Set, 1.34x–1.82x for Get, and approximately 2.2x for GetLen.
 These are observations over the measured lengths, not a bound for all inputs.
+
+### State hash
+
+`kStateHashBlockCost` is not yet measured by the calibration workflow. A
+standalone BLAKE3 run (2.3 GHz Xeon with AVX-512) hashing key || type || value
+plus the 2 KiB LtHash expansion measured ~300 ns at 0-64 bytes, ~638 ns at 512,
+~1010 ns at 1024 and ~1133 ns at 4096. The dearest band, 512-1024, is ~373 ns
+per 512-byte block, 230 gas at hog10's 1.623 ns unit. Past one 1 KiB BLAKE3
+chunk the SIMD path hashes chunks in parallel, so longer values are overcharged.
