@@ -347,18 +347,13 @@ HogDbExecutorRpc::pop_subtransactions(BlockID block, TransactionID tx,
 StorageItemReply<ExpectedStorageItem>
 HogDbExecutorRpc::get_snapshot_item(BlockID block, AddressAndKey const &addrkey)
 {
-  // TODO(abelay): BlockID is ignored because we can only read the latest
-  // snapshot state. In theory we could instead support different snapshot
-  // heads for each BlockID, but the database is not currently designed to do
-  // this.
-
   using Reply = StorageItemReply<ExpectedStorageItem>;
   ItemKey key = make_item_key(addrkey);
   ExpectedStorageItem ret;
 
   if (key.is_address_balance()) {
     HogDbStatus<int128_t> nnint =
-        ctx_.get_db().read_address_balance(key.get_address());
+        ctx_.snapshot_db(block)->read_address_balance(key.get_address());
 
     if (ctx_.is_snapshot_read_stale(block)) [[unlikely]]
       return Reply(RPCError::kRPCBadBlockID);
@@ -372,7 +367,7 @@ HogDbExecutorRpc::get_snapshot_item(BlockID block, AddressAndKey const &addrkey)
   }
   else if (key.is_address_auth_data()) {
     HogDbStatus<AddressAuthData> auth_data =
-        ctx_.get_db().read_address_auth_data(key.get_address());
+        ctx_.snapshot_db(block)->read_address_auth_data(key.get_address());
 
     if (ctx_.is_snapshot_read_stale(block)) [[unlikely]]
       return Reply(RPCError::kRPCBadBlockID);
@@ -392,7 +387,8 @@ HogDbExecutorRpc::get_snapshot_item(BlockID block, AddressAndKey const &addrkey)
     return Reply(to_rpc_error(HogDbError(HogDbCode::kInvalidExecutorBehavior)));
   }
   else {
-    HogDbStatus<DBItem> item = ctx_.get_db().read_contract_data_item(key);
+    HogDbStatus<DBItem> item =
+        ctx_.snapshot_db(block)->read_contract_data_item(key);
 
     if (ctx_.is_snapshot_read_stale(block)) [[unlikely]]
       return Reply(RPCError::kRPCBadBlockID);
@@ -447,11 +443,9 @@ HogDbExecutorRpc::get_snapshot_item(BlockID block, AddressAndKey const &addrkey)
 PreserializedReply<ExpectedContract>
 HogDbExecutorRpc::get_contract(BlockID block, SHA256Hash const &hash)
 {
-  // TODO(abelay): BlockID is ignored here too for the same reasons.
-
   using Reply = PreserializedReply<ExpectedContract>;
   HogDbStatus<OwningSpan<const std::byte>> code =
-      ctx_.get_db().read_contract_code(hash);
+      ctx_.snapshot_db(block)->read_contract_code(hash);
 
   if (ctx_.is_snapshot_read_stale(block)) [[unlikely]]
     return Reply(RPCError::kRPCBadBlockID);
@@ -477,7 +471,7 @@ HogDbExecutorRpc::get_deployment(BlockID block,
                                  ContractAddress const &contract_address)
 {
   HogDbStatus<DeployedContractHash> hash =
-      ctx_.get_db().read_address_metadata(contract_address);
+      ctx_.snapshot_db(block)->read_address_metadata(contract_address);
 
   if (ctx_.is_snapshot_read_stale(block)) [[unlikely]]
     return ExpectedDeployment(RPCError::kRPCBadBlockID);
@@ -496,12 +490,9 @@ HogDbExecutorRpc::get_next_retrocausal_queue_block(BlockID block,
                                                    AddressAndKey const &addrkey,
                                                    uint64_t search_start_number)
 {
-  // TODO(stutsman): BlockID is ignored because we can only read the latest
-  // snapshot state.
-
   HogDbStatus<RetrocausalQueueBlock> queue_block =
-      ctx_.get_db().read_retrocausal_queue_block(make_item_key(addrkey),
-                                                 search_start_number);
+      ctx_.snapshot_db(block)->read_retrocausal_queue_block(
+          make_item_key(addrkey), search_start_number);
 
   // After the DAO read, check for staleness before returning either the result
   // or a deterministic error (like not found).
@@ -551,12 +542,6 @@ HogDbExecutorRpc::get_concurrent_retrocausal_queue_entry(
 x23::Async<ExpectedDBTip>
 HogDbExecutorRpc::get_db_tip(BlockID block_id, BlockHeight block_height)
 {
-  // Serving is decided off the committed tip alone, keyed on the height the
-  // caller opened its block with -- never on per-block snapshot state -- so
-  // this cannot race the block's own creation (executor_to_db_rpc.x). Settle
-  // any in-flight commit publication first: mid-publication the tip can
-  // still read one below where it is about to land, the one transient way it
-  // can sit under block_height - 1.
   co_await ctx_.co_wait_for_no_commit_publishing();
 
   HogDbStatus<DbTip> tip = ctx_.get_tip();
@@ -574,11 +559,12 @@ HogDbExecutorRpc::get_db_tip(BlockID block_id, BlockHeight block_height)
     co_return ExpectedDBTip(RPCError::kRPCBadBlockID);
   }
   if (tip_height < block_height - 1) [[unlikely]] {
-    // Still below with no commit in flight: the caller opened a block whose
-    // parent never committed, which dbsched_create_snapshot forbids.
-    error("get_db_tip for block {} at height {}: committed tip is at {}",
-          block_id, block_height, tip_height);
-    co_return ExpectedDBTip(RPCError::kRPCBadBlockID);
+    // A speculative executor opens after its child snapshot exists.
+    auto parent = ctx_.execution_parent(block_id);
+    if (!parent ||
+        parent->value.proposal_header.block_height != block_height - 1)
+      co_return ExpectedDBTip(RPCError::kRPCBadBlockID);
+    *tip = std::move(*parent);
   }
 
   // The tip *is* the requested block: the caller is loading a tip for the

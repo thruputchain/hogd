@@ -296,6 +296,103 @@ TEST_P(CommitSyncBoundaryTest, ClosedLayersShadowOlderWritesAndPinStorage)
   EXPECT_FALSE(second.read_address_auth_data(addr));
 }
 
+TEST_P(CommitSyncBoundaryTest, SpeculativeReadsFollowParentAndSurvivePromotion)
+{
+  CommitHarness h(GetParam());
+  const auto addr = make_addr(1);
+  h.commit_genesis(addr, 1000);
+  const auto first = h.prepare_block1(addr, 1500);
+  const auto mode = BlockExecutionMode::kBlockExecutionModeProposal;
+  const auto ok = DbSchedResult::DbSchedResultOK;
+  ASSERT_EQ(h.sched->dbsched_create_snapshot(100, 110, mode)(), ok);
+  EXPECT_EQ(h.sched->dbsched_create_snapshot(110, 111, mode)(),
+            DbSchedResult::DbSchedResultInvalidParentId);
+  auto sibling = h.sched->dbsched_close_snapshot(110);
+  ASSERT_EQ(sibling.result(), ok);
+  ASSERT_EQ(h.sched->dbsched_create_snapshot(110, 111, mode)(), ok);
+  ASSERT_EQ(h.sched->dbsched_create_snapshot(first, 102, mode)(), ok);
+
+  auto parent = h.exec->get_db_tip(102, 2)();
+  ASSERT_EQ(parent.error(), RPCError::kRPCNone);
+  EXPECT_EQ(parent.db_tip().id, first);
+  EXPECT_EQ(parent.db_tip().value.proposal_header.block_height, 1);
+  EXPECT_EQ(parent.db_tip().value.proposal_header.network_hash,
+            h.ctx->get_tip().value.proposal_header.network_hash);
+  const auto parent_hash = h.ctx->closed_db_hash(first);
+  if (!parent_hash) {
+    FAIL() << "missing closed parent hash";
+  }
+  EXPECT_EQ(parent.db_tip().storage_long_hash, *parent_hash);
+
+  // Two branches at the same height see different balances and auth rows.
+  auto balance = [&](BlockID id) {
+    auto reply = h.exec->get_snapshot_item(id, make_balance_query(addr));
+    x23::Buf wire = x23::serialize(reply);
+    ExpectedStorageItem item;
+    x23::deserialize(&item, x23::BufViewEnd(wire));
+    CHECK_EQ(item.error(), RPCError::kRPCNone);
+    return from_xdr(item.item().nnint());
+  };
+  EXPECT_EQ(balance(111), int128_t{1000});
+  EXPECT_EQ(balance(102), int128_t{2500});
+  const ContractAddressBatch accounts{addr, make_addr(22)};
+  auto left = h.ctx->closed_view(first);
+  auto right = h.ctx->closed_view(110);
+  if (!left || !right) {
+    FAIL() << "missing closed sibling view";
+  }
+  auto row = left->db->read_address_auth_data(addr);
+  auto sibling_row = right->db->read_address_auth_data(addr);
+  ASSERT_TRUE(row);
+  ASSERT_TRUE(sibling_row);
+  EXPECT_EQ(row->last_written_height, 1);
+  EXPECT_EQ(sibling_row->last_written_height, 0);
+  auto missing = left->db->read_address_auth_data(accounts[1]);
+  ASSERT_FALSE(missing);
+  EXPECT_EQ(missing.error(), HogDbCode::kNotFound);
+  EXPECT_NE(h.sched->dbsched_get_address_auth_data(first, accounts).result(),
+            ok);
+  EXPECT_EQ(
+      h.auth->authdb_get_auth_data(0, addr).auth_data().last_written_height, 0);
+  EXPECT_EQ(h.ctx->get_tip().id, 100U);
+  EXPECT_EQ(*h.ctx->get_db().read_address_balance(addr), int128_t{1000});
+
+  // Spend more than genesis could cover. This also exercises the old-value
+  // read during hashing and the layer's lifetime across commit.
+  auto *tx = h.ctx->get_invoke_tx(102, 1);
+  ASSERT_NE(tx, nullptr);
+  ASSERT_TRUE(
+      tx->request_nnint128(make_address_balance_item_key(addr), -2000, 0));
+  ASSERT_TRUE(tx->request_nnint128(
+      make_address_balance_item_key(CommitHarness::treasury_addr()), 2000, 0));
+  ASSERT_TRUE(tx->sync_balance_locks());
+  ASSERT_TRUE(tx->commit());
+  h.ctx->close_invoke_tx(102, 1, tx);
+  auto second = h.sched->dbsched_close_snapshot(102);
+  ASSERT_EQ(second.result(), ok);
+  ASSERT_EQ(h.sched->dbsched_create_snapshot(102, 103, mode)(), ok);
+  EXPECT_EQ(balance(103), int128_t{500});
+  EXPECT_NE(
+      h.sched->dbsched_commit_snapshot(102, make_consensus_value(2))().result(),
+      ok);
+  ASSERT_EQ(h.sched->dbsched_commit_snapshot(first, make_consensus_value(1))()
+                .result(),
+            ok);
+  EXPECT_TRUE(h.ctx->is_snapshot_read_stale(111));
+  EXPECT_FALSE(h.ctx->closed_view(110));
+  EXPECT_EQ(h.sched->dbsched_abandon_snapshot(111), ok);
+  EXPECT_EQ(h.sched->dbsched_abandon_snapshot(110), ok);
+  EXPECT_EQ(balance(103), int128_t{500});
+  ASSERT_EQ(
+      h.sched->dbsched_commit_snapshot(102, make_consensus_value(2))().result(),
+      ok);
+  EXPECT_EQ(balance(103), int128_t{500});
+  EXPECT_EQ(*h.ctx->get_db().read_address_balance(addr), int128_t{500});
+  EXPECT_EQ(h.ctx->get_tip().storage_long_hash,
+            second.block().storage_long_hash);
+  EXPECT_EQ(h.sched->dbsched_abandon_snapshot(103), ok);
+}
+
 TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
 {
   CommitHarness h(GetParam());

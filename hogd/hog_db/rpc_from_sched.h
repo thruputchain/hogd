@@ -84,10 +84,8 @@ private:
                      UncheckedBlockIDStateManager>
       block_id_state_manager_;
 
-  // commit_block is a helper function that performs all the steps necessary to
-  // commit.
-  // There must be an active reference to the blocktx.  This active reference
-  // should be the last reference that is open for the btx..
+  // The caller holds the RAMDB write pass lock from before selecting the
+  // snapshot through sync. This must be the last active reference to btx.
   HogDbStatus<void> commit_block(BlockID id, ConsensusValue value,
                                  PerThreadARC<BlockTX> *btx,
                                  const StorageLongHash &db_hash);

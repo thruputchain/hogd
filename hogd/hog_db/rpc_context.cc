@@ -3,7 +3,10 @@
 #include <atomic>
 #include <cassert>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -12,7 +15,10 @@
 #include "hogd/base/log.h"
 #include "hogd/base/network_config_params.h"
 #include "hogd/base/perthread_arc.h"
+#include "hogd/base/types.h"
+#include "hogd/crypto/crypto.h"
 #include "hogd/hog_db/block_tx.h"
+#include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/status.h"
 #include "rpc_types.hh"
@@ -25,11 +31,13 @@ HogDbStatus<PerThreadARC<BlockTX> *>
 RPCContext::open_block_tx(BlockTXID bid, BlockExecutionMode mode)
 {
   std::scoped_lock g(lock_);
-  return open_block_tx_locked(bid, mode);
+  return open_block_tx_locked(g, bid, mode);
 }
 
 HogDbStatus<PerThreadARC<BlockTX> *>
-RPCContext::open_block_tx_locked(BlockTXID bid, BlockExecutionMode mode)
+RPCContext::open_block_tx_locked(const std::scoped_lock<std::mutex> &guard,
+                                 BlockTXID bid, BlockExecutionMode mode,
+                                 std::optional<BlockTXID> parent)
 {
   // The new block's height is the tip's height + 1. A recovered tip can carry
   // a tampered maximum BlockHeight -- the <DBTIP> row is global metadata,
@@ -43,6 +51,16 @@ RPCContext::open_block_tx_locked(BlockTXID bid, BlockExecutionMode mode)
     parent_height = state.tip.value.proposal_header.block_height;
     params = state.params;
   });
+  auto committed = current_committed_id_.load();
+  auto parent_id = parent.value_or(committed);
+  std::shared_ptr<HogDbDAO> view;
+  if (parent_id != committed) {
+    auto closed = closed_view_locked(guard, parent_id);
+    if (!closed)
+      return HogDbError(HogDbCode::kStaleBlock);
+    parent_height = closed->height;
+    view = std::move(closed->db);
+  }
   if (parent_height == std::numeric_limits<BlockHeight>::max()) [[unlikely]] {
     error("Refusing to open block {}: tip height {} is the maximum "
           "representable BlockHeight, so it has no successor",
@@ -55,8 +73,8 @@ RPCContext::open_block_tx_locked(BlockTXID bid, BlockExecutionMode mode)
       block_txes_.emplace(std::piecewise_construct, std::forward_as_tuple(bid),
                           std::forward_as_tuple(get_db(), get_cost_model(),
                                                 background_commit_worker_,
-                                                parent_height + 1, mode,
-                                                params));
+                                                parent_height + 1, mode, params,
+                                                parent_id, std::move(view)));
   if (!inserted) {
     warn("Attempt to open block tx {} that already exists", bid);
     return HogDbError(HogDbCode::kExists);
@@ -73,10 +91,9 @@ RPCContext::open_block_tx_at_parent(BlockTXID parent_id, BlockTXID bid,
     {
       std::scoped_lock g(lock_);
       if (!commit_publishing_.load(std::memory_order_acquire)) {
-        if (parent_id != get_tip().id) {
+        if (bid == current_committed_id_.load() || bid == parent_id)
           co_return HogDbError(HogDbCode::kStaleBlock);
-        }
-        co_return open_block_tx_locked(bid, mode);
+        co_return open_block_tx_locked(g, bid, mode, parent_id);
       }
     }
     co_await co_wait_for_no_commit_publishing();
@@ -95,7 +112,7 @@ RPCContext::open_viewing_snapshot(BlockTXID bid)
           co_return HogDbError(HogDbCode::kNotFound);
         }
         auto res = open_block_tx_locked(
-            bid, BlockExecutionMode::kBlockExecutionModeViewing);
+            g, bid, BlockExecutionMode::kBlockExecutionModeViewing);
         if (!res) {
           co_return res.error();
         }
@@ -179,13 +196,116 @@ RPCContext::remove_shutdown_block_tx(BlockTXID bid)
   // deleting the pointers to it in the threadlocal caches.
   block_txes_.erase(bid);
 
-  // Drop any closed-but-uncommitted db hash cached for this block. This is the
-  // sole site that removes a BlockTX, so clearing here guarantees the cached
-  // hash never outlives its block. The commit path takes (erases) the hash via
-  // take_db_hash() before reaching teardown, so this erase is a no-op there;
-  // it matters on the abandon / deferred-GC paths, where the hash would
-  // otherwise leak until process exit.
   db_hashes_.erase(bid);
+}
+
+std::shared_ptr<HogDbDAO>
+RPCContext::snapshot_db(BlockTXID bid)
+{
+  // Keep the view alive even if the snapshot is abandoned during this
+  // read. The caller rechecks staleness before returning the result.
+  auto base = std::shared_ptr<HogDbDAO>(std::shared_ptr<HogDbDAO>{}, &db_);
+  if (bid == current_committed_id_.load())
+    return base;
+  if (auto cached = block_tx_cache_.visit(bid, [](PerThreadARC<BlockTX> &tx) {
+        return tx.get().view();
+      })) {
+    return *cached ? *cached : base;
+  }
+  std::scoped_lock guard(lock_);
+  auto it = block_txes_.find(bid);
+  return it != block_txes_.end() && it->second.get().view()
+             ? it->second.get().view()
+             : base;
+}
+
+std::optional<RPCContext::ClosedView>
+RPCContext::closed_view(BlockTXID bid)
+{
+  std::scoped_lock guard(lock_);
+  if (commit_publishing_.load())
+    return {};
+  return closed_view_locked(guard, bid);
+}
+
+std::optional<RPCContext::ClosedView>
+RPCContext::closed_view_locked(const std::scoped_lock<std::mutex> &guard,
+                               BlockTXID bid)
+{
+  RAMDB::Layers layers;
+  BlockHeight height = -1;
+  const auto committed = current_committed_id_.load();
+  while (bid != committed) {
+    auto it = block_txes_.find(bid);
+    if (it == block_txes_.end() || !db_hashes_.contains(bid) ||
+        it->second.get().is_invalidated() ||
+        layers.size() >= block_txes_.size())
+      return {};
+    auto &tx = it->second.get();
+    if (layers.empty())
+      height = tx.get_height();
+    layers.push_back(tx.layer(guard));
+    bid = tx.parent();
+  }
+  if (layers.empty())
+    return {};
+  return ClosedView{.height = height,
+                    .db = std::make_shared<HogDbDAO>(
+                        RAMDB(db_.get_ramdb(), std::move(layers)))};
+}
+
+std::optional<DbTip>
+RPCContext::execution_parent(BlockTXID bid)
+{
+  std::scoped_lock guard(lock_);
+  auto it = block_txes_.find(bid);
+  if (it == block_txes_.end() || it->second.get().is_invalidated())
+    return {};
+  auto tip = get_tip();
+  auto parent = it->second.get().parent();
+  if (parent == tip.id)
+    return tip;
+  auto hash = db_hashes_.find(parent);
+  if (hash == db_hashes_.end())
+    return {};
+  // Only the scheduler has the full speculative consensus value. Supply
+  // the identity, height, state and immutable network fields execution uses.
+  auto network = tip.value.proposal_header.network_hash;
+  tip.id = parent;
+  tip.value = {};
+  tip.value.proposal_header.network_hash = network;
+  tip.value.proposal_header.block_height = it->second.get().get_height() - 1;
+  tip.storage_long_hash = hash->second;
+  tip.value.proposal_header.storage_hash =
+      sha256(std::as_bytes(std::span(hash->second)));
+  return tip;
+}
+
+bool
+RPCContext::descends_from_locked(BlockTXID bid, BlockTXID ancestor)
+{
+  const auto tip = current_committed_id_.load();
+  for (size_t n = 0; n <= block_txes_.size(); ++n) {
+    if (bid == ancestor)
+      return true;
+    if (bid == tip)
+      return false;
+    auto it = block_txes_.find(bid);
+    if (it == block_txes_.end())
+      return false;
+    bid = it->second.get().parent();
+  }
+  return false;
+}
+
+void
+RPCContext::invalidate_subtree(BlockTXID bid)
+{
+  std::scoped_lock guard(lock_);
+  for (auto &[id, arc] : block_txes_) {
+    if (descends_from_locked(id, bid))
+      arc.get().invalidate();
+  }
 }
 
 void
@@ -199,7 +319,7 @@ void
 RPCContext::invalidate_siblings_locked(BlockTXID committer)
 {
   for (auto &[id, arc] : block_txes_) {
-    if (id != committer) {
+    if (!descends_from_locked(id, committer)) {
       arc.get().invalidate();
     }
   }

@@ -43,7 +43,9 @@ BlockIDStateManager::log_block_open(BlockID parent_id, BlockID block_id)
               "open before initialization)");
     return;
   }
-  if (parent_id != last_committed_block_id_) {
+  if (parent_id != last_committed_block_id_ &&
+      (!block_id_states_.contains(parent_id) ||
+       block_id_states_.at(parent_id) != BlockIDState::kClosed)) {
     log_error(
         "BlockIDStateManager: parent id {} is not the last committed block "
         "id {}",
