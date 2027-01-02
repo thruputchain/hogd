@@ -197,7 +197,7 @@ LogletAllocator::low_mem_done(bool success)
 }
 
 Loglet *
-LogletAllocator::alloc(LogletMode mode, bool use_reserved)
+LogletAllocator::alloc(LogletMode mode, bool use_reserved, bool may_block)
 {
   assert(mode != LogletMode::kFree);
 
@@ -213,10 +213,14 @@ LogletAllocator::alloc(LogletMode mode, bool use_reserved)
 
   // wait for enough loglets to become available.
   if (!use_reserved) {
-    alloc_cv_.wait(ul, [this] {
+    auto ready = [this] {
       return free_loglets_.size() > static_cast<size_t>(reserved_count_) ||
              oom_;
-    });
+    };
+    if (may_block)
+      alloc_cv_.wait(ul, ready);
+    else if (!ready())
+      return nullptr;
     if (unlikely(oom_))
       return nullptr;
   }
