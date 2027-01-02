@@ -1,6 +1,7 @@
 // hog_db_bench.cc - benchmarks for hog_db
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <barrier>
 #include <bit>
@@ -11,10 +12,13 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <print>
+#include <random>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -31,14 +35,18 @@
 #include "hogd/base/perthread_arc.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
+#include "hogd/base/xdr_util.h"
 #include "hogd/hog_db/auth_change_subscription_manager.h"
 #include "hogd/hog_db/background_commit_worker.h"
 #include "hogd/hog_db/block_tx.h"
+#include "hogd/hog_db/change_set.h"
 #include "hogd/hog_db/hog_db_dao.h"
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invoke_tx.h"
+#include "hogd/hog_db/rust_ramdb.h"
 #include "hogd/hog_db/status.h"
 #include "hogd/init.h"
+#include "hogd/ramdb/constants.h"
 #include "hogd/ramdb/db.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "retrocausal_queue.hh"
@@ -152,12 +160,14 @@ proc_mem_summary()
     return {};
   std::string line, vm_size = "?", vm_rss = "?";
   while (std::getline(f, line)) {
-    if (line.starts_with("VmSize:"))
+    if (line.starts_with("VmSize:")) {
       vm_size = line.substr(7);
-    else if (line.starts_with("VmRSS:"))
+    }
+    else if (line.starts_with("VmRSS:")) {
       vm_rss = line.substr(6);
+    }
   }
-  auto trim = [](std::string s) {
+  auto trim = [](const std::string &s) {
     size_t a = s.find_first_not_of(" \t");
     size_t b = s.find_last_not_of(" \t");
     return a == std::string::npos ? std::string("?") : s.substr(a, b - a + 1);
@@ -195,6 +205,108 @@ populate_account_balances(HogDbDAO &db, size_t n,
   for (size_t i = 0; i < n; i++) {
     if (auto ret = db.write_address_balance(make_address(i), val); !ret)
       fail(ret.error());
+  }
+}
+
+// Use disjoint key ranges so a hit at the oldest layer must probe every
+// newer one. Direct and layered reads visit the same base keys in the same
+// order.
+void
+benchmark_layer_reads(size_t n, size_t depth)
+{
+  auto base = open_ramdb(n);
+  populate_account_balances(base, n);
+  RAMDB::Layers layers;
+  for (size_t block = 0; block < depth; ++block) {
+    auto changes = std::make_shared<ChangeSet>(base, /*compute_hash=*/false);
+    changes->reserve(n);
+    const auto value = int128_to_xdr_bytes(static_cast<int128_t>(block) + 1);
+    for (size_t i = 0; i < n; ++i) {
+      const auto address = make_address(((2 + block) * n) + i);
+      changes->put(make_address_key(address, Prefix::kBalance), kNNInt128,
+                   value);
+    }
+    changes->close();
+    layers.push_back(RAMDB::index(std::move(changes)));
+  }
+  std::ranges::reverse(layers);
+  HogDbDAO view(RAMDB(base.get_ramdb(), std::move(layers)));
+
+  std::vector<size_t> keys(n);
+  std::ranges::iota(keys, size_t{0});
+  std::mt19937 rng(19);
+  std::ranges::shuffle(keys, rng);
+  struct Sample {
+    HogDbDAO &db;
+    size_t pending;
+    std::string_view path;
+    size_t offset;
+    std::optional<int128_t> balance;
+    std::vector<double> times;
+  };
+  std::array<Sample, 6> cases{{
+      {.db = base,
+       .pending = 0,
+       .path = "committed",
+       .offset = 0,
+       .balance = kDefaultBalance,
+       .times = {}},
+      {.db = view,
+       .pending = depth,
+       .path = "committed",
+       .offset = 0,
+       .balance = kDefaultBalance,
+       .times = {}},
+      {.db = base,
+       .pending = 0,
+       .path = "missing",
+       .offset = n,
+       .balance = std::nullopt,
+       .times = {}},
+      {.db = view,
+       .pending = depth,
+       .path = "missing",
+       .offset = n,
+       .balance = std::nullopt,
+       .times = {}},
+      {.db = view,
+       .pending = depth,
+       .path = "newest",
+       .offset = (depth + 1) * n,
+       .balance = depth,
+       .times = {}},
+      {.db = view,
+       .pending = depth,
+       .path = "oldest",
+       .offset = 2 * n,
+       .balance = 1,
+       .times = {}},
+  }};
+  // Reverse the order on alternate rounds to share warm-cache effects.
+  constexpr size_t kRounds = 11;
+  for (size_t round = 0; round <= kRounds; ++round) {
+    for (size_t i = 0; i < cases.size(); ++i) {
+      auto &sample = cases[round % 2 == 0 ? i : cases.size() - i - 1];
+      const double elapsed = measure([&] {
+        for (const auto id : keys) {
+          const auto row =
+              sample.db.read_address_balance(make_address(sample.offset + id));
+          if (sample.balance) {
+            CHECK(row && *row == *sample.balance);
+          }
+          else {
+            CHECK(!row && row.error() == HogDbCode::kNotFound);
+          }
+        }
+      });
+      if (round != 0)
+        sample.times.push_back(elapsed * 1e9 / n);
+    }
+  }
+  for (auto &sample : cases) {
+    std::ranges::sort(sample.times);
+    std::println("pending={} path={} keys={} median_ns_per_read={:.2f}",
+                 sample.pending, sample.path, n, sample.times[kRounds / 2]);
   }
 }
 
@@ -562,10 +674,12 @@ RCQBenchmark::run()
   swap_logger(std::make_unique<ConsoleLogger>(LogLevel::kTrace));
   trace("trace logging enabled");
 
-  if (concurrent_)
+  if (concurrent_) {
     run_concurrent();
-  else
+  }
+  else {
     run_sequential();
+  }
 }
 
 void
@@ -973,8 +1087,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     std::println("  -d, --db_hash          compute db hash after execution");
     std::println("  -e, --storage-engine <cpp|rust>  storage backend "
                  "(default: HOGD_RAMDB_BACKEND or cpp)");
-    std::println("  -b, --blocks <N>       blocks to execute "
-                 "(roundrobin_payments without --nonces, default: 1)");
+    std::println("  -b, --blocks <N>       layers for layer_reads or blocks "
+                 "for roundrobin_payments without --nonces (default: 1)");
     std::println("  -H, --heap-bytes <N>   override ramdb heap reservation in "
                  "bytes");
     std::println("  -h, --help             show this help");
@@ -982,6 +1096,8 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     std::println("commands:");
     for (const auto &[name, desc, ign] : hogd::benchmarks)
       std::println("  {:24s}{}", name, desc);
+    std::println("  {:24s}{}", "layer_reads",
+                 "single-thread balance lookups on a fresh DB");
     std::println("  {:24s}{}", "rcq", "sequential RCQ insert-then-consume");
     std::println("  {:24s}{}", "rcq_concurrent",
                  "concurrent RCQ insert+consume");
@@ -1075,9 +1191,10 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
   }
   // NOLINTEND(misc-include-cleaner,modernize-use-designated-initializers)
 
-  if (hogd::num_blocks > 1 && (cmd != "roundrobin_payments" || use_nonces)) {
+  if (hogd::num_blocks > 1 && cmd != "layer_reads" &&
+      (cmd != "roundrobin_payments" || use_nonces)) {
     std::println("error: --blocks > 1 is only supported for "
-                 "roundrobin_payments without --nonces");
+                 "layer_reads or roundrobin_payments without --nonces");
     return 1;
   }
 
@@ -1086,6 +1203,16 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
                hogd::RustRamdb::backend_name(hogd::storage_engine));
   hogd::RustRamdb::warn_if_unbounded_memory(hogd::storage_engine,
                                             hogd::heap_bytes_override);
+
+  if (cmd == "layer_reads") {
+    if (n == 0 || n > std::numeric_limits<size_t>::max() / 2 ||
+        hogd::num_blocks > (std::numeric_limits<size_t>::max() / n) - 2) {
+      std::println("invalid number of keys or blocks for layer_reads");
+      return 1;
+    }
+    hogd::benchmark_layer_reads(n, hogd::num_blocks);
+    return 0;
+  }
 
   // RCQ benchmarks.
   if (cmd == "rcq" || cmd == "rcq_concurrent") {
