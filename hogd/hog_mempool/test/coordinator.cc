@@ -1,8 +1,10 @@
+#include <charconv>
 #include <cstdlib>
 #include <format>
 #include <future>
 #include <print>
 #include <string>
+#include <string_view>
 
 #include "hogd/base/log.h"
 #include "hogd/base/network.h"
@@ -33,7 +35,7 @@ create_address(uint16_t port)
 
 int
 coordinator_init(const std::string &mempool_address,
-                 const std::string &loadgen_address)
+                 const std::string &loadgen_address, size_t lookahead)
 {
   // Start the coordinator server.
   RpcServer<CoordinatorSchedRpc> sched;
@@ -64,7 +66,7 @@ coordinator_init(const std::string &mempool_address,
 
   info("coordinator initialization complete.");
 
-  loadgen.run(/*print_stats=*/true);
+  loadgen.run(/*print_stats=*/true, lookahead);
   // Wait forever.
   std::promise<void>().get_future().wait();
 
@@ -85,12 +87,23 @@ main(int argc, char *argv[]) // NOLINT(bugprone-exception-escape)
     return ret;
   hogd::info("starting coordinator server!");
 
-  if (argc != 3) {
-    std::println("usage: mempool_address loadgen_address");
+  size_t lookahead = 0;
+  if (argc == 4) {
+    std::string_view arg(argv[3]);
+    const auto *end = arg.data() + arg.size();
+    auto [ptr, ec] = std::from_chars(arg.data(), end, lookahead);
+    if (ec != std::errc{} || ptr != end) {
+      std::println("lookahead must be a nonnegative integer");
+      return EXIT_FAILURE;
+    }
+  }
+  else if (argc != 3) {
+    std::println(
+        "usage: coordinator mempool_address loadgen_address [lookahead]");
     return EXIT_FAILURE;
   }
 
   std::string mempool_address = argv[1];
   std::string loadgen_address = argv[2];
-  return hogd::coordinator_init(mempool_address, loadgen_address);
+  return hogd::coordinator_init(mempool_address, loadgen_address, lookahead);
 }

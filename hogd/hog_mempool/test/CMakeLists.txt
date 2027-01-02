@@ -42,6 +42,7 @@ add_executable(
 )
 
 target_link_libraries(mempool_test
+  block_driver
   hog_auth
   hogd
   hog_mempool

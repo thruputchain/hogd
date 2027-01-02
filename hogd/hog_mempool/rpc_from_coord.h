@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <format>
 #include <functional>
 #include <limits>
@@ -13,6 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "auth_card.hh"
@@ -409,10 +411,8 @@ public:
   x23::Async<void> wait_for_block_commit(BlockHeight expected_height)
   {
     int64_t current_height;
-    // [last_committed_block_] is not an [x23::CoroFutex], so we cannot [wait()]
-    // on it until a certain height is reached. However, [auth_data_height_] is
-    // a safe substitute for this, plus [verify_submission()], which calls this
-    // function, needs to wait for the latest auth data to arrive anyway.
+    // Admission needs the auth state at this height or newer. This can
+    // precede the public commit acknowledgement.
     while ((current_height = auth_data_height_.load()) <
            static_cast<int64_t>(expected_height)) {
       co_await auth_data_height_.wait(current_height);
@@ -420,12 +420,8 @@ public:
     co_return;
   }
 
-  // Auth data reaching exactly [expected_height] is an invariant, so landing
-  // past it is a bug, not a satisfied wait. Nomination and validation wait for
-  // the parent of the block they build or check, and commit takes
-  // [nominated_block_cache_lock_] and closes the validation gate before the DB
-  // commits the next height, so that height's auth data cannot arrive while
-  // they wait.
+  // Proposal and validation wait for the committed base of the selected path.
+  // The next commit cannot advance that watermark while they run.
   x23::Async<void> wait_for_auth_data(BlockHeight expected_height)
   {
     int64_t current_height;
@@ -474,7 +470,7 @@ public:
 private:
   friend class MempoolValidationExecutorResultTest;
 
-  // Callers hold [commit_lock_] or run before init, so the copy is stable.
+  // The commit reservation keeps the tip stable through publication.
   void publish_tip()
   {
     published_tip_.exchange(
@@ -492,10 +488,11 @@ private:
     std::unordered_set<ContractAddress, SipHash24Hasher> dirty;
   };
 
-  // Verifies [txs] at [height] with auth in kAuthRpcTxs-transaction RPCs,
+  // Verify at a committed height or a closed snapshot ID in bounded batches,
   // all in flight at once and dealt round robin over [auth_clients_].
   x23::Async<AuthErrorCodeBatch>
-  verify_in_auth_rpcs(BlockHeight height, const SignedTransactionBatch &txs);
+  verify_in_auth_rpcs(std::variant<BlockHeight, SnapshotAuthParent> parent,
+                      const SignedTransactionBatch &txs);
 
   // Returns with [commit_guard] held, so results stay valid through admission.
   x23::Async<AuthErrorCodeBatch>
@@ -510,7 +507,11 @@ private:
   // NOLINTNEXTLINE(bugprone-exception-escape)
   struct PendingBlock {
     DbTip db_tip;
-    BlockID block_id;
+    BlockID block_id = 0;
+    BlockID parent_id = 0;
+    bool ages_pending = false;
+    TransactionHashBatch deferred;
+    ContractAddressBatch auth_writes;
     // Handed to every executor opening the block: from the coordinator's
     // ProposalContext when proposing, from the proposal's header when
     // validating.
@@ -529,6 +530,12 @@ private:
     SchedulerProposalResult proposal_result{
         SchedulerProposalOutcome::SchedulerProposalError};
 
+    bool proposed_here() const
+    {
+      return proposal_result.outcome() ==
+             SchedulerProposalOutcome::SchedulerProposalOK;
+    }
+
     void clear_nomination()
     {
       block_id = 0;
@@ -543,8 +550,7 @@ private:
     // payloads encoded again from the transactions kept for the commit.
     SchedulerProposalResult rebuild_proposal_reply() const;
 
-    x23::Vec<ExecResult> statuses =
-        x23::Vec<ExecResult>(kMaxBlockSize, ExecResult::ExecResultSystemError);
+    x23::Vec<ExecResult> statuses;
     x23::Vec<x23::XdrVec<NondeterministicProposalData>>
         transaction_nomination_chunks;
     x23::XdrVec<TransactionHash> failed_tx_hashes;
@@ -565,7 +571,14 @@ private:
     size_t failed_tx_count = 0;
   };
 
+  struct ValidationAuth {
+    SnapshotAuthParent parent;
+    Scheduler::AuthChecks checks;
+  };
+
   struct PreparedValidationChunk {
+    SchedulerValidationOutcome outcome =
+        SchedulerValidationOutcome::SchedulerValidationOK;
     x23::Vec<ProposedTransaction> proposed_txs;
     SignedTransactionHashBatch missing_signed_tx_hashes;
   };
@@ -729,7 +742,12 @@ private:
   x23::Async<RPCError> eventsched_commit_block(BlockID block_id,
                                                const ConsensusValue &value);
   x23::Async<RPCError> eventsched_abandon_block(BlockID block_id);
-  x23::Async<DbBlockResult> close_snapshot(BlockID block_id);
+  x23::Async<DbBlockResult> close_snapshot(PendingBlock &block);
+  // The caller holds the proposal lock or has entered the validation gate.
+  x23::Async<std::vector<PendingBlock *>> pending_path(BlockID id,
+                                                       BlockID ancestor);
+  std::vector<BlockID> pending_subtree(BlockID root) const;
+  x23::Async<void> release_validated_suffix();
   x23::Async<EventBlockResult> eventsched_close_block(BlockID block_id,
                                                       BlockHeight block_height);
   x23::Async<DbBlockResult> commit_snapshot(BlockID block_id,
@@ -790,6 +808,8 @@ private:
       const x23::DagCleanup &snapshot_cleanup,
       const x23::DagCleanup &event_cleanup,
       const x23::Vec<x23::DagCleanup> &executor_cleanups);
+  x23::Async<bool> check_parent_auth(PendingBlock &cache,
+                                     const std::vector<size_t> &positions);
   ScheduleNodes add_schedule_nodes(x23::Dag &dag, PendingBlock &cache,
                                    x23::DagDeps scheduling_deps,
                                    const x23::DagDeps &proposal_deps);
@@ -801,7 +821,8 @@ private:
       const std::shared_ptr<MerkleTriePrefix> &txset_trie,
       const x23::DagDeps &txset_hash_deps);
   x23::Async<void> abandon_block(const PendingBlock &cache);
-  x23::Async<JointCommitResult> commit_block(const PendingBlock &cache);
+  x23::Async<JointCommitResult> commit_block(BlockID block_id,
+                                             const ConsensusValue &value);
 
   // Returns [SchedulerValidationOK], [SchedulerValidationInvalid], or
   // [SchedulerValidationExecutorFailed] when an executor could not run a tx.
@@ -816,12 +837,12 @@ private:
   x23::Async<PreparedValidationChunk> prepare_validation_chunk(
       x23::span<const SignedTransactionHash> signed_tx_hashes,
       x23::span<const NondeterministicProposalData> tx_nominations,
-      x23::span<TransactionHash> tx_hashes);
+      x23::span<TransactionHash> tx_hashes, const ValidationAuth &auth);
 
   x23::Async<PreparedAndValidatedChunk> prepare_and_validate_chunk(
       BlockID block_id, x23::span<const SignedTransactionHash> signed_tx_hashes,
       x23::span<const NondeterministicProposalData> tx_nominations,
-      x23::span<TransactionHash> tx_hashes);
+      x23::span<TransactionHash> tx_hashes, const ValidationAuth &auth);
 
   x23::Async<SchedulerValidationOutcome>
   multiplex_large_validation_chunk_across_executors(
@@ -840,79 +861,64 @@ private:
   static void record_validation_attempt(SchedulerValidationOutcome outcome,
                                         double duration, size_t tx_count);
 
-  bool increment_num_validations_in_progress()
-  {
-    bool admitted = false;
-    num_validations_in_progress_.rmw([&admitted](int64_t &count) {
-      if (count == -1) {
-        return;
-      }
-      ++count;
-      admitted = true;
-    });
-    if (admitted) {
-      MempoolMetrics::instance().validation_in_progress_count.record(
-          num_validations_in_progress_.load());
-    }
-    return admitted;
-  }
+  struct ValidationGate {
+    int64_t active;
+    bool closed;
+    bool operator==(const ValidationGate &) const = default;
+  };
 
-  x23::Async<void> wait_for_validation_gate_open()
+  x23::Async<void> enter_validation_gate()
   {
     while (true) {
-      int64_t current_validations = num_validations_in_progress_.load();
-      CHECK_GE(current_validations, -1L);
-      if (current_validations != -1) {
+      auto gate = validation_gate_.rmw([](ValidationGate &state) {
+        if (!state.closed) {
+          ++state.active;
+        }
+        return state;
+      });
+      if (!gate.closed) {
+        MempoolMetrics::instance().validation_in_progress_count.record(
+            gate.active);
         co_return;
       }
-      co_await num_validations_in_progress_.wait(current_validations);
+      co_await validation_gate_.wait(gate);
     }
   }
 
   void decrement_num_validations_in_progress()
   {
-    num_validations_in_progress_.rmw([](int64_t &count) {
-      CHECK_GT(count, 0L);
-      --count;
+    const auto remaining = validation_gate_.rmw([](ValidationGate &gate) {
+      CHECK_GT(gate.active, 0L);
+      return --gate.active;
     });
-    MempoolMetrics::instance().validation_in_progress_count.record(
-        num_validations_in_progress_.load());
-    num_validations_in_progress_.broadcast(&default_threadpool());
+    MempoolMetrics::instance().validation_in_progress_count.record(remaining);
+    if (remaining == 0) {
+      validation_gate_.broadcast(&default_threadpool());
+    }
   }
 
-  x23::Async<bool> close_validation_gate()
+  // Commit and discard hold the proposal lock while draining validations.
+  x23::Async<void> close_validation_gate()
   {
-    while (true) {
-      int64_t current_validations = num_validations_in_progress_.load();
-      CHECK_GE(current_validations, -1L);
-      if (current_validations == -1) {
-        // This is a concurrent call to [close_validation_gate()].
-        co_return false;
-      }
-
-      bool closed = false;
-      num_validations_in_progress_.rmw([&closed](int64_t &count) {
-        if (count == 0) {
-          count = -1;
-          closed = true;
-        }
-      });
-      if (closed) {
-        MempoolMetrics::instance().validation_in_progress_count.record(0);
-        co_return true;
-      }
-      co_await num_validations_in_progress_.wait(current_validations);
+    auto gate = validation_gate_.rmw([](ValidationGate &state) {
+      CHECK(!state.closed);
+      state.closed = true;
+      return state;
+    });
+    while (gate.active != 0) {
+      co_await validation_gate_.wait(gate);
+      gate = validation_gate_.load();
     }
   }
 
   void open_validation_gate()
   {
-    num_validations_in_progress_.rmw([](int64_t &count) {
-      CHECK_EQ(count, -1L);
-      count = 0;
+    validation_gate_.rmw([](ValidationGate &gate) {
+      CHECK(gate.closed);
+      CHECK_EQ(gate.active, 0L);
+      gate.closed = false;
     });
-    MempoolMetrics::instance().validation_in_progress_count.record(0);
-    num_validations_in_progress_.broadcast(&default_threadpool());
+    validation_gate_.broadcast(&default_threadpool());
   }
 
   // The first client to each executor, for the per-block calls (open,
@@ -953,21 +959,22 @@ private:
 
   // Ensures only one block is nominated at a time.
   x23::CoroLock nominated_block_cache_lock_;
-  // Protects accesses to [validated_block_cache_]. If multiple blocks are
-  // validated concurrently, [validated_block_cache_] could be accessed in
-  // parallel without this lock.
-  x23::CoroLock validated_block_cache_lock_;
-  // Serializes commits, auth-data updates, and final submission admission.
+  // Serializes lookup and publication. Erasing needs the proposal lock
+  // and a drained validation gate, so callers can retain element pointers.
+  x23::CoroLock pending_blocks_lock_;
+  std::unordered_map<BlockID, PendingBlock> pending_blocks_;
+  std::atomic_flag committing_ = ATOMIC_FLAG_INIT;
+  // Serializes scheduler updates, auth changes and final submission admission.
   x23::CoroLock commit_lock_;
   // Protected by [commit_lock_]. Weak pointers also handle failed or canceled
   // authentication without requiring asynchronous cleanup.
   std::vector<std::weak_ptr<SubmissionAuth>> submission_auth_;
-  // [num_validations_in_progress_] is a gate: values > 0 are active
-  // validations, 0 means validation is open, and -1 means commit has closed
-  // validation admission.
-  x23::CoroFutex<int64_t> num_validations_in_progress_{0};
-  PendingBlock nominated_block_cache_ = {};
-  std::unordered_map<BlockID, PendingBlock> validated_block_cache_;
+  x23::CoroFutex<ValidationGate> validation_gate_{ValidationGate{}};
+  // The path to the latest local proposal reserves its bodies, oldest first.
+  // Other validated branches leave the runqueue alone.
+  std::deque<PendingBlock *> reserved_chain_;
+  Scheduler::AuthChecks pending_auth_;
+  // Parent for execution. Can lead the published tip by one during commit.
   DbTip last_committed_block_{};
   // Snapshot of [last_committed_block_] for [schedcoord_get_tip()], published
   // once each tip is fully applied. Null until [finish_init()].
