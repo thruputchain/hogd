@@ -44,8 +44,8 @@ public:
   NativeTokenAgeResults
   dbsched_get_native_token_ages(const ContractAddressBatch &addresses);
 
-  DbSchedResult
-  dbsched_write_native_token_ages(const NativeTokenAgeBatch &ages);
+  x23::Async<DbSchedResult>
+  dbsched_write_native_token_ages(NativeTokenAgeBatch ages);
 
   DbAddressAuthDataBatchResult
   dbsched_get_address_auth_data(BlockID block_id,
@@ -84,13 +84,11 @@ private:
                      UncheckedBlockIDStateManager>
       block_id_state_manager_;
 
-  // commit_block is a helper function that performs all the steps necessary to
-  // commit.
-  // There must be an active reference to the blocktx.  This active reference
-  // should be the last reference that is open for the btx..
+  // Caller holds the RAMDB write pass through sync and owns the last
+  // active reference to the block transaction.
   HogDbStatus<void> commit_block(BlockID id, ConsensusValue value,
                                  PerThreadARC<BlockTX> *btx,
-                                 const StorageLongHash &db_hash);
+                                 const StorageLongHash &db_hash) noexcept;
 };
 static_assert(is_DbSched1<HogDbSchedRpc *, x23::MaybeAsync>);
 

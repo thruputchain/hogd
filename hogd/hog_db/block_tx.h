@@ -69,8 +69,11 @@ public:
   void poison() { poisoned_.store(true, std::memory_order_release); }
   bool is_poisoned() const { return poisoned_.load(std::memory_order_acquire); }
 
-  // commit applies the staged ChangeSet to the database.
-  // Requires close() to have been called first.
+  // The DB publishes the new tip before submitting this job.
+  HogDbStatus<BackgroundCommitWorker::Job>
+  apply_and_collect(WorkerPool &pool) noexcept;
+
+  // Standalone callers have no DbTip to publish.
   HogDbStatus<void>
   commit(WorkerPool &pool = WorkerPool::get_default_pool()) noexcept;
 

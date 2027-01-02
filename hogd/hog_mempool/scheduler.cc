@@ -34,6 +34,7 @@
 #include "hogd/base/xdr_util.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
+#include "hogd/hog_db/native_token_age_batch.h"
 #include "hogd/hog_mempool/block_transfers.h"
 #include "hogd/hog_mempool/shared.h"
 #include "hogd/xdr/signed_transaction_hash.h"
@@ -108,8 +109,7 @@ try_move_native_tokens_to_already_scheduled_group(
   return true;
 }
 
-// Writes one record of a run of native-token ages to the database. The position
-// goes unused: the database applies each record as its own write pass.
+// Each age record can be applied independently.
 struct WriteNativeTokenAgeRecord {
   db_sched_client_t *client;
 
@@ -173,12 +173,13 @@ Scheduler::write_dirty_native_token_ages_to_db()
   if (parts.empty()) {
     co_return;
   }
-  // A failed write is fatal, so the marks cleared above are never silently
-  // lost.
-  ChunkRunSender sender(parts, max_native_token_ages_per_record_,
+  // Commits share this connection. Keep at most one write ahead of them.
+  ChunkRunSender sender(parts,
+                        std::min(kNativeTokenAgesPerWrite,
+                                 max_native_token_ages_per_record_),
                         WriteNativeTokenAgeRecord{.client =
                                                       db_sched_client_.get()});
-  if (auto status = co_await sender.try_send(); !status) {
+  if (auto status = co_await sender.try_send(/*max_in_flight=*/1); !status) {
     panic("writing native-token ages to the database failed: {}",
           status.error());
   }

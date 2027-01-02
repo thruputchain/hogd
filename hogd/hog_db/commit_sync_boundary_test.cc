@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
 #include <ios>
 #include <latch>
 #include <memory>
@@ -35,6 +36,7 @@
 #include "storage_item.hh"
 #include "types.hh"
 
+#include "hogd/base/coropoll.h"
 #include "hogd/base/io.h"
 #include "hogd/base/log.h"
 #include "hogd/base/types.h"
@@ -44,6 +46,7 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/invoke_tx.h"
 #include "hogd/hog_db/materialized_change.h"
+#include "hogd/hog_db/native_token_age_batch.h"
 #include "hogd/hog_db/recover_to_height.h"
 #include "hogd/hog_db/rpc_context.h"
 #include "hogd/hog_db/rpc_from_auth.h"
@@ -57,6 +60,7 @@
 #include "hogd/rust/ramdb_ffi/bindings.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "x23/cleanup.h"
+#include "x23/corosync.h"
 #include "x23/serialize.h"
 #include "x23/tests/death_test.h"
 #include "x23/vec.h"
@@ -368,6 +372,18 @@ TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
     ASSERT_EQ(ages[0].result(), DbSchedResult::DbSchedResultOK);
     EXPECT_EQ(ages[0].native_token_age().address, funded_in_b1);
 
+    // An age write queued behind sync must return control to the RPC reader
+    // immediately, while the row stays unchanged until sync completes.
+    auto updated = ages[0].native_token_age();
+    ++updated.average_ages[kNativeTokenAgeGroupToSchedule];
+    auto writer = std::async(std::launch::async, [&] {
+      return h.sched->dbsched_write_native_token_ages(
+          NativeTokenAgeBatch{updated});
+    });
+    EXPECT_EQ(writer.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(h.sched->dbsched_get_native_token_ages(new_age_addrs), ages);
+
     const BlockID block2_id = 102;
     auto create_b2 = h.sched->dbsched_create_snapshot(
         block1_id, block2_id,
@@ -375,11 +391,17 @@ TEST_P(CommitSyncBoundaryTest, PausedSyncServesPublishedHeightAndLiveRows)
     EXPECT_EQ(create_b2, DbSchedResult::DbSchedResultOK);
     EXPECT_EQ(h.sched->dbsched_abandon_snapshot(block2_id),
               DbSchedResult::DbSchedResultOK);
+
+    sync_released = true;
+    release_sync.count_down();
+    committer.join();
+    EXPECT_EQ(writer.get()(), DbSchedResult::DbSchedResultOK);
+    const auto after = h.sched->dbsched_get_native_token_ages(new_age_addrs);
+    ASSERT_EQ(after.size(), 1U);
+    ASSERT_EQ(after[0].result(), DbSchedResult::DbSchedResultOK);
+    EXPECT_EQ(after[0].native_token_age(), updated);
   }
 
-  sync_released = true;
-  release_sync.count_down();
-  committer.join();
   EXPECT_EQ(commit_res.result(), DbSchedResult::DbSchedResultOK);
 }
 
@@ -442,6 +464,59 @@ TEST_P(CommitSyncBoundaryTest, FailedSyncFailStopsAndRestartRecoversPriorHeight)
   EXPECT_EQ(*rec_bal, int128_t{1000});
 }
 
+TEST_P(CommitSyncBoundaryTest, CommitOvertakesQueuedAgeWrites)
+{
+  CommitHarness h(GetParam());
+  const auto addr = make_addr(3);
+  h.commit_genesis(addr, 1000);
+  const auto block = h.prepare_block1(addr, 1500);
+  const auto initial =
+      h.ctx->get_db().read_address_average_native_token_age(addr);
+  ASSERT_TRUE(initial);
+  std::optional<NativeTokenAge> at_sync;
+  h.ctx->get_db().get_ramdb().set_sync_hook_for_test(
+      [&]() -> std::optional<HogDbStatus<uint64_t>> {
+        auto row = h.ctx->get_db().read_address_average_native_token_age(addr);
+        if (row)
+          at_sync = *row;
+        return std::nullopt;
+      });
+
+  // Queue age RPCs before the commit. The first spans multiple write passes
+  // and the second must still win for a shared address.
+  NativeTokenAgeBatch ages;
+  auto updated = *initial;
+  for (size_t i = 0; i < kNativeTokenAgesPerWrite; ++i) {
+    ++updated.average_ages[kNativeTokenAgeGroupToSchedule];
+    ages.push_back(updated);
+  }
+  auto treasury = h.ctx->get_db().read_address_average_native_token_age(
+      CommitHarness::treasury_addr());
+  ASSERT_TRUE(treasury);
+  ++treasury->average_ages[kNativeTokenAgeGroupToSchedule];
+  ages.push_back(*treasury);
+  ++updated.average_ages[kNativeTokenAgeGroupToSchedule];
+
+  x23::CoroGuard held;
+  h.ctx->acquire_commit_pass(held)();
+  auto first = h.sched->dbsched_write_native_token_ages(std::move(ages));
+  auto second = h.sched->dbsched_write_native_token_ages({updated});
+  auto commit =
+      h.sched->dbsched_commit_snapshot(block, make_consensus_value(1));
+  held.reset_no_yield(&default_threadpool());
+
+  const auto result = commit();
+  EXPECT_EQ(first(), DbSchedResult::DbSchedResultOK);
+  EXPECT_EQ(second(), DbSchedResult::DbSchedResultOK);
+  ASSERT_EQ(result.result(), DbSchedResult::DbSchedResultOK);
+  EXPECT_EQ(at_sync, *initial);
+  EXPECT_EQ(h.ctx->get_db().read_address_average_native_token_age(addr),
+            updated);
+  EXPECT_EQ(h.ctx->get_db().read_address_average_native_token_age(
+                CommitHarness::treasury_addr()),
+            treasury);
+}
+
 // Native-token age writes are visible live immediately and persist with the
 // next block commit.
 TEST_P(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
@@ -461,7 +536,7 @@ TEST_P(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
     CommitHarness h(GetParam());
     h.commit_genesis(addr, 1000);
     EXPECT_EQ(h.sched->dbsched_write_native_token_ages(
-                  NativeTokenAgeBatch{updated}),
+                  NativeTokenAgeBatch{updated})(),
               DbSchedResult::DbSchedResultOK);
 
     auto ages =
@@ -495,7 +570,7 @@ TEST_P(CommitSyncBoundaryTest, UnsyncedAgeWritesVisibleImmediatelyWithoutCommit)
     CommitHarness h(GetParam());
     h.commit_genesis(addr, 1000);
     EXPECT_EQ(h.sched->dbsched_write_native_token_ages(
-                  NativeTokenAgeBatch{updated}),
+                  NativeTokenAgeBatch{updated})(),
               DbSchedResult::DbSchedResultOK);
     const BlockID block1_id = h.prepare_block1(addr, 1500);
     auto commit_res =
