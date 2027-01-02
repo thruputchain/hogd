@@ -378,6 +378,7 @@ BlockTX::close_skip_hash_for_testing(WorkerPool &pool)
   if (auto r = stage_locks(*changes, pool); !r) {
     return r;
   }
+  layer_ = RAMDB::index(changes, pool);
   changeset_ = std::move(changes);
   return {};
 }
@@ -394,6 +395,7 @@ BlockTX::close(const StorageLongHash &base_hash, WorkerPool &pool)
   }
 
   LtHash16 delta = changes->close();
+  layer_ = RAMDB::index(changes, pool);
   changeset_ = std::move(changes);
 
   LtHash16 final_hash = lthash16_from_db_hash(base_hash);
