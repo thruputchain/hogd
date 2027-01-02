@@ -282,12 +282,12 @@ benchmark_layer_reads(size_t n, size_t depth)
        .balance = 1,
        .times = {}},
   }};
-  // Reverse the order on alternate rounds to share warm-cache effects.
+  // Warm each path on its own keys so the preceding case cannot prime it.
   constexpr size_t kRounds = 11;
-  for (size_t round = 0; round <= kRounds; ++round) {
+  for (size_t round = 0; round < kRounds; ++round) {
     for (size_t i = 0; i < cases.size(); ++i) {
       auto &sample = cases[round % 2 == 0 ? i : cases.size() - i - 1];
-      const double elapsed = measure([&] {
+      auto sweep = [&] {
         for (const auto id : keys) {
           const auto row =
               sample.db.read_address_balance(make_address(sample.offset + id));
@@ -298,9 +298,9 @@ benchmark_layer_reads(size_t n, size_t depth)
             CHECK(!row && row.error() == HogDbCode::kNotFound);
           }
         }
-      });
-      if (round != 0)
-        sample.times.push_back(elapsed * 1e9 / n);
+      };
+      sweep();
+      sample.times.push_back(measure(sweep) * 1e9 / n);
     }
   }
   for (auto &sample : cases) {

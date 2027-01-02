@@ -297,9 +297,52 @@ TEST_P(CommitSyncBoundaryTest, DenseLayerPreservesDistinctKeysAndBaseMisses)
   auto untouched = child.read_address_auth_data(original);
   ASSERT_TRUE(untouched);
   EXPECT_EQ(untouched->last_written_height, 0);
+  const auto key = make_address_key(original, Prefix::kAddressAuthData);
+  const auto expected = base.get_ramdb().get(key);
+  ASSERT_TRUE(expected);
+  auto &db = child.get_ramdb();
+  const auto item = db.get(key);
+  ASSERT_TRUE(item);
+  EXPECT_EQ(item->type, expected->type);
+  EXPECT_TRUE(std::ranges::equal(item->value, expected->value));
+  EXPECT_EQ(db.get_type(key), expected->type);
+  EXPECT_EQ(db.get_size(key), expected->value.size());
+  const auto typed = db.get_if_type(key, expected->type);
+  ASSERT_TRUE(typed);
+  EXPECT_TRUE(std::ranges::equal(*typed, expected->value));
+  std::vector<std::byte> copy(expected->value.size());
+  ASSERT_TRUE(db.get_if_type(key, expected->type, copy));
+  EXPECT_TRUE(std::ranges::equal(copy, expected->value));
+  EXPECT_FALSE(db.get_if_type(key, expected->type ^ 1U, copy));
   auto missing = child.read_address_auth_data(make_addr(201));
   ASSERT_FALSE(missing);
   EXPECT_EQ(missing.error(), HogDbCode::kNotFound);
+}
+
+TEST_P(CommitSyncBoundaryTest, EmptyAndLargeLayerValuesRetainTypeAndLength)
+{
+  CommitHarness h(GetParam());
+  const auto original = make_addr(200);
+  h.commit_genesis(original, 1000);
+  auto &base = h.ctx->get_db();
+  auto changes = std::make_shared<ChangeSet>(base, /*compute_hash=*/false);
+  const auto empty_key = make_address_key(original, Prefix::kBalance);
+  const auto large_key = make_address_key(make_addr(201), Prefix::kBalance);
+  std::vector<std::byte> large(kBigItemThreshold, std::byte{0xa7});
+  changes->put(empty_key, 0, std::span<const std::byte>{});
+  // Staged values can exceed the backend limit before apply validates them.
+  changes->put(large_key, 255, large);
+  HogDbDAO view(RAMDB(base.get_ramdb(), {RAMDB::index(changes)}));
+  auto &db = view.get_ramdb();
+  auto empty = db.get_if_type(empty_key, 0);
+  ASSERT_TRUE(empty);
+  EXPECT_TRUE(empty->empty());
+  EXPECT_EQ(db.get_size(empty_key), 0U);
+  EXPECT_EQ(db.get_type(large_key), 255U);
+  EXPECT_EQ(db.get_size(large_key), large.size());
+  auto item = db.get_if_type(large_key, 255);
+  ASSERT_TRUE(item);
+  EXPECT_TRUE(std::ranges::equal(*item, large));
 }
 
 TEST_P(CommitSyncBoundaryTest, ClosedLayersShadowOlderWritesAndPinStorage)

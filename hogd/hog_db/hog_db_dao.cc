@@ -24,10 +24,10 @@
 #include "contract.hh"
 #include "db_sched.hh"
 #include "hogd/base/log.h"
-#include "hogd/crypto/crypto.h"
 #include "hogd/crypto/lthash16.h"
 #include "hogd/hog_db/item_lock/retrocausal_queue_lock.h"
 #include "hogd/ramdb/db_status.h"
+#include "hogd/ramdb/scalable_map.h"
 #include "hogd/storage_cost/storage_cost_model.h"
 #include "retrocausal_queue.hh"
 #include "rpc_types.hh"
@@ -54,14 +54,8 @@
 namespace hogd {
 
 struct RAMDB::Layer {
-  // apply() consumes the per-thread vectors. Keep the arenas alive and copy
-  // only the spans. No per-key allocation or rehash while opening a child.
+  // apply() consumes the per-thread vectors. The slots borrow arena bytes.
   std::shared_ptr<ChangeSet> owner;
-  std::vector<MaterializedChange> rows;
-  struct Slot {
-    uint32_t tag;
-    uint32_t row; // One-based, zero means empty.
-  };
   std::vector<Slot> slots;
   std::vector<uint64_t> filter;
 
@@ -77,14 +71,13 @@ struct RAMDB::Layer {
     return hash & (filter.size() - 1);
   }
 
-  // Probe by the low bits of the hash. The high bits rule out most misses
-  // without touching a row. Always check the entire key before accepting it.
+  // Probe by the low bits and compare high bits before touching the key.
   size_t probe(uint64_t hash, std::span<const std::byte> key) const
   {
     const auto mask = slots.size() - 1;
     size_t i = hash & mask;
-    while (slots[i].row != 0) {
-      if (slots[i].tag == hash >> 32 && rows[slots[i].row - 1].key() == key) {
+    while (slots[i].bytes != nullptr) {
+      if (slots[i].tag == hash >> 48 && slots[i].key() == key) {
         break;
       }
       i = (i + 1) & mask;
@@ -101,21 +94,34 @@ RAMDB::index(std::shared_ptr<ChangeSet> changes)
   size_t count = 0;
   changes->changes_.for_each(lock,
                              [&](const auto &part) { count += part.size(); });
+
   CHECK_LE(count, std::numeric_limits<uint32_t>::max());
-  layer->rows.reserve(count);
   // At least eight bits per row, with a single word for an empty layer.
   layer->filter.resize(std::bit_ceil((count + 7) / 8));
   // Leave at least a third of the table empty for short, terminating probes.
   layer->slots.resize(std::bit_ceil(count + (count / 2) + 1));
   changes->changes_.for_each(lock, [&](const auto &part) {
-    for (const auto &row : part) {
-      const auto hash = SipHash24::get_default()(row.key());
-      layer->filter[layer->filter_index(hash)] |= Layer::filter_bits(hash);
-      auto &slot = layer->slots[layer->probe(hash, row.key())];
-      CHECK_EQ(slot.row, 0U);
-      layer->rows.push_back(row);
-      slot = {.tag = static_cast<uint32_t>(hash >> 32),
-              .row = static_cast<uint32_t>(layer->rows.size())};
+    constexpr size_t kBatch = 16;
+    std::array<uint64_t, kBatch> hashes{};
+    for (size_t begin = 0; begin < part.size(); begin += kBatch) {
+      const size_t n = std::min(kBatch, part.size() - begin);
+      for (size_t i = 0; i < n; ++i) {
+        hashes[i] = ScalableMap::HashedKey(part[begin + i].key()).hash;
+        prefetch(&layer->slots[hashes[i] & (layer->slots.size() - 1)]);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        const auto &row = part[begin + i];
+        const auto hash = hashes[i];
+        layer->filter[layer->filter_index(hash)] |= Layer::filter_bits(hash);
+        auto &slot = layer->slots[layer->probe(hash, row.key())];
+        CHECK(slot.bytes == nullptr);
+        CHECK_LE(row.key_len, std::numeric_limits<uint16_t>::max());
+        CHECK_LE(row.item.size(), std::numeric_limits<uint32_t>::max());
+        slot = {.bytes = row.item.data(),
+                .item_len = static_cast<uint32_t>(row.item.size()),
+                .key_len = static_cast<uint16_t>(row.key_len),
+                .tag = static_cast<uint16_t>(hash >> 48)};
+      }
     }
   });
   layer->owner = std::move(changes);
@@ -123,16 +129,16 @@ RAMDB::index(std::shared_ptr<ChangeSet> changes)
 }
 
 std::optional<RAMDB::LayerHit>
-RAMDB::lookup(std::span<const std::byte> key) const
+RAMDB::lookup(ScalableMap::HashedKey query) const
 {
-  const auto hash = SipHash24::get_default()(key);
+  const auto &[key, hash] = query;
   const auto bits = Layer::filter_bits(hash);
   for (const auto &layer : layers_) {
     if ((layer->filter[layer->filter_index(hash)] & bits) != bits)
       continue;
-    const auto index = layer->slots[layer->probe(hash, key)].row;
-    if (index != 0)
-      return LayerHit{.row = &layer->rows[index - 1], .owner = &layer};
+    const auto &slot = layer->slots[layer->probe(hash, key)];
+    if (slot.bytes != nullptr)
+      return LayerHit{.row = &slot, .owner = &layer};
   }
   return std::nullopt;
 }

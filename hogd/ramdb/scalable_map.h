@@ -20,6 +20,7 @@
 #include "hogd/base/span.h"
 #include "hogd/base/types.h"
 #include "hogd/base/worker_pool.h"
+#include "hogd/crypto/crypto.h"
 #include "hogd/ramdb/constants.h"
 #include "hogd/ramdb/db_status.h"
 #include "hogd/ramdb/disk_writer.h"
@@ -51,25 +52,34 @@ public:
   ScalableMap(const ScalableMap &map) = delete;
   ScalableMap &operator=(const ScalableMap &map) = delete;
 
+  // The bytes must remain unchanged for the lifetime of the hash.
+  struct HashedKey {
+    explicit HashedKey(std::span<const std::byte> bytes)
+      : key(bytes), hash(SipHash24::get_default()(bytes))
+    {}
+    const std::span<const std::byte> key;
+    const uint64_t hash;
+  };
+
   // get finds an item for a given key.
-  DBStatus<DBItem> get(std::span<const std::byte> key);
+  DBStatus<DBItem> get(HashedKey read);
 
   // get_if_type finds an item of a specific type for a given key. If the type
   // does not match, it will return DBCode::kTypeMismatch.
-  DBStatus<OwningSpan<const std::byte>>
-  get_if_type(std::span<const std::byte> key, uint8_t type);
+  DBStatus<OwningSpan<const std::byte>> get_if_type(HashedKey read,
+                                                    uint8_t type);
 
   // get_if_type finds an item of a specific type for a given key. If the
   // type or the size of val_out do not match exactly, it will return
   // DBCode::kTypeMismatch.
-  DBStatus<void> get_if_type(std::span<const std::byte> key, uint8_t type,
+  DBStatus<void> get_if_type(HashedKey read, uint8_t type,
                              std::span<std::byte> val_out);
 
   // get_size returns the size of the item (if it exists).
-  DBStatus<size_t> get_size(std::span<const std::byte> key);
+  DBStatus<size_t> get_size(HashedKey read);
 
   // get_type returns the type of the item (if it exists).
-  DBStatus<uint8_t> get_type(std::span<const std::byte> key);
+  DBStatus<uint8_t> get_type(HashedKey read);
 
   // item_fits reports whether an item with the given key and value lengths is
   // within RAMDB's storage limits, exactly the predicate put() enforces with
