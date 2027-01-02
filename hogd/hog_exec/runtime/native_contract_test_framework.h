@@ -394,11 +394,8 @@ public:
   static StorageKeyContractData
   make_storage_key_matching_static_key_sdk_macro(std::string_view str)
   {
-    // The sdk's static_key macro hashes the string literal's *value* -- the raw
-    // contents, without the surrounding quotes: Sha256::digest(input.value())
-    // in sdk_rs macros/src/static_hash.rs. (It previously hashed the quoted
-    // token source, input.token().to_string(); the derivation was updated, so
-    // this helper hashes the raw bytes to stay in step.)
+    // The sdk's static_key macro (sdk_rs macros/src/static_hash.rs) hashes the
+    // string literal's contents, without the surrounding quotes.
     return StorageKeyContractData{sha256(
         std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(str.data()),
                                  str.size()))};

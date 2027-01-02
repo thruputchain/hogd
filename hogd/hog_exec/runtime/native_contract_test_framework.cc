@@ -26,8 +26,6 @@ namespace hogd {
 std::expected<StorageShortHash, DbSchedResult>
 NativeContractTestFramework::try_advance_block(BlockExecutionMode mode)
 {
-  // Closing finalizes the block's resulting storage hash; capture it so callers
-  // can compare committed-block state (mirrors discard_block's return).
   StorageShortHash closed_hash{};
   {
     auto r = coord_wrapper_->client().dbsched_close_snapshot(block_number_);
@@ -123,11 +121,6 @@ NativeContractTestFramework::reject_block(BlockExecutionMode mode)
 StorageShortHash
 NativeContractTestFramework::discard_block(BlockExecutionMode mode)
 {
-  // Close the block first (which finalizes its resulting storage hash), capture
-  // that hash, then abandon it so the committed tip is unchanged. This lets a
-  // caller learn what state the abandoned block WOULD have produced (e.g. to
-  // compare a proposal block against a validation replay) without committing
-  // it, so the next block replays against the same pre-block state.
   StorageShortHash closed_hash{};
   {
     auto r = coord_wrapper_->client().dbsched_close_snapshot(block_number_);
