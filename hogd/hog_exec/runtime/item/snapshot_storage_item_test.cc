@@ -197,14 +197,8 @@ TEST_F(SnapshotStorageItemTest, RCQGetBlocks)
 
 TEST_F(SnapshotStorageItemTest, RCQGetConcurrentEntries)
 {
-
-  AddressAndKey addrkey{};
-  auto entry = SnapshotStorageItem::make_variant(
-      WireStorageItem(StorageItemType::kItemTypeRetrocausalQueue), addrkey.key,
-      arena_);
-  ASSERT_TRUE(entry.has_value());
-  SnapshotStorageItem test_item(std::move(entry).value(), std::move(addrkey),
-                                BlockID{1}, *db_proxy_);
+  const ConcurrentQueueEntries test_item(AddressAndKey{}, BlockID{1},
+                                         *db_proxy_);
   auto check_concurrent_entry =
       [&](uint32_t index, std::optional<QueueEntry> const &expected_entry) {
         auto entry = test_item.get_concurrent_rcq_entry(index)();
@@ -241,14 +235,8 @@ TEST_F(SnapshotStorageItemTest, RCQGetConcurrentEntries)
 
 TEST_F(SnapshotStorageItemTest, RCQConcurrentEntryErrorGuards)
 {
-
-  AddressAndKey addrkey{};
-  auto entry = SnapshotStorageItem::make_variant(
-      WireStorageItem(StorageItemType::kItemTypeRetrocausalQueue), addrkey.key,
-      arena_);
-  ASSERT_TRUE(entry.has_value());
-  SnapshotStorageItem test_item(std::move(entry).value(), std::move(addrkey),
-                                BlockID{1}, *db_proxy_);
+  const ConcurrentQueueEntries test_item(AddressAndKey{}, BlockID{1},
+                                         *db_proxy_);
   auto check_concurrent_entry =
       [&](uint32_t index, std::optional<QueueEntry> const &expected_entry) {
         auto entry = test_item.get_concurrent_rcq_entry(index)();
