@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -269,6 +270,38 @@ backend_param_name(const ::testing::TestParamInfo<RamdbBackend> &info)
   return info.param == RamdbBackend::kRust ? "Rust" : "Cpp";
 }
 
+TEST_P(CommitSyncBoundaryTest, DenseLayerPreservesDistinctKeysAndBaseMisses)
+{
+  CommitHarness h(GetParam());
+  const auto original = make_addr(200);
+  h.commit_genesis(original, 1000);
+  auto &base = h.ctx->get_db();
+  auto changes = std::make_shared<ChangeSet>(base, /*compute_hash=*/false);
+  // Fill 170 of 256 slots, including colliding probe sequences.
+  constexpr uint8_t kRows = 170;
+  for (uint8_t i = 1; i <= kRows; ++i) {
+    AddressAuthData row{};
+    row.last_written_height = i;
+    changes->stage_auth(
+        {.address = make_addr(i), .auth_data = x23::Ptr<AddressAuthData>(row)});
+  }
+
+  HogDbDAO parent(RAMDB(base.get_ramdb(), {RAMDB::index(changes)}));
+  auto empty = std::make_shared<ChangeSet>(parent, /*compute_hash=*/false);
+  HogDbDAO child(RAMDB(parent.get_ramdb(), {RAMDB::index(empty)}));
+  for (uint8_t i = 1; i <= kRows; ++i) {
+    auto row = child.read_address_auth_data(make_addr(i));
+    ASSERT_TRUE(row);
+    EXPECT_EQ(row->last_written_height, i);
+  }
+  auto untouched = child.read_address_auth_data(original);
+  ASSERT_TRUE(untouched);
+  EXPECT_EQ(untouched->last_written_height, 0);
+  auto missing = child.read_address_auth_data(make_addr(201));
+  ASSERT_FALSE(missing);
+  EXPECT_EQ(missing.error(), HogDbCode::kNotFound);
+}
+
 TEST_P(CommitSyncBoundaryTest, ClosedLayersShadowOlderWritesAndPinStorage)
 {
   CommitHarness h(GetParam());
@@ -296,6 +329,23 @@ TEST_P(CommitSyncBoundaryTest, ClosedLayersShadowOlderWritesAndPinStorage)
 
   HogDbDAO first(RAMDB(base.get_ramdb(), {layer}));
   HogDbDAO second(RAMDB(base.get_ramdb(), {RAMDB::index(deleted), layer}));
+  const auto key = make_address_key(addr, Prefix::kAddressAuthData);
+  const auto wire = x23::serialize(row);
+  auto &db = first.get_ramdb();
+  auto size = db.get_size(key);
+  ASSERT_TRUE(size);
+  EXPECT_EQ(*size, wire.size());
+  auto type = db.get_type(key);
+  ASSERT_TRUE(type);
+  EXPECT_EQ(*type, 0);
+  std::vector<std::byte> buffer(wire.size());
+  ASSERT_TRUE(db.get_if_type(key, 0, buffer));
+  EXPECT_TRUE(std::ranges::equal(buffer, std::as_bytes(std::span(wire))));
+  EXPECT_FALSE(db.get_if_type(key, 1, buffer));
+  EXPECT_FALSE(db.get_if_type(key, 0, std::span(buffer).first(1)));
+  EXPECT_FALSE(second.get_ramdb().get_size(key));
+  EXPECT_FALSE(second.get_ramdb().get_type(key));
+  EXPECT_FALSE(second.get_ramdb().get_if_type(key, 0, buffer));
   auto read = first.read_address_auth_data(addr);
   ASSERT_TRUE(read);
   EXPECT_EQ(read->last_written_height, 1);
