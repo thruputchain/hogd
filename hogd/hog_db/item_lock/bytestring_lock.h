@@ -1,5 +1,7 @@
 #pragma once
 
+#include <utility>
+
 #include "hogd/base/types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock/concepts.h"
@@ -10,7 +12,8 @@ namespace hogd {
 
 class BytestringLock {
 public:
-  explicit BytestringLock(const Bytes &bytestring) : bytestring_(bytestring) {}
+  explicit BytestringLock(Bytes bytestring) : bytestring_(std::move(bytestring))
+  {}
 
   using change_type = Bytes;
 
