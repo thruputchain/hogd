@@ -8,8 +8,6 @@
 #include <utility>
 #include <vector>
 
-#include "address_auth.hh"
-#include "auth_rpc.hh"
 #include "db_conflict.hh"
 #include "hogd/base/compiler.h"
 #include "hogd/base/log.h"
@@ -24,17 +22,13 @@
 #include "hogd/hog_db/hog_types.h"
 #include "hogd/hog_db/item_change.h"
 #include "hogd/hog_db/item_lock.h"
-#include "hogd/hog_db/item_lock/auth_lock.h"
 #include "hogd/hog_db/item_lock/balance_lock.h"
 #include "hogd/hog_db/item_lock/concepts.h"
-#include "hogd/hog_db/item_lock/deletion_lock.h"
-#include "hogd/hog_db/item_lock/pointer_lock.h"
 #include "hogd/hog_db/status.h"
 #include "rpc_types.hh"
 #include "sched_db.hh"
 #include "types.hh"
 #include "x23/vec.h"
-#include "x23/x23.h"
 
 namespace hogd {
 
@@ -335,36 +329,9 @@ BlockTX::commit(WorkerPool &pool) noexcept
           "and may be ahead of the published DB tip",
           r.error());
   }
+  auto key_changes = changeset_->take_key_changes();
   changeset_.reset();
-
-  // Extract auth/balance data (parallel destructive, no DAO writes).
-  PerThread<KeyChangeBatch> key_changes;
-
-  item_locks_.for_each_parallel_destructive_among_workers(
-      [&key_changes, this](std::pair<const ItemKey &, const ItemLock &> v) {
-        if (!v.second.is_finalized()) {
-          return;
-        }
-
-        if (v.first.is_address_auth_data()) {
-          if (auto const *inner = v.second.get_inner<PointerLock<AuthLock>>()) {
-            // A lock that wrote no row changed nothing auth can see.
-            if (inner->get()->writes_row()) {
-              key_changes->emplace_back(v.first.to_contract_address(),
-                                        x23::Ptr<AddressAuthData>(
-                                            inner->get()->build_result(
-                                                block_height_)));
-            }
-          }
-          else if (v.second.get_inner<DeletionLock>()) {
-            key_changes->emplace_back(v.first.to_contract_address(), nullptr);
-          }
-          else {
-            panic("unsupported type at auth data key: {}", v.first);
-          }
-        }
-      },
-      pool);
+  item_locks_.clear(pool);
 
   PerThread<std::vector<Delta>> balance_deltas;
 

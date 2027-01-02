@@ -5,12 +5,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
+#include "auth_rpc.hh"
 #include "hogd/base/perthread.h"
 #include "hogd/crypto/lthash16.h"
 #include "hogd/hog_db/byte_arena.h"
 #include "hogd/hog_db/materialized_change.h"
+#include "rpc_types.hh"
 
 namespace hogd {
 
@@ -31,6 +34,14 @@ public:
   void put(std::span<const std::byte> key, uint8_t type,
            std::span<const std::byte> value);
   void remove(std::span<const std::byte> key);
+
+  // Both close and commit publish the changes staged with the writes.
+  void stage_auth(KeyChange change);
+  KeyChangeBatch snapshot_key_changes();
+  PerThread<KeyChangeBatch> take_key_changes()
+  {
+    return std::move(key_changes_);
+  }
 
   // Template overloads that serialize key/value via std::as_bytes(std::span).
   // Explicit std::span<const std::byte> casts avoid infinite recursion when
@@ -67,6 +78,7 @@ private:
   PerThread<ByteArena> alloc_;
   PerThread<std::vector<MaterializedChange>> changes_;
   PerThread<LtHash16> hash_delta_;
+  PerThread<KeyChangeBatch> key_changes_;
 };
 
 } // namespace hogd
