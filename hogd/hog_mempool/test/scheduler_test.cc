@@ -634,6 +634,44 @@ TEST(Scheduler, ReplacedVariantKeepsEveryEncoding)
   EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/0));
 }
 
+// Once a body has its most encodings, the next vetted one keeps only itself
+// and the encoding it displaces.
+TEST(Scheduler, VettedEncodingsPerBodyAreCapped)
+{
+  fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);
+  const SignedTransaction body = generate_unsigned_txs(fib_client, 1)[0];
+  const TransactionHash tx_hash = sha256(body.tx);
+  std::vector<SignedTransaction> encodings;
+  for (size_t i = 0; i <= Scheduler::kMaxSignedEncodingsPerBody; i++) {
+    encodings.push_back(with_signature(body, static_cast<uint8_t>(i + 1)));
+  }
+
+  MempoolTestInfra server;
+  server.mempool_coord_rpc().wait_for_block_commit(/*expected_height=*/1)();
+  std::shared_ptr<Scheduler> scheduler = server.mempool_coord_rpc().scheduler();
+  scheduler->add_txs({encodings.front()}, {tx_hash})();
+  for (size_t i = 1; i < encodings.size(); i++) {
+    scheduler->add_txs({encodings[i]}, {tx_hash}, {sha256(encodings[i])},
+                       Scheduler::CachedVariant::kSubmitVetted)();
+  }
+
+  EXPECT_EQ(scheduler->tx_cache_size(), 1UL);
+  EXPECT_EQ(*scheduler->find_tx(tx_hash), encodings.back());
+  for (size_t i = 0; i < encodings.size(); i++) {
+    EXPECT_EQ(scheduler->find_signed_tx(sha256(encodings[i])) != nullptr,
+              i + 2 >= encodings.size())
+        << i;
+  }
+  EXPECT_TRUE(cache_matches_runqueue(*scheduler, /*nominated=*/0));
+
+  TransactionHashBatch removed{tx_hash};
+  scheduler->remove_from_scheduler(x23::span<const TransactionHash>(removed))();
+  EXPECT_EQ(scheduler->tx_cache_size(), 0UL);
+  for (const SignedTransaction &encoding : encodings) {
+    EXPECT_FALSE(scheduler->find_signed_tx(sha256(encoding)));
+  }
+}
+
 TEST(Scheduler, SignedVariantsShareHashSetLifetime)
 {
   fib_client_t fib_client(MempoolTestInfra::kAccountAddresses[0]);

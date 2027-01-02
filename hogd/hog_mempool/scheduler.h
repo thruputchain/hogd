@@ -79,6 +79,9 @@ public:
     kSubmitVetted,
   };
 
+  // The most signed encodings of one body the cache keeps.
+  static constexpr size_t kMaxSignedEncodingsPerBody = 4;
+
   void shut_down()
   {
     // The writer sends RPCs to hog_db, so stop it before hog_db goes away.
