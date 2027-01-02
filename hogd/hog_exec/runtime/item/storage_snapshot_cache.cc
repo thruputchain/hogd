@@ -2,6 +2,7 @@
 #include "hogd/hog_exec/runtime/item/deployed_contract.h"
 #include "hogd/hog_exec/runtime/rv32/program.h"
 
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <expected>
@@ -29,6 +30,7 @@
 #include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/corosync.h"
 #include "x23/serialize.h"
 
 namespace hogd {
@@ -42,6 +44,7 @@ StorageSnapshotCache::StorageSnapshotCache(
 
 StorageSnapshotCache::~StorageSnapshotCache()
 {
+  snapshot_item_cache_.clear_inline();
   release_db_tip();
 }
 
@@ -256,50 +259,42 @@ StorageSnapshotCache::load_deployed_contract_hash(ContractAddress addr)
 x23::MaybeAsync<SystemStatus<const SnapshotStorageItem *>>
 StorageSnapshotCache::try_get_snapshot_item(FrameItemKey const &key)
 {
-  {
-    // Use shared lock for read-only cache lookup
-    auto [obj, sl] = snapshot_item_cache_.find_shared(key);
-    if (obj) {
-      return SystemStatus<const SnapshotStorageItem *>{obj};
-    }
+  auto &slot = *snapshot_item_cache_.insert_or_get(key);
+  if (slot.ready.load(std::memory_order_acquire)) {
+    return SystemStatus<const SnapshotStorageItem *>{&*slot.item};
   }
-  return load_snapshot_item(key);
+  return load_snapshot_item(slot, key.to_address_and_key());
 }
 
 x23::Async<SystemStatus<const SnapshotStorageItem *>>
-StorageSnapshotCache::load_snapshot_item(FrameItemKey key)
+StorageSnapshotCache::load_snapshot_item(ItemSlot &slot, AddressAndKey addrkey)
 {
-  // The one place the XDR form is needed: the database reads by it, and the
-  // item keeps it for the retrocausal-queue reads it may make later.
-  const AddressAndKey addrkey = key.to_address_and_key();
+  using Result = SystemStatus<const SnapshotStorageItem *>;
+  x23::CoroGuard guard;
+  co_await guard(slot.loading);
+  // A queued reader can retry a failed load. Release by symmetric transfer
+  // so a burst of readers never resumes recursively on one worker's stack.
+  if (slot.item) {
+    co_await guard.reset_and_return(Result{&*slot.item});
+  }
   auto db_res = co_await db_proxy_.get_snapshot_item(block_id_, addrkey);
-  if (!db_res.has_value()) {
-    co_return db_res.error();
+  if (!db_res) {
+    co_await guard.reset_and_return(Result{db_res.error()});
   }
 
-  // Measured here, before the item is moved out of the reply.
   const size_t item_bytes = db_res->has_value() ? x23::xdr_size(**db_res) : 0;
-
-  // Another load may have cached the key while this one was at the database.
-  // Checked under the bucket's lock, before the item is built, so that only
-  // the load that caches the item copies its bytes into the arena.
-  auto [cached, ul] = snapshot_item_cache_.find(key);
-  if (cached != nullptr) {
-    co_return cached;
-  }
-
-  // cache both positive and negative lookups.
   auto entry = SnapshotStorageItem::make_variant(std::move(*db_res),
                                                  addrkey.key, item_bytes_);
   if (!entry) {
-    co_return entry.error();
+    co_await guard.reset_and_return(Result{entry.error()});
   }
 
-  auto *out = snapshot_item_cache_.emplace(key, ul, std::move(entry).value(),
-                                           addrkey, block_id_, db_proxy_);
-  CHECK_PTR(out);
+  auto &item = slot.item.emplace(std::move(entry).value(), std::move(addrkey),
+                                 block_id_, db_proxy_);
   HogexecMetrics::mark_snapshot_cache_item_load(item_bytes);
-  co_return out;
+  slot.ready.store(true, std::memory_order_release);
+  co_await guard.reset_and_return(Result{&item});
+  panic("unreachable");
 }
 
 x23::Async<SystemStatus<void>>

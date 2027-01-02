@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <functional>
 #include <limits>
@@ -10,7 +11,9 @@
 
 #include "contract.hh"
 #include "hogd/base/network_config_params.h"
+#include "hogd/base/os.h"
 #include "hogd/base/xdr_util.h" // IWYU pragma: keep
+#include "hogd/container/concurrent_map.h"
 #include "hogd/container/flat_key_set.h"
 #include "hogd/container/synchronized_map.h"
 #include "hogd/crypto/crypto.h"
@@ -23,6 +26,7 @@
 #include "rpc_types.hh"
 #include "types.hh"
 #include "x23/async.h"
+#include "x23/corosync.h"
 
 namespace hogd {
 
@@ -86,9 +90,8 @@ public:
 
   // Each lookup answers from cache without allocating a coroutine frame --
   // MaybeAsync's value arm -- and falls back to an Async that suspends on the
-  // database read only on a miss.  The lock guarding each cache is always
-  // released before that read, so no cache lock is ever held across a
-  // suspension.
+  // database read only on a miss. Readers of the same cold storage key
+  // share the load without blocking a worker.
   //
   // The cached contract for `hash`: its code and the image this cache built
   // when it loaded it, so callers reuse that image rather than preparing the
@@ -165,7 +168,7 @@ public:
   {
     contract_cache_.unsafe_clear();
     deployment_cache_.unsafe_clear();
-    snapshot_item_cache_.unsafe_clear();
+    snapshot_item_cache_.reset_inline();
     item_bytes_.reset_all_regions();
     block_id_ = UINT64_MAX;
     // Poison rather than leave the last block's context behind:
@@ -201,8 +204,15 @@ private:
                          ContractLoads loads, size_t budget);
   [[nodiscard]] x23::Async<SystemStatus<const DeployedContractHash *>>
   load_deployed_contract_hash(ContractAddress addr);
+
+  struct ItemSlot {
+    x23::CoroLock loading;
+    std::optional<SnapshotStorageItem> item;
+    std::atomic<bool> ready{false};
+  };
+
   [[nodiscard]] x23::Async<SystemStatus<const SnapshotStorageItem *>>
-  load_snapshot_item(FrameItemKey key);
+  load_snapshot_item(ItemSlot &slot, AddressAndKey addrkey);
 
   // Note: the contract_cache_ does not need to be reset (although it is not
   // incorrect to reset it) after every block.
@@ -224,18 +234,9 @@ private:
   // so it outlives them.
   ItemArena item_bytes_;
 
-  // Keyed by the frame key rather than the XDR AddressAndKey: the hasher
-  // returns the hash cached in the key, so a probe costs one shard index and
-  // one bucket index off a value already in hand, and a rehash as the cache
-  // grows moves keys instead of re-serializing and re-hashing every one.
-  // Same process-keyed SipHash24 as before; the key is contract-chosen and
-  // the map has to stay flood-resistant. The XDR form is rebuilt once, on a
-  // miss, for the database read and the item.
-  SynchronizedMap<
-      FrameItemKey, SnapshotStorageItem, FrameItemKeyHash, std::equal_to<>,
-      std::allocator<std::pair<const FrameItemKey, SnapshotStorageItem>>,
-      std::shared_mutex>
-      snapshot_item_cache_;
+  // FrameItemKey carries the process-keyed hash from the frame probe.
+  ConcurrentMap<FrameItemKey, ItemSlot, FrameItemKeyHash> snapshot_item_cache_{
+      scalable_shard_size()};
 
   BlockID block_id_;
 
