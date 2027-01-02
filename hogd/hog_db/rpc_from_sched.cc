@@ -47,6 +47,8 @@
 #include "hogd/metrics/health.h"
 #include "x23/async.h"
 #include "x23/cleanup.h"
+#include "x23/rpc_common.h"
+#include "x23/serialize.h"
 #include "x23/threadpool.h"
 #include "x23/vec.h"
 
